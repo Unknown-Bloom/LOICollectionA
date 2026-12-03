@@ -18,12 +18,12 @@ Project dependencies (automatically downloaded by xmake):
 
 | Dependency | Version |
 | --- | --- |
-| levilamina | 26.51.6 |
+| levilamina | 26.60.12 |
 | sqlitecpp | 3.3.3 |
 | nlohmann_json | 3.12.0 |
 | asio | 1.36.0 |
 | gtest | v1.17.0 (debug mode only) |
-| preloader | 1.15.7 |
+| preloader | 1.16.2 |
 | levibuildscript | Latest |
 | imgui | v1.92.9+b (client target only) |
 
@@ -92,7 +92,7 @@ The release manifest `tooth.json` defines the plugin metadata and installation m
 
 - `tooth`: release address (`github.com/Unknown-Bloom/LOICollectionA`)
 - `version`: plugin version (must match `set_version` in `xmake.lua`)
-- `variants`: platform variants and dependencies (e.g. `win-x64` + LeviLamina 26.51.*)
+- `variants`: platform variants and dependencies (e.g. `win-x64` + LeviLamina 26.60.*)
 - `assets`: release assets (zip packages in the Release)
 
 ### Release Workflow

@@ -18,12 +18,12 @@ xmake repo -u
 
 | 依赖 | 版本 |
 | --- | --- |
-| levilamina | 26.51.6 |
+| levilamina | 26.60.12 |
 | sqlitecpp | 3.3.3 |
 | nlohmann_json | 3.12.0 |
 | asio | 1.36.0 |
 | gtest | v1.17.0（仅 debug 模式） |
-| preloader | 1.15.7 |
+| preloader | 1.16.2 |
 | levibuildscript | 最新 |
 | imgui | v1.92.9+b（仅 client 目标） |
 
@@ -92,7 +92,7 @@ xmake -y
 
 - `tooth`：发布地址（`github.com/Unknown-Bloom/LOICollectionA`）
 - `version`：插件版本（需与 `xmake.lua` 的 `set_version` 一致）
-- `variants`：平台变体与依赖（如 `win-x64` + LeviLamina 26.51.*）
+- `variants`：平台变体与依赖（如 `win-x64` + LeviLamina 26.60.*）
 - `assets`：发布资源（Release 中的 zip 包）
 
 ### Release 流程

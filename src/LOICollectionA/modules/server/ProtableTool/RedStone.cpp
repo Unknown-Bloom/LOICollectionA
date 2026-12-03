@@ -7,7 +7,7 @@
 #include <ll/api/io/LoggerRegistry.h>
 
 #include <ll/api/coro/CoroTask.h>
-#include <ll/api/coro/InterruptableSleep.h>
+#include <ll/api/coro/ConditionVariable.h>
 #include <ll/api/thread/ServerThreadExecutor.h>
 
 #include <ll/api/chrono/GameChrono.h>
@@ -19,6 +19,7 @@
 #include <mc/world/level/Level.h>
 #include <mc/world/level/BlockPos.h>
 #include <mc/world/level/BlockSource.h>
+#include <mc/world/level/BlockDestroySound.h>
 #include <mc/world/level/block/BlockChangeContext.h>
 #include <mc/world/level/dimension/Dimension.h>
 
@@ -44,7 +45,7 @@ namespace LOICollection::server::ProtableTool {
 
         ll::event::ListenerPtr mRedStoneEventListener;
 
-        ll::coro::InterruptableSleep RedStoneTaskSleep;
+        ll::coro::ConditionVariable RedStoneTaskSleep;
 
         std::atomic<bool> RedStoneTaskRunning{ false };
     };
@@ -66,7 +67,9 @@ namespace LOICollection::server::ProtableTool {
 
         ll::coro::keepThis([this]() -> ll::coro::CoroTask<> {
             while (this->mImpl->RedStoneTaskRunning.load(std::memory_order_acquire)) {
-                co_await this->mImpl->RedStoneTaskSleep.sleepFor(ll::chrono::ticks(20));
+                co_await this->mImpl->RedStoneTaskSleep.waitFor(ll::chrono::ticks(20), [this]() -> bool {
+                    return !this->mImpl->RedStoneTaskRunning.load(std::memory_order_acquire);
+                });
 
                 if (this->mImpl->mRedStoneMap.empty()) 
                     continue;
@@ -78,7 +81,8 @@ namespace LOICollection::server::ProtableTool {
                                 ll::service::getLevel()->getOrCreateDimension(it.first).lock()->getBlockSourceFromMainChunkSource(),
                                 it2->first,
                                 true,
-                                BlockChangeContext(StatelessBlockChangeContext::Commands)
+                                BlockChangeContext(StatelessBlockChangeContext::Commands),
+                                BlockDestroySound::Play
                             );
                             
                             this->getLogger()->info("RedStone: {}({})", it2->first.toString(), it.first);
@@ -102,7 +106,7 @@ namespace LOICollection::server::ProtableTool {
 
         this->mImpl->RedStoneTaskRunning.store(false, std::memory_order_release);
 
-        this->mImpl->RedStoneTaskSleep.interrupt();
+        this->mImpl->RedStoneTaskSleep.notifyAll();
     }
 
     std::string RedStone::getName() {

@@ -2,7 +2,7 @@
     "format_version": 3,
     "format_uuid": "289f771f-2c9a-4d73-9f3f-8492495a924d",
     "tooth": "github.com/Unknown-Bloom/LOICollectionA",
-    "version": "1.18.0",
+    "version": "1.18.1",
     "info": {
         "name": "LOICollectionA",
         "description": "Multifunctional plug-in set",
@@ -22,7 +22,7 @@
         {
             "platform": "win-x64",
             "dependencies": {
-                "github.com/LiteLDev/LeviLamina": "26.51.*"
+                "github.com/LiteLDev/LeviLamina": "26.60.*"
             },
             "assets": [
                 {
@@ -44,7 +44,7 @@
             "label": "client",
             "platform": "win-x64",
             "dependencies": {
-                "github.com/LiteLDev/LeviLamina#client": "26.51.*"
+                "github.com/LiteLDev/LeviLamina#client": "26.60.*"
             },
             "assets": [
                 {

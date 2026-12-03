@@ -77,7 +77,7 @@ The client target also ships two client-only modules, configured under `ClientCo
 
 ## Quick Start
 
-> Requirements: a LeviLamina server (26.51.x) with [lip](https://github.com/LiteLDev/lip) installed.
+> Requirements: a LeviLamina server (26.60.x) with [lip](https://github.com/LiteLDev/lip) installed.
 
 1. Run the following command in your server directory:
 

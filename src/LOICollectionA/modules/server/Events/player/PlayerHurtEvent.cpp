@@ -70,7 +70,7 @@ namespace LOICollection::server::Events {
         );
         ll::event::EventBus::getInstance().publish(event);
         if (event.isCancelled())
-            return { false, false };
+            return { ActorHurtResult::Type::NotHurt, {}, false };
 
         return origin(source, damage, hurtParameters);
     };
