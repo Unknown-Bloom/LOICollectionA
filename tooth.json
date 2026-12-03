@@ -12,7 +12,9 @@
             "server",
             "client",
             "platform:levilamina",
-            "type:mod"
+            "type:mod",
+            "economy",
+            "management"
         ],
         "avatar_url": ""
     },
