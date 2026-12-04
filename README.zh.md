@@ -77,7 +77,7 @@ LOICollectionA 是运行在 [LeviLamina](https://github.com/LiteLDev/LeviLamina)
 
 ## 快速开始
 
-> 前置要求：已安装 [lip](https://github.com/LiteLDev/lip) 的 LeviLamina 服务端（26.51.x）。
+> 前置要求：已安装 [lip](https://github.com/LiteLDev/lip) 的 LeviLamina 服务端（26.60.x）。
 
 1. 在服务端根目录执行以下命令：
 

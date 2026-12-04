@@ -10,7 +10,7 @@
 #include <ll/api/io/LoggerRegistry.h>
 
 #include <ll/api/coro/CoroTask.h>
-#include <ll/api/coro/InterruptableSleep.h>
+#include <ll/api/coro/ConditionVariable.h>
 #include <ll/api/thread/ServerThreadExecutor.h>
 
 #include <ll/api/chrono/GameChrono.h>
@@ -80,10 +80,10 @@ namespace LOICollection::server::Plugins {
 
         std::unordered_map<std::string, ll::event::ListenerPtr> mListeners;
 
-        ll::coro::InterruptableSleep NameTaskSleep;
-        ll::coro::InterruptableSleep BelowNameTaskSleep;
-        ll::coro::InterruptableSleep DynamicMotdTaskSleep;
-        ll::coro::InterruptableSleep SiebarTaskSleep;
+        ll::coro::ConditionVariable NameTaskSleep;
+        ll::coro::ConditionVariable BelowNameTaskSleep;
+        ll::coro::ConditionVariable DynamicMotdTaskSleep;
+        ll::coro::ConditionVariable SiebarTaskSleep;
 
         std::atomic<bool> NameTaskRunning{ true };
         std::atomic<bool> BelowNameTaskRunning{ true };
@@ -122,7 +122,9 @@ namespace LOICollection::server::Plugins {
                 size_t maxIndex = option.Pages.size() - 1;
 
                 while (this->mImpl->NameTaskRunning.load(std::memory_order_acquire)) {
-                    co_await this->mImpl->NameTaskSleep.sleepFor(ll::chrono::ticks(option.RefreshDisplayInterval));
+                    co_await this->mImpl->NameTaskSleep.waitFor(ll::chrono::ticks(option.RefreshDisplayInterval), [this]() -> bool {
+                        return !this->mImpl->NameTaskRunning.load(std::memory_order_acquire);
+                    });
 
                     if (!this->mImpl->NameTaskRunning.load(std::memory_order_acquire))
                         break;
@@ -138,7 +140,9 @@ namespace LOICollection::server::Plugins {
 
             ll::coro::keepThis([this, option = this->mImpl->options.BelowName, mName]() -> ll::coro::CoroTask<> {
                 while (this->mImpl->BelowNameTaskRunning.load(std::memory_order_acquire)) {
-                    co_await this->mImpl->BelowNameTaskSleep.sleepFor(ll::chrono::ticks(option.RefreshInterval));
+                    co_await this->mImpl->BelowNameTaskSleep.waitFor(ll::chrono::ticks(option.RefreshInterval), [this]() -> bool {
+                        return !this->mImpl->BelowNameTaskRunning.load(std::memory_order_acquire);
+                    });
 
                     if (!this->mImpl->BelowNameTaskRunning.load(std::memory_order_acquire))
                         break;
@@ -168,7 +172,9 @@ namespace LOICollection::server::Plugins {
                 size_t maxIndex = option.Pages.size() - 1;
 
                 while (this->mImpl->DynamicMotdTaskRunning.load(std::memory_order_acquire)) {
-                    co_await this->mImpl->DynamicMotdTaskSleep.sleepFor(ll::chrono::ticks(option.RefreshInterval));
+                    co_await this->mImpl->DynamicMotdTaskSleep.waitFor(ll::chrono::ticks(option.RefreshInterval), [this]() -> bool {
+                        return !this->mImpl->DynamicMotdTaskRunning.load(std::memory_order_acquire);
+                    });
 
                     if (!this->mImpl->DynamicMotdTaskRunning.load(std::memory_order_acquire))
                         break;
@@ -188,7 +194,9 @@ namespace LOICollection::server::Plugins {
                 size_t mPageMaxIndex = option.Pages.size() - 1;
 
                 while (this->mImpl->SiebarTaskRunning.load(std::memory_order_acquire)) {
-                    co_await this->mImpl->SiebarTaskSleep.sleepFor(ll::chrono::ticks(option.RefreshInterval));
+                    co_await this->mImpl->SiebarTaskSleep.waitFor(ll::chrono::ticks(option.RefreshInterval), [this]() -> bool {
+                        return !this->mImpl->SiebarTaskRunning.load(std::memory_order_acquire);
+                    });
 
                     if (!this->mImpl->SiebarTaskRunning.load(std::memory_order_acquire))
                         break;
@@ -379,10 +387,10 @@ namespace LOICollection::server::Plugins {
         this->mImpl->DynamicMotdTaskRunning.store(false, std::memory_order_release);
         this->mImpl->SiebarTaskRunning.store(false, std::memory_order_release);
 
-        this->mImpl->NameTaskSleep.interrupt();
-        this->mImpl->BelowNameTaskSleep.interrupt();
-        this->mImpl->DynamicMotdTaskSleep.interrupt();
-        this->mImpl->SiebarTaskSleep.interrupt();
+        this->mImpl->NameTaskSleep.notifyAll();
+        this->mImpl->BelowNameTaskSleep.notifyAll();
+        this->mImpl->DynamicMotdTaskSleep.notifyAll();
+        this->mImpl->SiebarTaskSleep.notifyAll();
     }
 
     ll::Expected<void> MonitorPlugin::addSidebar(Player& player, const std::string& id, const std::string& name, SidebarType type) {

@@ -12,10 +12,15 @@
 #include <mc/world/level/Level.h>
 #include <mc/world/actor/player/Player.h>
 
+#include <mc/deps/core/utility/BasicTimer.h>
+
 #include <mc/world/scores/ScoreInfo.h>
 #include <mc/world/scores/Objective.h>
+#include <mc/world/scores/ObjectiveCriteria.h>
+#include <mc/world/scores/DisplayObjective.h>
 #include <mc/world/scores/Scoreboard.h>
 #include <mc/world/scores/ScoreboardId.h>
+#include <mc/world/scores/ScoreboardIdentityRef.h>
 #include <mc/world/scores/ServerScoreboard.h>
 #include <mc/world/scores/IdentityDefinition.h>
 #include <mc/world/scores/PlayerScoreboardId.h>

@@ -13,10 +13,10 @@ option("target_type")
 option_end()
 
 add_requires("sqlitecpp 3.3.3", {configs = {shared = false}})
-add_requires("levilamina 26.51.6", {configs = {target_type = get_config("target_type")}})
+add_requires("levilamina 26.60.12", {configs = {target_type = get_config("target_type")}})
 add_requires(
     "levibuildscript",
-    "preloader 1.15.7",
+    "preloader 1.16.2",
     "nlohmann_json 3.12.0",
     "asio 1.36.0",
     "gtest v1.17.0"
@@ -32,7 +32,7 @@ if not has_config("vs_runtime") then
     set_runtimes("MD")
 end
 
-set_version("1.18.0")
+set_version("1.18.1")
 
 includes("scripts/modpacker.lua")
 

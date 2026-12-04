@@ -20,7 +20,7 @@ lip install github.com/Unknown-Bloom/LOICollectionA
 - To install a specific version, run the following command
 
 ```bash
-lip install github.com/Unknown-Bloom/LOICollectionA@v1.18.0
+lip install github.com/Unknown-Bloom/LOICollectionA@v1.18.1
 ```
 
 - To update the version, run the following command
@@ -45,7 +45,7 @@ lip install --upgrade github.com/Unknown-Bloom/LOICollectionA
 
 | Name | Version |
 | --- | --- |
-| LeviLamina | 26.51.6 |
+| LeviLamina | 26.60.12 |
 
 > Please manually download the version-compatible prerequisite components. If you are unsure about version compatibility, it is recommended to use lip installation instead.
 
