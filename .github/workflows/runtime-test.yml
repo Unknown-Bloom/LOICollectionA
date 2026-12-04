@@ -94,9 +94,9 @@ jobs:
               run: |
                   $src = "build/bin-server/LOICollectionA"
                   if (-not (Test-Path $src)) { throw "build output missing: $src" }
-                  New-Item -ItemType Directory -Force -Path "server/plugins" | Out-Null
-                  Copy-Item -Path $src -Destination "server/plugins/" -Recurse -Force
-                  Get-ChildItem "server/plugins/LOICollectionA" | Select-Object Name
+                  New-Item -ItemType Directory -Force -Path "server/mods" | Out-Null
+                  Copy-Item -Path $src -Destination "server/mods/" -Recurse -Force
+                  Get-ChildItem "server/mods/LOICollectionA" | Select-Object Name
 
             - name: Prepare server
               shell: pwsh
@@ -155,12 +155,15 @@ jobs:
 
                   function Read-ServerLog {
                       param([string]$Stdout)
+                      $parts = @()
                       $file = "server/logs/latest.log"
                       if (Test-Path $file) {
                           $text = Read-Shared $file
-                          if ($text) { return $text }
+                          if ($text) { $parts += $text }
                       }
-                      return Read-Shared $Stdout
+                      $out = Read-Shared $Stdout
+                      if ($out) { $parts += $out }
+                      return ([regex]::Replace(($parts -join "`r`n"), "\x1b\[[0-9;]*m", ""))
                   }
 
                   function Enable-AllFeatures {
@@ -255,7 +258,7 @@ jobs:
                       foreach ($i in 1..900) {
                           Start-Sleep -Seconds 1
                           $waited = $i
-                          if ((Read-ServerLog $stdout) -match "(?m)^\[.*?\]\[TestMain\] done: ") { $finished = $true; break }
+                          if ((Read-ServerLog $stdout) -match "\[TestMain\] done: ") { $finished = $true; break }
                           if ($proc.HasExited) { break }
                           if ($i % 30 -eq 0) { Write-Host "[$Tag] waiting for the test suite, ${i}s..." }
                       }
@@ -303,7 +306,7 @@ jobs:
 
                       $m = [regex]::Match(
                           $final,
-                          "(?m)^\[.*?\]\[TestMain\] done: (\d+) passed(?:, (\d+) failed)?(?:, (\d+) skipped)?(?:, (\d+) disabled)?"
+                          "(?m)\[TestMain\] done: (\d+) passed(?:, (\d+) failed)?(?:, (\d+) skipped)?(?:, (\d+) disabled)?"
                       )
                       if ($finished -and $m.Success) {
                           $passed = [int]$m.Groups[1].Value
