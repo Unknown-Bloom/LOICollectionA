@@ -196,7 +196,7 @@ jobs:
                   function Invoke-Suite {
                       param([string]$Tag, [switch]$EnableAll)
 
-                      $cfg = "server/plugins/LOICollectionA/config/config.json"
+                      $cfg = "server/mods/LOICollectionA/config/config.json"
 
                       if ($EnableAll) {
                           Enable-AllFeatures -ConfigPath $cfg
