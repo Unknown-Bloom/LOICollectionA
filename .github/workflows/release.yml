@@ -100,12 +100,12 @@ jobs:
                     Write-Error "::error::No valid semantic tags (vX.Y.Z) found. Release aborted."
                     exit 1
                 } else {
-                    if ($tags.Count -eq 1) {
-                        $latestTag = $tags
+                    $latestTag = $tags | Select-Object -First 1
+                    $prevTag = git tag --merged $latestTag --sort=-v:refname |
+                        Where-Object { $_ -match '^v\d+\.\d+\.\d+$' -and $_ -ne $latestTag } |
+                        Select-Object -First 1
+                    if (-not $prevTag) {
                         $prevTag = git rev-list --max-parents=0 HEAD
-                    } else {
-                        $latestTag = $tags[0]
-                        $prevTag = $tags[1]
                     }
 
                     "current_tag=$latestTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -207,10 +207,10 @@ jobs:
                         if (-not $sortedCategories.ContainsKey($currentCategory)) {
                             $sortedCategories[$currentCategory] = @()
                         }
-                        $sortedCategories[$currentCategory] += "- $content"
+                        $sortedCategories[$currentCategory] += $content
                     } else {
                         if ($currentCategory -ne $null) {
-                            $sortedCategories[$currentCategory] += "- $line"
+                            $sortedCategories[$currentCategory] += $line
                         }
                     }
                 }
