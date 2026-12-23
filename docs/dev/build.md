@@ -18,7 +18,7 @@ xmake repo -u
 
 | 依赖 | 版本 |
 | --- | --- |
-| levilamina | 26.60.12 |
+| levilamina | 26.60.14 |
 | sqlitecpp | 3.3.3 |
 | nlohmann_json | 3.12.0 |
 | asio | 1.36.0 |

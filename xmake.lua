@@ -13,7 +13,7 @@ option("target_type")
 option_end()
 
 add_requires("sqlitecpp 3.3.3", {configs = {shared = false}})
-add_requires("levilamina 26.60.12", {configs = {target_type = get_config("target_type")}})
+add_requires("levilamina 26.60.14", {configs = {target_type = get_config("target_type")}})
 add_requires(
     "levibuildscript",
     "preloader 1.16.2",

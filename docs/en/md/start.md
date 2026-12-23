@@ -45,7 +45,7 @@ lip install --upgrade github.com/Unknown-Bloom/LOICollectionA
 
 | Name | Version |
 | --- | --- |
-| LeviLamina | 26.60.12 |
+| LeviLamina | 26.60.14 |
 
 > Please manually download the version-compatible prerequisite components. If you are unsure about version compatibility, it is recommended to use lip installation instead.
 

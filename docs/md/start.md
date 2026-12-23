@@ -45,7 +45,7 @@ lip install --upgrade github.com/Unknown-Bloom/LOICollectionA
 
 | 名称 | 版本 |
 | --- | --- |
-| LeviLamina | 26.60.12 |
+| LeviLamina | 26.60.14 |
 
 > 请您手动下载版本兼容的前置组件。若不确定版本兼容性，建议改用 lip 安装。
 
