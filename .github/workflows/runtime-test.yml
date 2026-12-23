@@ -4,7 +4,7 @@ on:
     workflow_dispatch:
         inputs:
             levilamina_version:
-                description: "LeviLamina version to install, e.g. 26.60.12. Leave empty to read it from tooth.json."
+                description: "LeviLamina version to install, e.g. 26.60.14. Leave empty to read it from xmake.lua."
                 required: false
                 default: ""
     schedule:
