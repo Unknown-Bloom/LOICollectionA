@@ -46,7 +46,6 @@ namespace LOICollection::frontend::ir::hir {
         std::unordered_set<const ASTNode*> hoistedConstants;
         std::vector<std::reference_wrapper<ASTNode>> bodyOrder;
         std::size_t methodCount = 0;
-        std::size_t forInCounter = 0;
         std::size_t declarativeCounter = 0;
         std::vector<LocalId> declarativeReceivers;
         bool lastPartWasDeclaration = false;
