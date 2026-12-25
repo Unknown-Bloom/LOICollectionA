@@ -100,6 +100,8 @@ namespace LOICollection::frontend::ir {
 
         [[nodiscard]] LOICOLLECTION_A_NDAPI CycleCollector& heap() const { return *mHeap; }
 
+        [[nodiscard]] UiState* uiState() const noexcept { return this->globals ? this->globals->uiState.get() : nullptr; }
+
         LOICOLLECTION_A_NDAPI DiagnosticEngine& diagnosticsEngine() { return diagnostics; }
 
         LOICOLLECTION_A_NDAPI static ValueNode::ValueType callFunctionRef(
@@ -135,6 +137,7 @@ namespace LOICollection::frontend::ir {
             bool hasPending = false;
 
             int returnReg = -1;
+            bool topLevel = false;
 
             std::size_t budgetStringBytes = 0;
 

@@ -38,12 +38,7 @@ namespace ObservableStringClass {
             std::get<std::string>(args[0]), ll::ui::ObservableOptions{ std::get<bool>(args[1]) }
         );
 
-        auto obj = std::make_shared<Object>();
-        obj->className = "ObservableString";
-        obj->classIndex = -1;
-        obj->native = handle;
-
-        return obj;
+        return finalizeObservable("ObservableString", std::move(handle), args);
     }
 
     bool isClientWritable(const ObjectRef& self, const CallbackTypeValues&) {
@@ -96,6 +91,7 @@ namespace ObservableStringClass {
 
         classes.registerClass("ObservableString", {});
         classes.registerConstructor("ObservableString", makeObservableString, { ParamType::STRING, ParamType::BOOL });
+        classes.registerConstructor("ObservableString", makeObservableString, { ParamType::STRING, ParamType::BOOL, ParamType::STRING });
         classes.registerMethod("ObservableString", "isClientWritable", isClientWritable, {});
         classes.registerMethod("ObservableString", "getData", getData, {});
         classes.registerMethod("ObservableString", "setData", setData, { ParamType::STRING });

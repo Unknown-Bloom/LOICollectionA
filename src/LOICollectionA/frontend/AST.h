@@ -17,6 +17,7 @@
 namespace LOICollection::frontend {
     struct Object;
     using ObjectRef = std::shared_ptr<Object>;
+    class UiState;
     struct ArrayValue;
     using ArrayRef = std::shared_ptr<ArrayValue>;
     struct FunctionRef;
@@ -1452,11 +1453,10 @@ namespace LOICollection::frontend {
     struct GlobalsTable : std::unordered_map<std::string, ValueNode::ValueType> {
         std::shared_ptr<sandbox::SandboxBudget> budgetOwner;
         std::size_t budgetStringBytes = 0;
+        std::shared_ptr<UiState> uiState;
 
-        ~GlobalsTable() {
-            if (budgetOwner)
-                budgetOwner->releaseBytes(budgetStringBytes);
-        }
+        GlobalsTable();
+        ~GlobalsTable();
     };
 
     struct FunctionRef {

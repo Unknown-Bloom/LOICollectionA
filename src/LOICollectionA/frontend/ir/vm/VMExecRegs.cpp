@@ -11,6 +11,7 @@
 
 #include "LOICollectionA/frontend/Callback.h"
 #include "LOICollectionA/frontend/Unicode.h"
+#include "LOICollectionA/frontend/runtime/UiState.h"
 
 #include "LOICollectionA/utils/core/MathUtils.h"
 
@@ -92,17 +93,23 @@ namespace LOICollection::frontend::ir {
         if (!table.budgetOwner)
             table.budgetOwner = this->mBudget;
 
+        ValueNode::ValueType stored = val;
+        if (frame.topLevel && table.uiState) {
+            if (auto* object = std::get_if<ObjectRef>(&stored); object && *object)
+                *object = table.uiState->adoptVariable(name, *object);
+        }
+
         const auto existing = table.find(name);
         if (!adjustRetainedBytes(
                 table.budgetOwner, table.budgetStringBytes,
                 existing == table.end() ? 0 : retainedBytes(existing->second),
-                retainedBytes(val)
+                retainedBytes(stored)
             )) {
             this->failBudget(sandbox::SandboxBudget::Violation::TotalByteLimit, "Script variable exceeds the memory budget");
             return;
         }
 
-        table[name] = val;
+        table[name] = std::move(stored);
     }
 
     bool VM::pushFrame(Frame&& frame) {

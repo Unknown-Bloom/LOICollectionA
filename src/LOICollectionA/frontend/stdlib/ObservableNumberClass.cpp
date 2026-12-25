@@ -65,12 +65,7 @@ namespace ObservableNumberClass {
             std::get<float>(args[0]), ll::ui::ObservableOptions{ std::get<bool>(args[1]) }
         );
 
-        auto obj = std::make_shared<Object>();
-        obj->className = "ObservableNumber";
-        obj->classIndex = -1;
-        obj->native = handle;
-
-        return obj;
+        return finalizeObservable("ObservableNumber", std::move(handle), args);
     }
 
     ll::Expected<ObjectRef> makeObservableNumberFromInt(const CallbackTypeValues& args) {
@@ -79,12 +74,7 @@ namespace ObservableNumberClass {
             static_cast<float>(std::get<int>(args[0])), ll::ui::ObservableOptions{ std::get<bool>(args[1]) }
         );
 
-        auto obj = std::make_shared<Object>();
-        obj->className = "ObservableNumber";
-        obj->classIndex = -1;
-        obj->native = handle;
-
-        return obj;
+        return finalizeObservable("ObservableNumber", std::move(handle), args);
     }
 
     bool isClientWritable(const ObjectRef& self, const CallbackTypeValues&) {
@@ -144,6 +134,8 @@ namespace ObservableNumberClass {
         classes.registerClass("ObservableNumber", {});
         classes.registerConstructor("ObservableNumber", makeObservableNumber, { ParamType::FLOAT, ParamType::BOOL });
         classes.registerConstructor("ObservableNumber", makeObservableNumberFromInt, { ParamType::INT, ParamType::BOOL });
+        classes.registerConstructor("ObservableNumber", makeObservableNumber, { ParamType::FLOAT, ParamType::BOOL, ParamType::STRING });
+        classes.registerConstructor("ObservableNumber", makeObservableNumberFromInt, { ParamType::INT, ParamType::BOOL, ParamType::STRING });
         classes.registerMethod("ObservableNumber", "isClientWritable", isClientWritable, {});
         classes.registerMethod("ObservableNumber", "getData", getData, {});
         classes.registerMethod("ObservableNumber", "setData", setData, { ParamType::INT });

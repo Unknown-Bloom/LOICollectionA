@@ -31,12 +31,7 @@ namespace ObservableUIRawMessageClass {
             return ll::makeStringError("makeObservableUIRawMessage only needs one UIRawMessage parameter");
         }
 
-        auto obj = std::make_shared<Object>();
-        obj->className = "ObservableUIRawMessage";
-        obj->classIndex = -1;
-        obj->native = handle;
-
-        return obj;
+        return finalizeObservable("ObservableUIRawMessage", std::move(handle), args);
     }
 
     bool isClientWritable(const ObjectRef& self, const CallbackTypeValues&) {
@@ -123,6 +118,7 @@ namespace ObservableUIRawMessageClass {
 
         classes.registerClass("ObservableUIRawMessage", {});
         classes.registerConstructor("ObservableUIRawMessage", makeObservableUIRawMessage, { ParamType::OBJECT, ParamType::BOOL });
+        classes.registerConstructor("ObservableUIRawMessage", makeObservableUIRawMessage, { ParamType::OBJECT, ParamType::BOOL, ParamType::STRING });
         classes.registerMethod("ObservableUIRawMessage", "isClientWritable", isClientWritable, {});
         classes.registerMethod("ObservableUIRawMessage", "getData", getData, {});
         classes.registerMethod("ObservableUIRawMessage", "setData", setData, { ParamType::OBJECT });

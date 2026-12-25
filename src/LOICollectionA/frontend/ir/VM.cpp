@@ -198,6 +198,7 @@ namespace LOICollection::frontend::ir {
         }
 
         this->frames.emplace_back(*chunk);
+        this->frames.back().topLevel = true;
         this->localPool.resize(chunk->slotCount);
 
         const HeapLease lease{ this->heap() };

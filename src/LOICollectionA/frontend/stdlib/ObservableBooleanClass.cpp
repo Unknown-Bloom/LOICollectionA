@@ -38,12 +38,7 @@ namespace ObservableBooleanClass {
             std::get<bool>(args[0]), ll::ui::ObservableOptions{ std::get<bool>(args[1]) }
         );
 
-        auto obj = std::make_shared<Object>();
-        obj->className = "ObservableBoolean";
-        obj->classIndex = -1;
-        obj->native = handle;
-
-        return obj;
+        return finalizeObservable("ObservableBoolean", std::move(handle), args);
     }
 
     bool isClientWritable(const ObjectRef& self, const CallbackTypeValues&) {
@@ -96,6 +91,7 @@ namespace ObservableBooleanClass {
 
         classes.registerClass("ObservableBoolean", {});
         classes.registerConstructor("ObservableBoolean", makeObservableBoolean, { ParamType::BOOL, ParamType::BOOL });
+        classes.registerConstructor("ObservableBoolean", makeObservableBoolean, { ParamType::BOOL, ParamType::BOOL, ParamType::STRING });
         classes.registerMethod("ObservableBoolean", "isClientWritable", isClientWritable, {});
         classes.registerMethod("ObservableBoolean", "getData", getData, {});
         classes.registerMethod("ObservableBoolean", "setData", setData, { ParamType::BOOL });

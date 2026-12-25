@@ -9,6 +9,8 @@
 #include <functional>
 #include <unordered_map>
 #include <cstdint>
+#include <type_traits>
+#include <vector>
 
 #include <ll/api/Expected.h>
 #include <ll/api/io/Logger.h>
@@ -87,6 +89,44 @@ namespace LOICollection::form::detail {
         return existing && !existing->scriptId.empty() && !incoming->scriptId.empty()
             && existing->scriptId != incoming->scriptId;
     }
+
+    template <typename Handle>
+    bool handleShowing(const std::shared_ptr<Handle>& handle) {
+        if constexpr (requires { handle->base->isShowing(); })
+            if (handle->base && handle->base->isShowing())
+                return true;
+
+        if constexpr (requires { handle->box->isShowing(); })
+            if (handle->box && handle->box->isShowing())
+                return true;
+
+        return false;
+    }
+
+    template <typename Registry>
+    bool isShowingIn(const Registry& registry, const std::string& uuid, const std::string& formId, const std::string& scriptId) {
+        const auto owner = registry.find(uuid);
+        if (owner == registry.end())
+            return false;
+
+        const auto handle = owner->second.find(formId);
+        return handle != owner->second.end() && handle->second->scriptId == scriptId && handleShowing(handle->second);
+    }
+
+    template <typename Handle>
+    void closeHandle(const std::shared_ptr<Handle>& handle) {
+        if constexpr (requires { handle->base->close(); }) {
+            if (handle->base && handle->base->isShowing()) {
+                [[maybe_unused]] auto result = handle->base->close();
+            }
+        }
+
+        if constexpr (requires { handle->box->close(); }) {
+            if (handle->box && handle->box->isShowing()) {
+                [[maybe_unused]] auto result = handle->box->close();
+            }
+        }
+    }
 }
 
 namespace LOICollection::form {
@@ -104,6 +144,51 @@ namespace LOICollection::form {
         std::unordered_map<std::string, ValueCallback> values;
         std::unordered_map<std::string, RequestCallback> requests;
         std::unordered_map<std::string, Callback> callbacks;
+
+        void closeScriptViews(const std::string& scriptId) {
+            auto prune = [&scriptId](auto& registry) {
+                using HandleRef = typename std::decay_t<decltype(registry)>::mapped_type::mapped_type;
+
+                std::vector<HandleRef> closing;
+                for (auto owner = registry.begin(); owner != registry.end();) {
+                    auto& handles = owner->second;
+                    for (auto handle = handles.begin(); handle != handles.end();) {
+                        if (handle->second->scriptId != scriptId) {
+                            ++handle;
+                            continue;
+                        }
+
+                        closing.push_back(handle->second);
+                        handle = handles.erase(handle);
+                    }
+
+                    if (handles.empty())
+                        owner = registry.erase(owner);
+                    else
+                        ++owner;
+                }
+
+                for (const auto& handle : closing)
+                    closeHandle(handle);
+            };
+
+            prune(this->forms);
+            prune(this->boxs);
+            prune(this->paginatedForms);
+            prune(this->scriptForms);
+        }
+
+        void loadChunk(const std::string& scriptId, const std::shared_ptr<frontend::ir::Chunk>& chunk) {
+            if (auto old = this->cache.find(scriptId); old != this->cache.end())
+                frontend::ir::ChunkCacheRegistry::getInstance().release(old->second.get());
+
+            this->cache.insert_or_assign(scriptId, chunk);
+            this->closeScriptViews(scriptId);
+            frontend::runtime::ProcScheduler::getInstance().cancelScript(scriptId);
+            frontend::runtime::ScriptVMRegistry::getInstance().releaseScript(scriptId);
+            frontend::runtime::ScriptHeapRegistry::getInstance().release(scriptId);
+            warnIfMissingPermission(scriptId);
+        }
     };
 
     GUIManager::GUIManager() : mImpl(std::make_unique<Impl>()) {}
@@ -222,14 +307,7 @@ namespace LOICollection::form {
                         ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA")
                             ->warn("script '{}' has a stale debug package — loaded without debug info", id);
 
-                if (auto old = this->mImpl->cache.find(id); old != this->mImpl->cache.end())
-                    frontend::ir::ChunkCacheRegistry::getInstance().release(old->second.get());
-                this->mImpl->cache.insert_or_assign(id, std::make_shared<frontend::ir::Chunk>(std::move(*chunk)));
-                this->mImpl->globals.insert_or_assign(id, std::unordered_map<std::string, std::shared_ptr<frontend::GlobalsTable>>{});
-                frontend::runtime::ProcScheduler::getInstance().cancelScript(id);
-                frontend::runtime::ScriptVMRegistry::getInstance().releaseScript(id);
-                frontend::runtime::ScriptHeapRegistry::getInstance().release(id);
-                warnIfMissingPermission(id);
+                this->mImpl->loadChunk(id, std::make_shared<frontend::ir::Chunk>(std::move(*chunk)));
                 return {};
             }
         }
@@ -252,13 +330,7 @@ namespace LOICollection::form {
                 this->writeFile(packagePath + ".dbg", *debug);
         }
 
-        if (auto old = this->mImpl->cache.find(id); old != this->mImpl->cache.end())
-            frontend::ir::ChunkCacheRegistry::getInstance().release(old->second.get());
-        this->mImpl->cache.insert_or_assign(id, compiled);
-        this->mImpl->globals.insert_or_assign(id, std::unordered_map<std::string, std::shared_ptr<frontend::GlobalsTable>>{});
-        frontend::runtime::ProcScheduler::getInstance().cancelScript(id);
-        frontend::runtime::ScriptVMRegistry::getInstance().releaseScript(id);
-        warnIfMissingPermission(id);
+        this->mImpl->loadChunk(id, compiled);
 
         return {};
     }
@@ -308,6 +380,12 @@ namespace LOICollection::form {
         if (this->mImpl->cache.contains(id)) {
             auto cached = this->mImpl->cache.at(id);
 
+            if (isShowingIn(this->mImpl->forms, ownerId, formId, id)
+                || isShowingIn(this->mImpl->boxs, ownerId, formId, id)
+                || isShowingIn(this->mImpl->paginatedForms, ownerId, formId, id)
+                || isShowingIn(this->mImpl->scriptForms, ownerId, formId, id))
+                return {};
+
             auto mCtx = ctx ? ctx : std::make_shared<frontend::ArrayValue>();
             frontend::Context context{ std::ref(player), mCtx };
             context.scriptId = id;
@@ -343,6 +421,18 @@ namespace LOICollection::form {
 
         if (this->mImpl->cache.contains(id)) {
             auto cached = this->mImpl->cache.at(id);
+
+            bool showing = false;
+            switch (type) {
+                case GUIManagerType::CustomForm: showing = isShowingIn(this->mImpl->forms, ownerId, formId, id); break;
+                case GUIManagerType::MessageBox: showing = isShowingIn(this->mImpl->boxs, ownerId, formId, id); break;
+                case GUIManagerType::PaginatedForm: showing = isShowingIn(this->mImpl->paginatedForms, ownerId, formId, id); break;
+                case GUIManagerType::ScriptForm: showing = isShowingIn(this->mImpl->scriptForms, ownerId, formId, id); break;
+                default: break;
+            }
+
+            if (showing)
+                return {};
 
             auto mCtx = ctx ? ctx : std::make_shared<frontend::ArrayValue>();
             frontend::Context context{ std::ref(player), mCtx };
