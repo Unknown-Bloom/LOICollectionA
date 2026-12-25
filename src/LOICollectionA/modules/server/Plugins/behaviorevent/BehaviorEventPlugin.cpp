@@ -1082,11 +1082,26 @@ namespace LOICollection::server::Plugins {
 
         return this->getBehaviorEventLog()->readOrdered(data)
             .transform([](std::vector<BehaviorEventLog::OrderedRow> const& rows) -> std::vector<std::string> {
-                std::vector<std::string> result;
-                result.reserve(rows.size());
+                std::map<std::string, std::string> events;
+                for (auto const& ordered : rows) {
+                    auto const& data = ordered.row;
+                    std::string id = std::format("{}_{}.{}.{}.{}:{}",
+                        readBehaviorEventLogFieldOf(data, "event_name"),
+                        readBehaviorEventLogFieldOf(data, "event_time"),
+                        readBehaviorEventLogFieldOf(data, "position_x"),
+                        readBehaviorEventLogFieldOf(data, "position_y"),
+                        readBehaviorEventLogFieldOf(data, "position_z"),
+                        readBehaviorEventLogFieldOf(data, "position_dimension")
+                    );
 
-                for (auto const& ordered : rows)
-                    result.emplace_back(std::to_string(ordered.id));
+                    events.insert_or_assign(std::move(id), std::to_string(ordered.id));
+                }
+
+                std::vector<std::string> result;
+                result.reserve(events.size());
+
+                for (auto& [id, key] : events)
+                    result.emplace_back(std::move(key));
 
                 return result;
             });
