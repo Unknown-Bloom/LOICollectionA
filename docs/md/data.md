@@ -162,7 +162,7 @@
                 "CleanThresholdEvent": 10000, // 行为事件清理阈值
                 "CleanDatabaseInterval": 1, // 数据库自动清理间隔（单位为小时）
                 "RefreshIntervalInMinutes": 5, // 行为事件记录间隔（单位为分钟）
-                "SingleBacktrackingQuantity": 2000, // 单次回溯事件数量（注：数量越大，单 tick 内处理的事件就越多，可能会导致服务器滞留直至完成处理）
+                "SingleBacktrackingQuantity": 2000, // 单次回溯事件数量上限（超过上限将拒绝执行；上限内会批量写入区块并在单 tick 内完成）
                 "Events": { // 行为事件配置
                     "onPlayerConnect": { // 玩家连接事件
                         "ModuleEnabled": true, // 是否启用该事件

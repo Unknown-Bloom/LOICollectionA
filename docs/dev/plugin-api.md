@@ -230,9 +230,9 @@ if (!result && result.error().code() == WalletPlugin::makeErrorCode(WalletPlugin
 | `getEventsWithin(int hours, int limit = -1)` | 取指定小时数内的事件 |
 | `getEvents(conditions, filter = {}, limit = -1)` | 按条件与自定义过滤器查询 |
 | `getEventsByPosition(dimension, filter(x,y,z), limit = -1)` | 按坐标范围查询 |
-| `filter(const std::vector<std::string>& ids)` | 过滤出仍存在的事件 id |
+| `filter(const std::vector<std::string>& ids)` | 过滤出仍存在的事件 id，并按事件顺序返回 |
 | `write(const BehaviorEventPlugin::Event&)` | 写入一个事件，返回其 id |
-| `back(const std::vector<std::string>& ids)` | 回溯（读取）指定事件 |
+| `back(const std::vector<std::string>& ids)` | 批量回溯指定事件（按事件顺序归并最终状态后写入区块并按子区块发包；事件数超过 `SingleBacktrackingQuantity` 时拒绝） |
 | `clean(int hours)` | 清理早于指定小时数的事件 |
 | `setExecutor(const ll::coro::Executor&)` | 设置异步执行器 |
 
@@ -246,10 +246,18 @@ if (!result && result.error().code() == WalletPlugin::makeErrorCode(WalletPlugin
 using Row  = std::unordered_map<std::string, std::string>;
 using Rows = std::unordered_map<std::string, Row>;
 
+struct OrderedRow {
+    BlockId id = 0;
+    Row row;
+    std::int64_t order = 0;
+    std::int64_t timestamp = 0;
+};
+
 struct PreparedEvent {
     std::string name;      // 事件名，如 "onPlayerChat"
     std::string type;      // 事件类型
     std::int64_t timestamp = 0;
+    std::int64_t order = 0; // 严格递增事件顺序号，0 表示未设置（读取时按时间戳与 id 回退排序）
     std::int64_t actor = 0;
     std::int64_t posX = 0;
     std::int64_t posY = 0;
@@ -264,6 +272,7 @@ struct PreparedEvent {
 | `append(const PreparedEvent&)` | 写入单个事件，返回 `BlockId` |
 | `appendMany(std::span<const PreparedEvent>)` | 批量写入，返回 `BlockId` 列表 |
 | `read(BlockId)` / `read(std::span<const BlockId>)` | 读取单个 / 批量事件为 `Row` / `Rows` |
+| `readOrdered(std::span<const BlockId>)` | 批量读取并按事件顺序（`event_order`，旧数据回退 `timestamp + id`）升序返回 `OrderedRow` |
 | `all(size_t limit = 0)` | 全部事件 id（`0` 表示不限） |
 | `count()` | 事件总数 |
 | `byTimeRange(from, to, limit = 0)` | 按时间区间查询 |

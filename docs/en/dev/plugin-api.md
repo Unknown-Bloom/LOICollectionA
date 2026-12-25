@@ -230,9 +230,9 @@ Headers: `LOICollectionA/include/server/Plugins/behaviorevent/BehaviorEventPlugi
 | `getEventsWithin(int hours, int limit = -1)` | Gets events within the given number of hours |
 | `getEvents(conditions, filter = {}, limit = -1)` | Queries by conditions and a custom filter |
 | `getEventsByPosition(dimension, filter(x,y,z), limit = -1)` | Queries by coordinate range |
-| `filter(const std::vector<std::string>& ids)` | Narrows to event ids that still exist |
+| `filter(const std::vector<std::string>& ids)` | Narrows to event ids that still exist, ordered by event order |
 | `write(const BehaviorEventPlugin::Event&)` | Writes an event and returns its id |
-| `back(const std::vector<std::string>& ids)` | Backtracks (reads) the given events |
+| `back(const std::vector<std::string>& ids)` | Rolls back the given events in bulk (merges final state in event order, writes chunks and sends one packet per affected subchunk; rejects requests above `SingleBacktrackingQuantity`) |
 | `clean(int hours)` | Cleans up events older than the given number of hours |
 | `setExecutor(const ll::coro::Executor&)` | Sets the asynchronous executor |
 
@@ -246,10 +246,18 @@ Data structures:
 using Row  = std::unordered_map<std::string, std::string>;
 using Rows = std::unordered_map<std::string, Row>;
 
+struct OrderedRow {
+    BlockId id = 0;
+    Row row;
+    std::int64_t order = 0;
+    std::int64_t timestamp = 0;
+};
+
 struct PreparedEvent {
     std::string name;      // event name, e.g. "onPlayerChat"
     std::string type;      // event type
     std::int64_t timestamp = 0;
+    std::int64_t order = 0; // strictly increasing event order, 0 means unset (reads fall back to timestamp + id)
     std::int64_t actor = 0;
     std::int64_t posX = 0;
     std::int64_t posY = 0;
@@ -264,6 +272,7 @@ struct PreparedEvent {
 | `append(const PreparedEvent&)` | Writes one event, returning a `BlockId` |
 | `appendMany(std::span<const PreparedEvent>)` | Writes in bulk, returning a list of `BlockId` |
 | `read(BlockId)` / `read(std::span<const BlockId>)` | Reads one / many events as `Row` / `Rows` |
+| `readOrdered(std::span<const BlockId>)` | Reads in bulk and returns `OrderedRow` sorted ascending by event order (`event_order`, falling back to `timestamp + id` for legacy rows) |
 | `all(size_t limit = 0)` | Every event id (`0` means unlimited) |
 | `count()` | Total number of events |
 | `byTimeRange(from, to, limit = 0)` | Queries by time range |
