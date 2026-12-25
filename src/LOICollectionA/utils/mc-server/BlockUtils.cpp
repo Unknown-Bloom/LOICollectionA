@@ -11,7 +11,6 @@
 #include <mc/world/level/ChunkLocalHeight.h>
 
 #include <mc/world/level/block/Block.h>
-#include <mc/world/level/block/BlockChangeContext.h>
 #include <mc/world/level/block/actor/BlockActor.h>
 
 #include <mc/world/level/chunk/LevelChunk.h>
@@ -57,16 +56,6 @@ namespace BlockUtils {
         BlockSource& mBlockSource = mDimension->getBlockSourceFromMainChunkSource();
         BlockActor* mBlockEntity = mBlockSource.getBlockEntity(pos);
         return mBlockEntity ? std::optional(mBlockEntity) : std::nullopt;
-    }
-
-    void setBlock(const BlockPos& pos, int dimension, const CompoundTag& nbt) {
-        if (!isValidRange(pos, dimension))
-            return;
-
-        auto mDimension = ll::service::getLevel()->getDimension(dimension).lock();
-        BlockSource& mBlockSource = mDimension->getBlockSourceFromMainChunkSource();
-        if (auto mBlock = Block::tryGetFromRegistry(nbt); mBlock.has_value()) 
-            mBlockSource.setBlock(pos, mBlock.value(), 3, nullptr, BlockChangeContext(StatelessBlockChangeContext::Commands));
     }
 
     void setBlockEntity(const BlockPos& pos, int dimension, const CompoundTag& nbt) {
