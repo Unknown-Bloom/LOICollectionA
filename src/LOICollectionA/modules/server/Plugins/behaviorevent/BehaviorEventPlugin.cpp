@@ -1204,7 +1204,7 @@ namespace LOICollection::server::Plugins {
             }
 
             auto allIds = std::move(query);
-            [log, logger, inputs = std::move(inputs), batches = std::move(batches), allIds = std::move(allIds), databaseMs]() -> ll::coro::CoroTask<> {
+            ll::coro::keepThis([log, logger, inputs = std::move(inputs), batches = std::move(batches), allIds = std::move(allIds), databaseMs]() -> ll::coro::CoroTask<> {
                 auto started = std::chrono::steady_clock::now();
                 std::int64_t applyMs = 0;
                 BehaviorEventRestoreResult applied;
