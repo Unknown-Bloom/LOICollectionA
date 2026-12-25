@@ -65,7 +65,7 @@ TEST(BlockUtilsTest, BlockGetAndSetBlockEntity) {
     EXPECT_EQ(blockEntity.value()->mType, BlockActorType::Chest);
 
     if (origin.has_value()) {
-        placeBlock(BlockPos(0, 0, 0), origin.value());
+        placeBlock(BlockPos(0, 0, 0), *origin.value());
     } else if (originBlockEntity.has_value()) {
         CompoundTag mOriginTag;
         originBlockEntity.value()->save(mOriginTag, *SaveContextFactory::createCloneSaveContext());
