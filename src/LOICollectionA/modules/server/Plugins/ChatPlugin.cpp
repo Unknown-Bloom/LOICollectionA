@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -67,7 +68,13 @@ namespace LOICollection::server::Plugins {
     };
 
     struct ChatPlugin::Impl {
-        LRUKCache<std::string, std::vector<std::string>> BlacklistCache;
+        struct BlacklistSnapshot {
+            std::uint64_t revision = 0;
+            std::vector<std::string> ids;
+            std::unordered_map<std::string, std::string> targets;
+        };
+
+        LRUKCache<std::string, BlacklistSnapshot> BlacklistCache;
 
         std::atomic<bool> mRegistered{ false };
 
@@ -86,6 +93,41 @@ namespace LOICollection::server::Plugins {
         ll::event::ListenerPtr PlayerJoinEventListener;
 
         Impl() : BlacklistCache(100, 100) {}
+
+        ll::Expected<std::shared_ptr<BlacklistSnapshot>> blacklistSnapshot(std::string const& uuid) {
+            if (!this->blacklist.has_value())
+                return ll::makeStringError("blacklist table is not available");
+
+            auto revision = LOICollection::data::typedTableRevision();
+            if (auto cached = this->BlacklistCache.get(uuid); cached.has_value() && (*cached)->revision == revision)
+                return *cached;
+
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                revision = LOICollection::data::typedTableRevision();
+                auto rows = this->blacklist->getRows(FindMode::And, {
+                    { ChatBlacklistCol::author, uuid }
+                });
+                if (!rows.has_value())
+                    return ll::Unexpected(rows.error());
+
+                if (LOICollection::data::typedTableRevision() != revision)
+                    continue;
+
+                auto snapshot = std::make_shared<BlacklistSnapshot>();
+                snapshot->revision = revision;
+                snapshot->ids.reserve(rows->size());
+                for (auto const& [id, row] : *rows) {
+                    snapshot->ids.push_back(id);
+                    if (auto it = row.find("target"); it != row.end())
+                        snapshot->targets.emplace(it->second, id);
+                }
+
+                this->BlacklistCache.put(uuid, snapshot);
+                return snapshot;
+            }
+
+            return ll::makeStringError("blacklist changed while reading");
+        }
     };
 
     ChatPlugin::ChatPlugin() : mImpl(std::make_unique<Impl>()) {};
@@ -556,19 +598,21 @@ namespace LOICollection::server::Plugins {
                         {}, event.self().getXuid(), {}
                     );
 
-                    ll::service::getLevel()->forEachPlayer([this, &packet, &player = event.self()](Player& mTarget) -> bool {
+                    auto snapshot = this->mImpl->blacklistSnapshot(event.self().getUuid().asString());
+                    if (!snapshot.has_value()) {
+                        modules::defaultErrorHandler<ChatPlugin>(snapshot.error());
+                        return;
+                    }
+
+                    auto const& targets = snapshot.value()->targets;
+                    ll::service::getLevel()->forEachPlayer([&packet, &targets](Player& mTarget) -> bool {
                         if (mTarget.isSimulatedPlayer())
                             return true;
 
-                        this->getBlacklist(mTarget, player)
-                            .transform([&packet, &mTarget](const std::string& id) -> void {
-                                if (!id.empty())
-                                    return;
+                        if (targets.contains(mTarget.getUuid().asString()))
+                            return true;
 
-                                packet.sendTo(mTarget);
-                            })
-                            .or_else(modules::defaultErrorHandler<ChatPlugin>);
-                        
+                        packet.sendTo(mTarget);
                         return true;
                     });
                 })
@@ -623,14 +667,8 @@ namespace LOICollection::server::Plugins {
         };
 
         return this->mImpl->blacklist->setRow(mTismestamp, mData)
-            .transform([this, mObject, mTargetObject, mTismestamp, &player]() -> void {
+            .transform([this, mTargetObject, &player]() -> void {
                 this->getLogger()->info(fmt::runtime(LOICollectionAPI::CallbackUtils::getInstance().translate(tr({}, "chat.log5"), player)), mTargetObject);
-
-                if (this->mImpl->BlacklistCache.contains(mObject)) {
-                    this->mImpl->BlacklistCache.update(mObject, [mTismestamp](std::shared_ptr<std::vector<std::string>> mList) -> void {
-                        mList->push_back(mTismestamp);
-                    });
-                }
             });
     }
 
@@ -688,10 +726,6 @@ namespace LOICollection::server::Plugins {
                 return this->mImpl->blacklist->del(id)
                     .transform([this, id, &player]() -> void { 
                         this->getLogger()->info(fmt::runtime(LOICollectionAPI::CallbackUtils::getInstance().translate(tr({}, "chat.log6"), player)), id);
-
-                        this->mImpl->BlacklistCache.update(player.getUuid().asString(), [id](std::shared_ptr<std::vector<std::string>> mList) -> void {
-                            mList->erase(std::remove(mList->begin(), mList->end(), id), mList->end());
-                        });
                     });
             });
     }
@@ -749,10 +783,12 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(ChatPluginErrorCode::Invalid));
 
-        return this->mImpl->blacklist->findFirst(FindMode::And, {
-            { ChatBlacklistCol::target, target.getUuid().asString() },
-            { ChatBlacklistCol::author, player.getUuid().asString() }
-        });
+        auto snapshot = this->mImpl->blacklistSnapshot(player.getUuid().asString());
+        if (!snapshot.has_value())
+            return ll::Unexpected(snapshot.error());
+
+        auto it = snapshot.value()->targets.find(target.getUuid().asString());
+        return it == snapshot.value()->targets.end() ? std::string{} : it->second;
     }
 
     ll::Expected<std::vector<std::string>> ChatPlugin::getTitles(Player& player) {
@@ -768,17 +804,11 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid()) 
             return ll::makeErrorCodeError(makeErrorCode(ChatPluginErrorCode::Invalid));
 
-        std::string uuid = player.getUuid().asString();
-        if (this->mImpl->BlacklistCache.contains(uuid))
-            return *this->mImpl->BlacklistCache.get(uuid).value();
+        auto snapshot = this->mImpl->blacklistSnapshot(player.getUuid().asString());
+        if (!snapshot.has_value())
+            return ll::Unexpected(snapshot.error());
 
-        return this->mImpl->blacklist->find(FindMode::And, {
-            { ChatBlacklistCol::author, uuid }
-        })
-            .transform([this, uuid](const std::vector<std::string>& keys) -> std::vector<std::string> {
-                this->mImpl->BlacklistCache.put(uuid, keys);
-                return keys;
-            });
+        return snapshot.value()->ids;
     }
 
     ll::Expected<std::unordered_map<std::string, std::string>> ChatPlugin::getBlacklistData(const std::string& id) {
@@ -805,13 +835,12 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(ChatPluginErrorCode::Invalid));
 
-        std::string mObject = player.getUuid().asString();
-        if (this->mImpl->BlacklistCache.contains(mObject)) {
-            auto mKeys = this->mImpl->BlacklistCache.get(mObject).value();
-            return std::find(mKeys->begin(), mKeys->end(), id) != mKeys->end();
-        }
+        auto snapshot = this->mImpl->blacklistSnapshot(player.getUuid().asString());
+        if (!snapshot.has_value())
+            return ll::Unexpected(snapshot.error());
 
-        return this->mImpl->blacklist->has(id);
+        auto const& ids = snapshot.value()->ids;
+        return std::find(ids.begin(), ids.end(), id) != ids.end();
     }
 
     bool ChatPlugin::isValid() {
@@ -858,6 +887,7 @@ namespace LOICollection::server::Plugins {
         this->mImpl->chat.reset();
         this->mImpl->titles.reset();
         this->mImpl->blacklist.reset();
+        this->mImpl->BlacklistCache.clear();
         this->mImpl->logger.reset();
         this->mImpl->options = {};
 

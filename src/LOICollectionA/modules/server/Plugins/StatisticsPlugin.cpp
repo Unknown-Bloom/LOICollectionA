@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -88,7 +89,8 @@ namespace LOICollection::server::Plugins {
     struct StatisticsPlugin::Impl {
         std::unordered_map<std::string, std::string> mOnilneTime;
 
-        ll::ConcurrentDenseMap<std::string, ll::ConcurrentDenseMap<std::string, int>> mCache;
+        std::mutex mCacheMutex;
+        std::unordered_map<std::string, std::unordered_map<std::string, int>> mCache;
 
         std::atomic<bool> mRegistered{ false };
 
@@ -139,6 +141,15 @@ namespace LOICollection::server::Plugins {
             if (!this->mImpl->WriteDatabaseTaskRunning.load(std::memory_order_acquire))
                 return;
             
+            std::unordered_map<std::string, std::unordered_map<std::string, int>> snapshot;
+            {
+                std::lock_guard lock(this->mImpl->mCacheMutex);
+                if (this->mImpl->mCache.empty())
+                    return;
+
+                snapshot = this->mImpl->mCache;
+            }
+
             auto transaction = this->mImpl->statistics->tx();
             if (!transaction.has_value()) {
                 modules::defaultErrorHandler<StatisticsPlugin>(transaction.error());
@@ -148,7 +159,7 @@ namespace LOICollection::server::Plugins {
 
             auto& batch = transaction.value();
 
-            for (const auto& it : this->mImpl->mCache) {
+            for (const auto& it : snapshot) {
                 for (const auto& it2 : it.second) {
                     auto column = magic_enum::enum_cast<StatisticsCol>(it2.first);
                     if (!column.has_value())
@@ -174,7 +185,21 @@ namespace LOICollection::server::Plugins {
                 return;
             }
 
-            this->mImpl->mCache.clear();
+            std::lock_guard lock(this->mImpl->mCacheMutex);
+            for (const auto& [uuid, columns] : snapshot) {
+                auto it = this->mImpl->mCache.find(uuid);
+                if (it == this->mImpl->mCache.end())
+                    continue;
+
+                for (const auto& [table, value] : columns) {
+                    auto column = it->second.find(table);
+                    if (column != it->second.end() && column->second == value)
+                        it->second.erase(column);
+                }
+
+                if (it->second.empty())
+                    this->mImpl->mCache.erase(it);
+            }
         });
     }
 
@@ -442,28 +467,58 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(StatisticsPluginErrorCode::Invalid));
 
-        return this->mImpl->statistics->list()
-            .transform([this, type, limit](const std::vector<std::string>& ids) -> std::vector<std::pair<std::string, int>> {
-                std::vector<std::string> mKeys = ids;
+        return this->getStatisticName(type)
+            .and_then([this, type, limit](const std::string& table) -> ll::Expected<std::vector<std::pair<std::string, int>>> {
+                if (table.empty())
+                    return std::vector<std::pair<std::string, int>>{};
 
-                for (const auto& it : this->mImpl->mCache) {
-                    if (std::find(mKeys.begin(), mKeys.end(), it.first) == mKeys.end())
-                        mKeys.emplace_back(it.first);
+                std::unordered_map<std::string, int> cached;
+                {
+                    std::lock_guard lock(this->mImpl->mCacheMutex);
+                    for (const auto& [uuid, columns] : this->mImpl->mCache) {
+                        auto it = columns.find(table);
+                        if (it != columns.end())
+                            cached.emplace(uuid, it->second);
+                    }
                 }
 
-                return mKeys
-                    | std::views::take(limit > 0 ? limit : static_cast<int>(mKeys.size()))
-                    | std::views::transform([this, type](const std::string& key) -> std::pair<std::string, int> { 
-                        auto result = this->getStatistic(key, type);
-                        if (!result.has_value()) {
-                            modules::defaultErrorHandler<StatisticsPlugin>(result.error());
+                auto rows = this->mImpl->statistics->getRows();
+                if (!rows.has_value())
+                    return ll::Unexpected(rows.error());
 
-                            return {};
-                        }
+                std::vector<std::string> keys;
+                std::unordered_map<std::string, int> stored;
+                keys.reserve(rows->size() + cached.size());
+                stored.reserve(rows->size());
 
-                        return std::make_pair(key, result.value());
-                    })
-                    | std::ranges::to<std::vector<std::pair<std::string, int>>>();
+                for (const auto& [uuid, row] : *rows) {
+                    auto it = row.find(table);
+                    stored.emplace(uuid, it == row.end() ? 0 : SystemUtils::toInt(it->second, 0));
+                    keys.push_back(uuid);
+                }
+
+                for (const auto& entry : cached) {
+                    if (std::find(keys.begin(), keys.end(), entry.first) == keys.end())
+                        keys.push_back(entry.first);
+                }
+
+                if (limit > 0 && keys.size() > static_cast<std::size_t>(limit))
+                    keys.resize(static_cast<std::size_t>(limit));
+
+                std::vector<std::pair<std::string, int>> out;
+                out.reserve(keys.size());
+                for (const auto& key : keys) {
+                    auto it = cached.find(key);
+                    if (it != cached.end()) {
+                        out.emplace_back(key, it->second);
+                        continue;
+                    }
+
+                    auto storedIt = stored.find(key);
+                    out.emplace_back(key, storedIt == stored.end() ? 0 : storedIt->second);
+                }
+
+                return out;
             });
     }
 
@@ -476,14 +531,23 @@ namespace LOICollection::server::Plugins {
                 if (table.empty())
                     return 0;
 
-                if (this->mImpl->mCache.contains(uuid) && this->mImpl->mCache[uuid].contains(table))
-                    return this->mImpl->mCache[uuid][table];
+                {
+                    std::lock_guard lock(this->mImpl->mCacheMutex);
+                    auto it = this->mImpl->mCache.find(uuid);
+                    if (it != this->mImpl->mCache.end()) {
+                        auto column = it->second.find(table);
+                        if (column != it->second.end())
+                            return column->second;
+                    }
+                }
 
                 return this->mImpl->statistics->get<int>(uuid, toStatisticsColumn(type), 0)
                     .transform([this, uuid, table](int result) -> int {
-                        this->mImpl->mCache[uuid][table] = result;
+                        std::lock_guard lock(this->mImpl->mCacheMutex);
+                        auto& columns = this->mImpl->mCache[uuid];
+                        auto it = columns.try_emplace(table, result).first;
 
-                        return result;
+                        return it->second;
                     });
             });
     }
@@ -502,12 +566,26 @@ namespace LOICollection::server::Plugins {
         std::string uuid = player.getUuid().asString();
         
         return this->getStatisticName(type)
-            .and_then([this, type, value, uuid, &player](const std::string& table) -> ll::Expected<void> {
-                return this->getStatistic(player, type)
-                    .transform([this, value, uuid, table](int result) -> void {
-                        int mValue = result + value;
+            .and_then([this, type, value, uuid](const std::string& table) -> ll::Expected<void> {
+                if (table.empty())
+                    return {};
 
-                        this->mImpl->mCache[uuid][table] = mValue;
+                {
+                    std::lock_guard lock(this->mImpl->mCacheMutex);
+                    auto& columns = this->mImpl->mCache[uuid];
+                    if (auto it = columns.find(table); it != columns.end()) {
+                        it->second += value;
+                        return {};
+                    }
+                }
+
+                return this->mImpl->statistics->get<int>(uuid, toStatisticsColumn(type), 0)
+                    .transform([this, value, uuid, table](int result) -> void {
+                        std::lock_guard lock(this->mImpl->mCacheMutex);
+                        auto& columns = this->mImpl->mCache[uuid];
+                        auto [it, inserted] = columns.try_emplace(table, result + value);
+                        if (!inserted)
+                            it->second += value;
                     });
             });
     }

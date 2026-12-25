@@ -508,6 +508,79 @@ TEST(TypedTableTest, RangeSelectsRowsInsideBounds) {
     dropDb(path);
 }
 
+TEST(TypedTableTest, GetRowsReturnsAllLiveRowsWithCells) {
+    auto path = tempDb("typed", "get-rows");
+
+    {
+        auto repo = BlockRepository::open(path.string(), 2);
+        ASSERT_TRUE(repo.has_value()) << repo.error().message();
+
+        auto opened = Table::open(**repo, "players");
+        ASSERT_TRUE(opened.has_value()) << opened.error().message();
+        Table& table = *opened;
+
+        ASSERT_TRUE(table.set("r1", ModelCol::name, std::string("alice")).has_value());
+        ASSERT_TRUE(table.set("r1", ModelCol::level, 10).has_value());
+        ASSERT_TRUE(table.set("r2", ModelCol::name, std::string("bob")).has_value());
+        ASSERT_TRUE(table.set("r3", ModelCol::name, std::string("carol")).has_value());
+        ASSERT_TRUE(table.set("r3", ModelCol::muted, true).has_value());
+        ASSERT_TRUE(table.del("r2").has_value());
+
+        auto rows = table.getRows();
+        ASSERT_TRUE(rows.has_value()) << rows.error().message();
+        ASSERT_EQ(rows.value().size(), 2u);
+
+        std::unordered_map<std::string, Table::RowAccessor> indexed;
+        for (const auto& [key, row] : rows.value())
+            indexed.emplace(key, row);
+
+        ASSERT_TRUE(indexed.contains("r1"));
+        EXPECT_EQ(indexed.at("r1").at("name"), "alice");
+        EXPECT_EQ(indexed.at("r1").at("level"), "10");
+        EXPECT_FALSE(indexed.at("r1").contains("muted"));
+
+        ASSERT_TRUE(indexed.contains("r3"));
+        EXPECT_EQ(indexed.at("r3").at("name"), "carol");
+        EXPECT_EQ(indexed.at("r3").at("muted"), "1");
+    }
+    dropDb(path);
+}
+
+TEST(TypedTableTest, GetRowsAppliesConditionsAndRangeRowsFetchesCells) {
+    auto path = tempDb("typed", "get-rows-filtered");
+
+    {
+        auto repo = BlockRepository::open(path.string(), 2);
+        ASSERT_TRUE(repo.has_value()) << repo.error().message();
+
+        auto opened = Table::open(**repo, "players");
+        ASSERT_TRUE(opened.has_value()) << opened.error().message();
+        Table& table = *opened;
+
+        ASSERT_TRUE(table.set("r1", ModelCol::name, std::string("alice")).has_value());
+        ASSERT_TRUE(table.set("r1", ModelCol::level, 10).has_value());
+        ASSERT_TRUE(table.set("r2", ModelCol::name, std::string("bob")).has_value());
+        ASSERT_TRUE(table.set("r2", ModelCol::level, 20).has_value());
+        ASSERT_TRUE(table.set("r3", ModelCol::name, std::string("carol")).has_value());
+        ASSERT_TRUE(table.set("r3", ModelCol::level, 30).has_value());
+
+        auto filtered = table.getRows(FindMode::And, {{Key{ModelCol::level}, "20"}});
+        ASSERT_TRUE(filtered.has_value()) << filtered.error().message();
+        ASSERT_EQ(filtered.value().size(), 1u);
+        EXPECT_EQ(filtered.value().front().first, "r2");
+        EXPECT_EQ(filtered.value().front().second.at("name"), "bob");
+
+        auto ranged = table.rangeRows(ModelCol::level, 10, 20);
+        ASSERT_TRUE(ranged.has_value()) << ranged.error().message();
+        ASSERT_EQ(ranged.value().size(), 2u);
+        EXPECT_EQ(ranged.value().at(0).first, "r1");
+        EXPECT_EQ(ranged.value().at(0).second.at("name"), "alice");
+        EXPECT_EQ(ranged.value().at(1).first, "r2");
+        EXPECT_EQ(ranged.value().at(1).second.at("level"), "20");
+    }
+    dropDb(path);
+}
+
 TEST(TypedTableTest, GetRowAndSetRowRoundTripCells) {
     auto path = tempDb("typed", "row-map");
 

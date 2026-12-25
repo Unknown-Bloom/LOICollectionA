@@ -135,33 +135,28 @@ namespace LOICollection::server::Plugins {
             return ll::Unexpected(saleT.error());
 
         std::unordered_map<std::string, std::string> owners;
-        auto storeKeys = storeT->list();
-        if (!storeKeys.has_value())
-            return ll::Unexpected(storeKeys.error());
-        for (auto const& key : *storeKeys) {
-            auto row = storeT->getRow(key);
-            if (!row.has_value())
-                return ll::Unexpected(row.error());
-            owners[key] = row->contains("owner_uuid") ? row->at("owner_uuid") : "";
+        auto storeRows = storeT->getRows();
+        if (!storeRows.has_value())
+            return ll::Unexpected(storeRows.error());
+        owners.reserve(storeRows->size());
+        for (auto const& [key, row] : *storeRows) {
+            auto it = row.find("owner_uuid");
+            owners[key] = it == row.end() ? "" : it->second;
         }
 
         std::string nowTime = SystemUtils::getNowTime();
         std::string cutoff = SystemUtils::toFormatEpoch(
             std::to_string(SystemUtils::getEpochSeconds() - WINDOW_30D));
 
-        auto saleKeys = saleT->range(StoreSaleCol::time, cutoff, nowTime);
-        if (!saleKeys.has_value())
-            return ll::Unexpected(saleKeys.error());
+        auto saleRows = saleT->rangeRows(StoreSaleCol::time, cutoff, nowTime);
+        if (!saleRows.has_value())
+            return ll::Unexpected(saleRows.error());
 
         std::unordered_map<std::string, QuoteStat> rebuilt;
         std::unordered_set<std::string> sellers7d;
         std::unordered_set<std::string> sellers30d;
 
-        for (auto const& key : *saleKeys) {
-            auto row = saleT->getRow(key);
-            if (!row.has_value())
-                return ll::Unexpected(row.error());
-            auto const& r = *row;
+        for (auto const& [key, r] : *saleRows) {
             if (r.empty() || !r.contains("time") || !r.contains("item_name"))
                 continue;
 
@@ -182,7 +177,7 @@ namespace LOICollection::server::Plugins {
             this->mImpl->mergeStat(stat, price, tax, time, outlier || selfBuy, within7d);
 
             std::string seller = r.contains("seller_uuid") ? r.at("seller_uuid") : "";
-            if (seller.empty()) {
+            if (seller.empty() && r.contains("store_id")) {
                 auto it = owners.find(r.at("store_id"));
                 if (it != owners.end())
                     seller = it->second;

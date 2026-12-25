@@ -755,17 +755,14 @@ namespace LOICollection::server::Plugins {
 
         auto& wallet = *this->mImpl->wallet;
 
-        auto ids = wallet.list();
-        if (!ids.has_value())
-            return ll::Unexpected(ids.error());
+        auto rows = wallet.getRows();
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
 
-        for (const auto& uuid : ids.value()) {
-            auto name = wallet.get<std::string>(uuid, "name", "");
-            if (!name.has_value())
-                return ll::Unexpected(name.error());
-
-            if (!name.value().empty())
-                nameToUuid[name.value()] = uuid;
+        for (const auto& [uuid, row] : *rows) {
+            auto name = row.find("name");
+            if (name != row.end() && !name->second.empty())
+                nameToUuid[name->second] = uuid;
         }
 
         for (const auto& name : names) {
@@ -783,33 +780,28 @@ namespace LOICollection::server::Plugins {
 
         auto& grab = *this->mImpl->grab;
 
-        auto keys = grab.list();
-        if (!keys.has_value())
-            return ll::Unexpected(keys.error());
+        auto rows = grab.getRows();
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
 
         std::string prefix = id + ":";
-        std::vector<std::string> grabKeys;
-        for (const auto& key : keys.value())
-            if (key.rfind(prefix, 0) == 0)
-                grabKeys.emplace_back(key);
-
-        if (grabKeys.empty())
-            return std::vector<std::string>{};
-
         std::vector<std::pair<std::string, long long>> grabs;
-        grabs.reserve(grabKeys.size());
 
-        for (const auto& key : grabKeys) {
-            auto name = grab.get<std::string>(key, "name", "?");
-            if (!name.has_value())
-                return ll::Unexpected(name.error());
+        for (const auto& [key, row] : *rows) {
+            if (key.rfind(prefix, 0) != 0)
+                continue;
 
-            auto amount = grab.get<long long>(key, "amount", 0);
-            if (!amount.has_value())
-                return ll::Unexpected(amount.error());
+            auto name = row.find("name");
+            auto amount = row.find("amount");
 
-            grabs.emplace_back(name.value(), amount.value());
+            grabs.emplace_back(
+                name == row.end() ? std::string("?") : name->second,
+                amount == row.end() ? 0LL : SystemUtils::toLongLong(amount->second, 0)
+            );
         }
+
+        if (grabs.empty())
+            return std::vector<std::string>{};
 
         std::sort(grabs.begin(), grabs.end(), [](const auto& a, const auto& b) {
             return a.second > b.second;

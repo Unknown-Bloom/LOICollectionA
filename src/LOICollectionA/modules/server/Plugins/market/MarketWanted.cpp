@@ -607,54 +607,47 @@ namespace LOICollection::server::Plugins {
     }
 
     ll::Expected<void> MarketWanted::sweepExpired() {
-        return this->mImpl->mTable->list()
-            .and_then([this](const std::vector<std::string>& keys) -> ll::Expected<void> {
-                std::string mScoreboard = this->mImpl->options.TargetScoreboard;
+        auto rows = this->mImpl->mTable->getRows();
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
 
-                for (const auto& id : keys) {
-                    auto row = this->mImpl->mTable->getRow(id);
-                    if (!row.has_value()) {
-                        this->mImpl->logger->warn("MarketWanted: load wanted {} failed: {}", id, row.error().message());
+        std::string mScoreboard = this->mImpl->options.TargetScoreboard;
 
-                        continue;
-                    }
+        for (const auto& [id, data] : *rows) {
+            if (data.empty() || !data.contains("expire_at"))
+                continue;
 
-                    auto data = std::move(row.value());
-                    if (data.empty())
-                        continue;
+            if (SystemUtils::getEpochSeconds() < SystemUtils::toLongLong(data.at("expire_at"), 0))
+                continue;
 
-                    if (SystemUtils::getEpochSeconds() < SystemUtils::toLongLong(data.at("expire_at"), 0))
-                        continue;
+            int total = SystemUtils::toInt(data.at("amount_total"), 0);
+            int filled = SystemUtils::toInt(data.at("amount_filled"), 0);
+            int remaining = std::max(0, total - filled);
+            if (remaining <= 0)
+                continue;
 
-                    int total = SystemUtils::toInt(data.at("amount_total"), 0);
-                    int filled = SystemUtils::toInt(data.at("amount_filled"), 0);
-                    int remaining = std::max(0, total - filled);
-                    if (remaining <= 0)
-                        continue;
+            int refund = SystemUtils::toInt(data.at("unit_price"), 0) * remaining;
 
-                    int refund = SystemUtils::toInt(data.at("unit_price"), 0) * remaining;
+            auto result = this->deleteWanted(id)
+                .and_then([this, id, data, refund, mScoreboard]() -> ll::Expected<void> {
+                    return this->refundBuyer(data.at("wanted_uuid"), refund, mScoreboard)
+                        .or_else([this, id, data](ll::Error e) -> ll::Expected<void> {
+                            this->mImpl->logger->warn(fmt::runtime(tr({}, "market.log21")), data.at("wanted_name"), id);
 
-                    auto result = this->deleteWanted(id)
-                        .and_then([this, id, data, refund, mScoreboard]() -> ll::Expected<void> {
-                            return this->refundBuyer(data.at("wanted_uuid"), refund, mScoreboard)
-                                .or_else([this, id, data](ll::Error e) -> ll::Expected<void> {
-                                    this->mImpl->logger->warn(fmt::runtime(tr({}, "market.log21")), data.at("wanted_name"), id);
-
-                                    return this->restoreWanted(id, data).and_then([e = std::move(e)]() mutable -> ll::Expected<void> {
-                                        return ll::Unexpected(std::move(e));
-                                    });
-                                });
-                        })
-                        .transform([this, data, refund]() -> void {
-                            this->mImpl->logger->info(fmt::runtime(tr({}, "market.log17")), data.at("item_name"), refund, data.at("wanted_name"));
+                            return this->restoreWanted(id, data).and_then([e = std::move(e)]() mutable -> ll::Expected<void> {
+                                return ll::Unexpected(std::move(e));
+                            });
                         });
+                })
+                .transform([this, data, refund]() -> void {
+                    this->mImpl->logger->info(fmt::runtime(tr({}, "market.log17")), data.at("item_name"), refund, data.at("wanted_name"));
+                });
 
-                    if (!result.has_value())
-                        this->mImpl->logger->warn(fmt::runtime(tr({}, "market.log21")), data.at("wanted_name"), id);
-                }
+            if (!result.has_value())
+                this->mImpl->logger->warn(fmt::runtime(tr({}, "market.log21")), data.at("wanted_name"), id);
+        }
 
-                return {};
-            });
+        return {};
     }
 
     ll::Expected<std::vector<std::string>> MarketWanted::getWantedList() {

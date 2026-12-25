@@ -293,51 +293,37 @@ func smooth(average, reviews, globalAverage, prior) {
         std::string saleCutoff = SystemUtils::toFormatEpoch(
             std::to_string(SystemUtils::getEpochSeconds() - txWindow));
 
-        auto saleKeys = this->mImpl->sale->range(StoreSaleCol::time, saleCutoff, nowTime);
-        if (!saleKeys.has_value())
-            return ll::Unexpected(saleKeys.error());
+        auto storeRows = this->mImpl->store->getRows();
+        if (!storeRows.has_value())
+            return ll::Unexpected(storeRows.error());
 
-        auto loadKeys = [](auto& table, std::vector<std::string> keys) -> ll::Expected<std::unordered_map<std::string, std::unordered_map<std::string, std::string>>> {
+        auto itemRows = this->mImpl->item->getRows();
+        if (!itemRows.has_value())
+            return ll::Unexpected(itemRows.error());
+
+        auto saleRows = this->mImpl->sale->rangeRows(StoreSaleCol::time, saleCutoff, nowTime);
+        if (!saleRows.has_value())
+            return ll::Unexpected(saleRows.error());
+
+        auto reviewRows = this->mImpl->review->getRows();
+        if (!reviewRows.has_value())
+            return ll::Unexpected(reviewRows.error());
+
+        auto toMap = [](auto rows) {
             std::unordered_map<std::string, std::unordered_map<std::string, std::string>> out;
-            out.reserve(keys.size());
-            for (const auto& k : keys) {
-                auto row = table.getRow(k);
-                if (!row.has_value())
-                    return ll::makeStringError(row.error().message());
-                out.emplace(k, std::move(row.value()));
-            }
+            out.reserve(rows.size());
+            for (auto& [key, row] : rows)
+                out.emplace(std::move(key), std::move(row));
             return out;
         };
 
-        auto loadAll = [&loadKeys](auto& table) -> ll::Expected<std::unordered_map<std::string, std::unordered_map<std::string, std::string>>> {
-            auto keys = table.list();
-            if (!keys.has_value())
-                return ll::makeStringError(keys.error().message());
-            return loadKeys(table, std::move(keys.value()));
-        };
+        RankData data;
+        data.stores = toMap(std::move(storeRows.value()));
+        data.items = toMap(std::move(itemRows.value()));
+        data.sales = toMap(std::move(saleRows.value()));
+        data.reviews = toMap(std::move(reviewRows.value()));
 
-        return loadAll(*this->mImpl->store)
-            .and_then([this, &loadAll](std::unordered_map<std::string, std::unordered_map<std::string, std::string>> stores) -> ll::Expected<RankData> {
-                RankData data;
-                data.stores = std::move(stores);
-                return loadAll(*this->mImpl->item).transform([data](std::unordered_map<std::string, std::unordered_map<std::string, std::string>> items) mutable -> RankData {
-                    data.items = std::move(items);
-                    return data;
-                });
-            })
-            .and_then([this, &loadKeys, keys = std::move(saleKeys.value())](RankData data) mutable -> ll::Expected<RankData> {
-                auto loaded = loadKeys(*this->mImpl->sale, std::move(keys));
-                if (!loaded.has_value())
-                    return ll::makeStringError(loaded.error().message());
-                data.sales = std::move(loaded.value());
-                return data;
-            })
-            .and_then([this, &loadAll](RankData data) -> ll::Expected<RankData> {
-                return loadAll(*this->mImpl->review).transform([data](std::unordered_map<std::string, std::unordered_map<std::string, std::string>> reviews) mutable -> RankData {
-                    data.reviews = std::move(reviews);
-                    return data;
-                });
-            })
+        return ll::Expected<RankData>(std::move(data))
             .transform([this, nowTime](RankData data) -> std::vector<std::string> {
                 const Config::C_Market& options = this->mImpl->options;
                 static constexpr long long DAY_SECONDS = 86'400LL;

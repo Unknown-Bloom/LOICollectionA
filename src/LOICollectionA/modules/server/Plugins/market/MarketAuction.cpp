@@ -502,48 +502,38 @@ namespace LOICollection::server::Plugins {
     }
 
     ll::Expected<void> MarketAuction::sweepExpired() {
-        return this->mImpl->mTable->list()
-            .and_then([this](const std::vector<std::string>& keys) -> ll::Expected<void> {
-                for (const auto& id : keys) {
-                    auto row = this->mImpl->mTable->getRow(id);
-                    if (!row.has_value()) {
-                        this->mImpl->logger->warn("MarketAuction: load auction {} failed: {}", id, row.error().message());
+        auto rows = this->mImpl->mTable->getRows();
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
 
-                        continue;
-                    }
+        for (const auto& [id, data] : *rows) {
+            if (data.empty() || !data.contains("settled") || data.at("settled") == "1")
+                continue;
 
-                    auto data = std::move(row.value());
-                    if (data.empty())
-                        continue;
+            if (SystemUtils::getEpochSeconds() < SystemUtils::toLongLong(data.at("end_at"), 0))
+                continue;
 
-                    if (data.at("settled") == "1")
-                        continue;
+            if (!data.at("bidder_uuid").empty()) {
+                Player* bidder = ll::service::getLevel()->getPlayer(mce::UUID::fromString(data.at("bidder_uuid")));
+                if (!bidder)
+                    continue;
 
-                    if (SystemUtils::getEpochSeconds() < SystemUtils::toLongLong(data.at("end_at"), 0))
-                        continue;
+                auto result = this->finalizeWin(id, data);
+                if (!result.has_value())
+                    this->mImpl->logger->warn("MarketAuction: settle auction {} failed: {}", id, result.error().message());
+            }
+            else {
+                Player* seller = ll::service::getLevel()->getPlayer(mce::UUID::fromString(data.at("seller_uuid")));
+                if (!seller)
+                    continue;
 
-                    if (!data.at("bidder_uuid").empty()) {
-                        Player* bidder = ll::service::getLevel()->getPlayer(mce::UUID::fromString(data.at("bidder_uuid")));
-                        if (!bidder)
-                            continue;
+                auto result = this->finalizeLose(id, data);
+                if (!result.has_value())
+                    this->mImpl->logger->warn("MarketAuction: settle auction {} failed: {}", id, result.error().message());
+            }
+        }
 
-                        auto result = this->finalizeWin(id, data);
-                        if (!result.has_value())
-                            this->mImpl->logger->warn("MarketAuction: settle auction {} failed: {}", id, result.error().message());
-                    }
-                    else {
-                        Player* seller = ll::service::getLevel()->getPlayer(mce::UUID::fromString(data.at("seller_uuid")));
-                        if (!seller)
-                            continue;
-
-                        auto result = this->finalizeLose(id, data);
-                        if (!result.has_value())
-                            this->mImpl->logger->warn("MarketAuction: settle auction {} failed: {}", id, result.error().message());
-                    }
-                }
-
-                return {};
-            });
+        return {};
     }
 
     ll::Expected<void> MarketAuction::restoreAuction(const std::string& id, const std::unordered_map<std::string, std::string>& data, const std::string& saleKey) {

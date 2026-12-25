@@ -1,4 +1,6 @@
 #include <atomic>
+#include <cstdint>
+#include <mutex>
 #include <memory>
 #include <optional>
 #include <string>
@@ -76,8 +78,20 @@ namespace LOICollection::server::Plugins {
     };
 
     struct MutePlugin::Impl {
+        struct MuteEntry {
+            std::string id;
+            std::unordered_map<std::string, std::string> data;
+        };
+
+        struct MuteSnapshot {
+            std::uint64_t revision = 0;
+            std::unordered_map<std::string, MuteEntry> byUuid;
+        };
+
         std::atomic<bool> mRegistered{ false };
 
+        std::mutex mSnapshotMutex;
+        std::shared_ptr<MuteSnapshot const> mSnapshot;
         bool ModuleEnabled = false;
 
         std::shared_ptr<BlockRepository> db;
@@ -89,6 +103,47 @@ namespace LOICollection::server::Plugins {
         ll::event::ListenerPtr PlayerChatEventListener;
         ll::event::ListenerPtr MuteAddEventListener;
         ll::event::ListenerPtr MuteRemoveEventListener;
+
+        ll::Expected<std::shared_ptr<MuteSnapshot const>> snapshot() {
+            if (!this->mute.has_value())
+                return ll::makeStringError("mute table is not available");
+
+            auto revision = LOICollection::data::typedTableRevision();
+            {
+                std::lock_guard lock(this->mSnapshotMutex);
+                if (this->mSnapshot && this->mSnapshot->revision == revision)
+                    return this->mSnapshot;
+            }
+
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                revision = LOICollection::data::typedTableRevision();
+                auto rows = this->mute->getRows();
+                if (!rows.has_value())
+                    return ll::Unexpected(rows.error());
+
+                if (LOICollection::data::typedTableRevision() != revision)
+                    continue;
+
+                auto snapshot = std::make_shared<MuteSnapshot>();
+                snapshot->revision = revision;
+                for (auto const& [id, data] : *rows) {
+                    auto it = data.find("data");
+                    if (it == data.end() || it->second.empty())
+                        continue;
+
+                    snapshot->byUuid.try_emplace(it->second, MuteEntry{ id, data });
+                }
+
+                std::shared_ptr<MuteSnapshot const> result = snapshot;
+                {
+                    std::lock_guard lock(this->mSnapshotMutex);
+                    this->mSnapshot = result;
+                }
+                return result;
+            }
+
+            return ll::makeStringError("mute table changed while reading");
+        }
     };
 
     MutePlugin::MutePlugin() : mImpl(std::make_unique<Impl>()) {};
@@ -428,35 +483,28 @@ namespace LOICollection::server::Plugins {
     void MutePlugin::listenEvent() {
         ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
         this->mImpl->PlayerChatEventListener = eventBus.emplaceListener<ll::event::PlayerChatEvent>([this](ll::event::PlayerChatEvent& event) -> void {
-            this->getMute(event.self())
-                .and_then([this, &event](const std::string& id) -> ll::Expected<void> {
-                    if (id.empty())
+            this->mImpl->snapshot()
+                .and_then([this, &event](auto const& snapshot) -> ll::Expected<void> {
+                    auto it = snapshot->byUuid.find(event.self().getUuid().asString());
+                    if (it == snapshot->byUuid.end())
                         return {};
 
-                    return this->mImpl->mute->getRow(id)
-                        .and_then([this, id, &event](std::unordered_map<std::string, std::string> data) -> ll::Expected<void> {
-                            if (SystemUtils::isPastOrPresent(data.at("time")))
-                                return this->delMute(event.self());
+                    auto const& data = it->second.data;
+                    if (SystemUtils::isPastOrPresent(data.at("time")))
+                        return this->delMute(event.self());
 
-                            auto language = LanguagePlugin::getShared()->getLanguage(event.self());
-                            if (!language.has_value())
-                                return ll::Unexpected(language.error());
-                            
-                            event.self().sendMessage(fmt::format(
-                                fmt::runtime(tr(language.value(), "mute.tips")), 
-                                data.at("cause"), 
-                                SystemUtils::toFormatTime(data.at("time"), "None")
-                            ));
-                            event.cancel();
+                    auto language = LanguagePlugin::getShared()->getLanguage(event.self());
+                    if (!language.has_value())
+                        return ll::Unexpected(language.error());
 
-                            return {};
-                        });
-                })
-                .or_else([](ll::Error e) -> ll::Expected<void> {
-                    if (e.isA<ll::ErrorCodeError>() && e.as<ll::ErrorCodeError>().ec == makeErrorCode(MutePluginErrorCode::NotFound))
-                        return {};
+                    event.self().sendMessage(fmt::format(
+                        fmt::runtime(tr(language.value(), "mute.tips")),
+                        data.at("cause"),
+                        SystemUtils::toFormatTime(data.at("time"), "None")
+                    ));
+                    event.cancel();
 
-                    return ll::Unexpected(e);
+                    return {};
                 })
                 .or_else(modules::defaultErrorHandler<MutePlugin>);
         }, ll::event::EventPriority::Highest);
@@ -555,9 +603,12 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(MutePluginErrorCode::Invalid));
 
-        return this->mImpl->mute->findFirst(FindMode::And, {
-            { MuteCol::data, player.getUuid().asString() }
-        });
+        auto snapshot = this->mImpl->snapshot();
+        if (!snapshot.has_value())
+            return ll::Unexpected(snapshot.error());
+
+        auto it = snapshot.value()->byUuid.find(player.getUuid().asString());
+        return it == snapshot.value()->byUuid.end() ? std::string{} : it->second.id;
     }
 
     ll::Expected<std::vector<std::string>> MutePlugin::getMutes(int limit) {
@@ -630,6 +681,10 @@ namespace LOICollection::server::Plugins {
             return false;
 
         this->mImpl->db.reset();
+        {
+            std::lock_guard lock(this->mImpl->mSnapshotMutex);
+            this->mImpl->mSnapshot.reset();
+        }
         this->mImpl->mute.reset();
         this->mImpl->logger.reset();
         this->mImpl->ModuleEnabled = false;

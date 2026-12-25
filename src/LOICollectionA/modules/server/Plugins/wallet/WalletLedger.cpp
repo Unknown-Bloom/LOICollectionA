@@ -188,54 +188,51 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(WalletPlugin::makeErrorCode(WalletPluginErrorCode::Invalid));
 
-        return this->mImpl->ledger->find(FindMode::Or, {
+        auto rows = this->mImpl->ledger->getRows(FindMode::Or, {
             { WalletLedgerCol::from_uuid, uuid },
             { WalletLedgerCol::to_uuid, uuid }
-        }).and_then([this, uuid, limit](const std::vector<std::string>& ids) -> ll::Expected<std::vector<std::string>> {
-            if (ids.empty())
-                return std::vector<std::string>{};
-
-            std::vector<std::pair<std::string, std::string>> sorted;
-            sorted.reserve(ids.size());
-
-            for (const auto& id : ids) {
-                auto row = this->mImpl->ledger->getRow(id);
-                if (!row.has_value())
-                    return ll::Unexpected(row.error());
-
-                const auto& fields = row.value();
-
-                std::string type = fieldOf(fields, "type");
-                std::string fromName = fieldOf(fields, "from_name");
-                std::string toName = fieldOf(fields, "to_name");
-                std::string amount = fieldOf(fields, "amount", "0");
-                std::string fee = fieldOf(fields, "fee", "0");
-                std::string timeNs = fieldOf(fields, "time_ns");
-                std::string timeStr = fieldOf(fields, "time");
-
-                bool isOut = fieldOf(fields, "from_uuid") == uuid;
-                std::string direction = tr({}, isOut ? "wallet.history.type.out" : "wallet.history.type.in");
-
-                std::string display = fmt::format(fmt::runtime(tr({}, "wallet.history.row")),
-                    timeStr, direction, fromName, toName, amount, fee);
-
-                sorted.emplace_back(timeNs, display);
-            }
-
-            std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
-                return a.first > b.first;
-            });
-
-            if (limit > 0 && sorted.size() > static_cast<size_t>(limit))
-                sorted.resize(static_cast<size_t>(limit));
-
-            std::vector<std::string> result;
-            result.reserve(sorted.size());
-            for (const auto& [t, d] : sorted)
-                result.emplace_back(d);
-
-            return result;
         });
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
+
+        if (rows->empty())
+            return std::vector<std::string>{};
+
+        std::vector<std::pair<std::string, std::string>> sorted;
+        sorted.reserve(rows->size());
+
+        for (const auto& entry : *rows) {
+            auto const& fields = entry.second;
+            std::string type = fieldOf(fields, "type");
+            std::string fromName = fieldOf(fields, "from_name");
+            std::string toName = fieldOf(fields, "to_name");
+            std::string amount = fieldOf(fields, "amount", "0");
+            std::string fee = fieldOf(fields, "fee", "0");
+            std::string timeNs = fieldOf(fields, "time_ns");
+            std::string timeStr = fieldOf(fields, "time");
+
+            bool isOut = fieldOf(fields, "from_uuid") == uuid;
+            std::string direction = tr({}, isOut ? "wallet.history.type.out" : "wallet.history.type.in");
+
+            std::string display = fmt::format(fmt::runtime(tr({}, "wallet.history.row")),
+                timeStr, direction, fromName, toName, amount, fee);
+
+            sorted.emplace_back(timeNs, display);
+        }
+
+        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first;
+        });
+
+        if (limit > 0 && sorted.size() > static_cast<size_t>(limit))
+            sorted.resize(static_cast<size_t>(limit));
+
+        std::vector<std::string> result;
+        result.reserve(sorted.size());
+        for (const auto& [t, d] : sorted)
+            result.emplace_back(d);
+
+        return result;
     }
 
     ll::Expected<void> WalletLedger::sendHistory(Player& receiver, const std::string& uuid, const std::string& name, int limit) {
@@ -347,11 +344,11 @@ namespace LOICollection::server::Plugins {
             std::chrono::system_clock::now().time_since_epoch()).count();
         long long todayStartNs = (nowNs / NS_PER_DAY) * NS_PER_DAY;
 
-        auto keys = this->mImpl->ledger->range(
+        auto rows = this->mImpl->ledger->rangeRows(
             WalletLedgerCol::time_ns, todayStartNs, todayStartNs + NS_PER_DAY - 1
         );
-        if (!keys.has_value())
-            return ll::Unexpected(keys.error());
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
 
         std::unordered_map<std::string, TimeFoldValue> outgoing;
         std::unordered_map<std::string, TimeFoldValue> sent;
@@ -372,12 +369,8 @@ namespace LOICollection::server::Plugins {
             stat.sum += value;
         };
 
-        for (auto const& key : keys.value()) {
-            auto row = this->mImpl->ledger->getRow(key);
-            if (!row.has_value())
-                return ll::Unexpected(row.error());
-
-            auto const& fields = row.value();
+        for (auto const& entry : *rows) {
+            auto const& fields = entry.second;
             std::string type = fieldOf(fields, "type");
             long long amount = SystemUtils::toLongLong(fieldOf(fields, "amount"), 0);
             long long fee = SystemUtils::toLongLong(fieldOf(fields, "fee"), 0);

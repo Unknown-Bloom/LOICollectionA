@@ -21,6 +21,7 @@
 #include "LOICollectionA/coro/TimerManager.h"
 
 #include "LOICollectionA/utils/mc-server/ScoreboardUtils.h"
+#include "LOICollectionA/utils/core/SystemUtils.h"
 
 #include "LOICollectionA/data/sqlite/block/BlockRepository.h"
 #include "LOICollectionA/include/server/Plugins/types/wallet/WalletSchema.h"
@@ -263,32 +264,28 @@ namespace LOICollection::server::Plugins {
     ll::Expected<std::vector<WealthEntry>> WalletBank::computeWealthRanking() {
         auto& wallet = *this->mImpl->wallet;
 
-        auto ids = wallet.list();
-        if (!ids.has_value())
-            return ll::Unexpected(ids.error());
+        auto rows = wallet.getRows();
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
 
         std::vector<WealthEntry> entries;
-        entries.reserve(ids.value().size());
+        entries.reserve(rows->size());
 
         std::string mScoreboard = this->mImpl->options.TargetScoreboard;
 
-        for (const auto& uuid : ids.value()) {
-            auto name = wallet.get<std::string>(uuid, "name", "Unknown");
-            if (!name.has_value())
-                return ll::Unexpected(name.error());
+        for (const auto& [uuid, row] : *rows) {
+            auto nameIt = row.find("name");
+            std::string name = nameIt == row.end() ? "Unknown" : nameIt->second;
 
             long long balance = 0;
             if (Player* player = ll::service::getLevel()->getPlayer(mce::UUID::fromString(uuid)); player)
                 balance = ScoreboardUtils::getScore(*player, mScoreboard);
             else {
-                auto snapshot = wallet.get<long long>(uuid, "balance", 0);
-                if (!snapshot.has_value())
-                    return ll::Unexpected(snapshot.error());
-
-                balance = snapshot.value();
+                auto balanceIt = row.find("balance");
+                balance = balanceIt == row.end() ? 0 : SystemUtils::toLongLong(balanceIt->second, 0);
             }
 
-            entries.push_back({ uuid, name.value(), balance });
+            entries.push_back({ uuid, std::move(name), balance });
         }
 
         std::sort(entries.begin(), entries.end(), [](const WealthEntry& left, const WealthEntry& right) -> bool {

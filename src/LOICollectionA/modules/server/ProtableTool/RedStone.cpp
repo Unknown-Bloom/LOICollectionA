@@ -1,5 +1,10 @@
+#include <map>
+#include <tuple>
+#include <vector>
 #include <atomic>
 #include <memory>
+#include <compare>
+#include <algorithm>
 #include <unordered_map>
 
 #include <ll/api/Expected.h>
@@ -16,12 +21,29 @@
 #include <ll/api/event/EventBus.h>
 #include <ll/api/event/ListenerBase.h>
 
+#include <mc/deps/core/string/HashedString.h>
+#include <mc/deps/shared_types/legacy/LevelSoundEvent.h>
+
+#include <mc/network/MinecraftPackets.h>
+#include <mc/network/packet/UpdateSubChunkBlocksPacket.h>
+#include <mc/network/packet/UpdateSubChunkBlocksChangedInfo.h>
+#include <mc/network/packet/UpdateSubChunkNetworkBlockInfo.h>
+
+#include <mc/world/level/ActorBlockSyncMessage.h>
 #include <mc/world/level/Level.h>
 #include <mc/world/level/BlockPos.h>
 #include <mc/world/level/BlockSource.h>
-#include <mc/world/level/BlockDestroySound.h>
+#include <mc/world/level/ChunkBlockPos.h>
+#include <mc/world/level/ChunkLocalHeight.h>
+#include <mc/world/level/block/Block.h>
 #include <mc/world/level/block/BlockChangeContext.h>
+#include <mc/world/level/block/ResourceDropsCause.h>
+#include <mc/world/level/block/ResourceDropsContext.h>
+#include <mc/world/level/chunk/LevelChunk.h>
 #include <mc/world/level/dimension/Dimension.h>
+#include <mc/world/level/dimension/DimensionType.h>
+#include <mc/world/item/ItemStack.h>
+#include <mc/util/Random.h>
 
 #include "LOICollectionA/include/server/Events/world/RedStoneEvent.h"
 
@@ -33,6 +55,24 @@
 #include "LOICollectionA/include/server/ProtableTool/RedStone.h"
 
 namespace LOICollection::server::ProtableTool {
+    namespace {
+        struct RedStoneSubChunkKey {
+            int dimension = 0;
+            int chunkX = 0;
+            int subY = 0;
+            int chunkZ = 0;
+
+            auto operator<=>(RedStoneSubChunkKey const&) const = default;
+        };
+
+        struct RedStoneBlockChange {
+            BlockPos position;
+            uint networkId = 0;
+        };
+
+        inline constexpr uchar kRedStoneUpdateFlags = 3;
+    }
+
     struct RedStone::Impl {
         std::unordered_map<int, std::unordered_map<BlockPos, int>> mRedStoneMap;
 
@@ -74,23 +114,116 @@ namespace LOICollection::server::ProtableTool {
                 if (this->mImpl->mRedStoneMap.empty()) 
                     continue;
 
+                auto level = ll::service::getLevel();
+                auto airBlock = Block::tryGetFromRegistry(HashedString("minecraft:air"));
+                if (!level || !airBlock.has_value()) {
+                    this->mImpl->mRedStoneMap.clear();
+                    continue;
+                }
+
+                std::map<RedStoneSubChunkKey, std::vector<RedStoneBlockChange>> changes;
+
                 for (auto& it : this->mImpl->mRedStoneMap) {
-                    for (auto it2 = it.second.begin(); it2 != it.second.end(); ++it2) {
-                        if (it2->second >= this->mImpl->mRedStoneTick) {
-                            ll::service::getLevel()->destroyBlock(
-                                ll::service::getLevel()->getOrCreateDimension(it.first).lock()->getBlockSourceFromMainChunkSource(),
-                                it2->first,
-                                true,
-                                BlockChangeContext(StatelessBlockChangeContext::Commands),
-                                BlockDestroySound::Play
-                            );
-                            
-                            this->getLogger()->info("RedStone: {}({})", it2->first.toString(), it.first);
+                    auto dimension = level->getOrCreateDimension(it.first).lock();
+                    if (!dimension) {
+                        for (auto const& [position, count] : it.second) {
+                            if (count >= this->mImpl->mRedStoneTick)
+                                this->getLogger()->info("RedStone: {}({})", position.toString(), it.first);
                         }
+                        continue;
+                    }
+
+                    BlockSource& source = dimension->getBlockSourceFromMainChunkSource();
+                    DimensionType dimensionType(it.first);
+
+                    for (auto const& [position, count] : it.second) {
+                        if (count < this->mImpl->mRedStoneTick)
+                            continue;
+
+                        LevelChunk* chunk = source.getChunkAt(position);
+                        if (chunk) {
+                            ChunkBlockPos chunkBlockPos(
+                                static_cast<uchar>(position.x & 0xf),
+                                ChunkLocalHeight{ static_cast<short>(position.y - dimension->mHeightRange->mMin) },
+                                static_cast<uchar>(position.z & 0xf)
+                            );
+
+                            Block const& block = chunk->getBlock(chunkBlockPos);
+                            if (!block.isAir()) {
+                                ResourceDropsContext dropsContext{
+                                    ResourceDropsCause::Other,
+                                    0.0f,
+                                    ItemStack::EMPTY_ITEM(),
+                                    position,
+                                    dimensionType,
+                                    source
+                                };
+
+                                block.spawnResources(source, position, level->getRandom(), dropsContext, nullptr);
+
+                                if (chunk->getBlockEntity(chunkBlockPos)) {
+                                    auto removed = chunk->removeBlockEntity(position);
+                                    (void)removed;
+                                }
+
+                                chunk->setBlock(
+                                    chunkBlockPos,
+                                    *airBlock,
+                                    nullptr,
+                                    nullptr,
+                                    BlockChangeContext(StatelessBlockChangeContext::Commands)
+                                );
+
+                                changes[RedStoneSubChunkKey{
+                                    it.first, position.x >> 4, position.y >> 4, position.z >> 4
+                                }].push_back(RedStoneBlockChange{ position, airBlock->mNetworkId });
+
+                                level->playSound(
+                                    SharedTypes::Legacy::LevelSoundEvent::BreakBlock,
+                                    position.center(),
+                                    1.0f,
+                                    1.0f
+                                );
+                            }
+                        }
+
+                        this->getLogger()->info("RedStone: {}({})", position.toString(), it.first);
                     }
                 }
 
                 this->mImpl->mRedStoneMap.clear();
+
+                for (auto& [key, list] : changes) {
+                    BlockPos origin(key.chunkX << 4, key.subY << 4, key.chunkZ << 4);
+
+                    auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::UpdateSubChunkBlocks);
+                    if (!packet) {
+                        this->getLogger()->error("RedStone: failed to create UpdateSubChunkBlocks packet");
+                        continue;
+                    }
+
+                    auto* update = static_cast<UpdateSubChunkBlocksPacket*>(packet.get());
+                    update->mSubChunkBlockPosition.get() = origin;
+
+                    auto& changed = update->mBlocksChanged.get();
+                    auto& standards = changed.mStandards.get();
+                    standards.reserve(list.size());
+
+                    std::ranges::sort(list, {}, [](RedStoneBlockChange const& change) {
+                        return std::tuple{ change.position.x, change.position.y, change.position.z };
+                    });
+
+                    for (auto const& change : list) {
+                        standards.emplace_back(UpdateSubChunkNetworkBlockInfo{
+                            change.position,
+                            change.networkId,
+                            kRedStoneUpdateFlags,
+                            ActorBlockSyncMessage{}
+                        });
+                    }
+
+                    update->sendTo(origin, DimensionType(key.dimension));
+                }
             }
         }).launch(ll::thread::ServerThreadExecutor::getDefault());
 

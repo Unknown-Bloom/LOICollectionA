@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <tuple>
 #include <mutex>
 #include <ranges>
@@ -29,6 +30,19 @@
 
 namespace LOICollection::data {
     enum class FindMode { And, Or };
+
+    inline std::atomic<std::uint64_t>& typedTableRevisionStorage() noexcept {
+        static std::atomic<std::uint64_t> revision{ 1 };
+        return revision;
+    }
+
+    inline std::uint64_t typedTableRevision() noexcept {
+        return typedTableRevisionStorage().load(std::memory_order_acquire);
+    }
+
+    inline void bumpTypedTableRevision() noexcept {
+        typedTableRevisionStorage().fetch_add(1, std::memory_order_release);
+    }
 
     enum class CellAffinity { Text, Integer, Real };
 
@@ -1053,8 +1067,10 @@ namespace LOICollection::data {
             if (!written.has_value())
                 return ll::makeStringError(written.error().message());
 
-            if (written.value())
+            if (written.value()) {
+                bumpTypedTableRevision();
                 return {};
+            }
 
             auto b = WriteBatch::begin(mRepo.store());
             if (!b.has_value())
@@ -1072,6 +1088,7 @@ namespace LOICollection::data {
             if (!c.has_value())
                 return ll::makeStringError(c.error().message());
 
+            bumpTypedTableRevision();
             return {};
         }
         
@@ -1148,7 +1165,12 @@ namespace LOICollection::data {
             if (!id.value().has_value())
                 return {};
 
-            return mRepo.store().control(*id.value(), BlockLifecycle::Deleted);
+            auto removed = mRepo.store().control(*id.value(), BlockLifecycle::Deleted);
+            if (!removed.has_value())
+                return ll::makeStringError(removed.error().message());
+
+            bumpTypedTableRevision();
+            return {};
         }
 
         [[nodiscard]] ll::Expected<bool> has(std::string_view rowKey) {
@@ -1367,6 +1389,136 @@ namespace LOICollection::data {
             return range(Key{col}, low, high);
         }
 
+        using RowAccessor = std::unordered_map<std::string, std::string>;
+        using RowEntry = std::pair<std::string, RowAccessor>;
+
+    private:
+        ll::Expected<std::vector<RowEntry>> queryRows(
+            std::string_view cacheKey, std::string const& sql, std::span<const BlockProp> params
+        ) {
+            std::vector<RowEntry> out;
+            auto names = magic_enum::enum_names<E>();
+
+            auto r = mRepo.store().withQuery(
+                cacheKey, sql, params,
+                [&](SQLite::Statement& stmt) {
+                    RowAccessor row;
+                    for (std::size_t i = 0; i < N; ++i) {
+                        auto const& column = stmt.getColumn(static_cast<int>(i + 1));
+                        if (column.isNull())
+                            continue;
+
+                        row[std::string(names[i])] = columnToString(column);
+                    }
+
+                    out.emplace_back(columnToString(stmt.getColumn(0)), std::move(row));
+                });
+
+            if (!r.has_value())
+                return ll::makeStringError(r.error().message());
+
+            return out;
+        }
+
+        static BlockProp parentParamOf(BlockId id) {
+            BlockProp p;
+            p.type = PayloadType::Int;
+            p.intValue = id;
+            return p;
+        }
+
+        std::string rowSelectSql(std::string_view where = {}, std::string_view order = {}) const {
+            std::string sql = "SELECT b.name";
+            for (std::size_t i = 0; i < N; ++i)
+                sql += ",s." + quoted(i);
+
+            sql += " FROM block b LEFT JOIN \"" + mSide + "\" s ON s.id=b.id"
+                   " WHERE b.parent=? AND b.state<8";
+
+            if (!where.empty())
+                sql += " AND (" + std::string(where) + ")";
+
+            if (!order.empty())
+                sql += " ORDER BY " + std::string(order);
+
+            return sql;
+        }
+
+        [[nodiscard]] ll::Expected<std::vector<RowEntry>> getRowsImpl(
+            FindMode mode, std::vector<std::pair<Key, std::string>> const& conds
+        ) {
+            auto rid = root();
+            if (!rid.has_value())
+                return ll::makeStringError(rid.error().message());
+
+            std::vector<BlockProp> params;
+            params.reserve(conds.size() + 1);
+            params.push_back(parentParamOf(rid.value()));
+
+            std::string where;
+            if (!conds.empty()) {
+                ensureConditionIndexes(conds);
+                where = findConds(mode, conds, params);
+            }
+
+            return this->queryRows(
+                "sideRows:" + mSide + ":"
+                    + (conds.empty() ? std::string("all") : condsKey(mode, conds)),
+                this->rowSelectSql(where, "b.id"),
+                params
+            );
+        }
+
+    public:
+        [[nodiscard]] ll::Expected<std::vector<RowEntry>> getRows() {
+            return this->getRowsImpl(FindMode::And, {});
+        }
+
+        [[nodiscard]] ll::Expected<std::vector<RowEntry>> getRows(
+            FindMode mode, std::vector<std::pair<Key, std::string>> const& conds
+        ) {
+            return this->getRowsImpl(mode, conds);
+        }
+
+        template <class T>
+        [[nodiscard]] ll::Expected<std::vector<RowEntry>> rangeRows(Key col, T const& low, T const& high) {
+            auto rid = root();
+            if (!rid.has_value())
+                return ll::makeStringError(rid.error().message());
+
+            auto slot = static_cast<std::size_t>(colKey(col.value));
+
+            auto lower = makeCell(static_cast<PropKey>(slot), low);
+            if (!lower.has_value())
+                return ll::makeStringError(lower.error().message());
+
+            auto upper = makeCell(static_cast<PropKey>(slot), high);
+            if (!upper.has_value())
+                return ll::makeStringError(upper.error().message());
+
+            std::vector<BlockProp> params;
+            params.reserve(3);
+            params.push_back(parentParamOf(rid.value()));
+            params.push_back(serializeCell(lower.value(), kAffinity[slot]));
+            params.push_back(serializeCell(upper.value(), kAffinity[slot]));
+
+            ensureColumnIndex(slot);
+
+            std::string where = "s." + quoted(slot) + " BETWEEN ? AND ?";
+            std::string order = "s." + quoted(slot) + ", b.id";
+
+            return this->queryRows(
+                "sideRowsRange:" + mSide + ":" + std::to_string(slot),
+                this->rowSelectSql(where, order),
+                params
+            );
+        }
+
+        template <class T>
+        [[nodiscard]] ll::Expected<std::vector<RowEntry>> rangeRows(E col, T const& low, T const& high) {
+            return this->rangeRows(Key{col}, low, high);
+        }
+
         [[nodiscard]] ll::Expected<std::unordered_map<std::string, std::string>> getRow(std::string_view rowKey) {
             auto rid = root();
             if (!rid.has_value())
@@ -1449,8 +1601,10 @@ namespace LOICollection::data {
             if (!written.has_value())
                 return ll::makeStringError(written.error().message());
 
-            if (written.value())
+            if (written.value()) {
+                bumpTypedTableRevision();
                 return {};
+            }
 
             auto b = WriteBatch::begin(mRepo.store());
             if (!b.has_value())
@@ -1468,6 +1622,7 @@ namespace LOICollection::data {
             if (!c.has_value())
                 return ll::makeStringError(c.error().message());
 
+            bumpTypedTableRevision();
             return {};
         }
 
@@ -1614,7 +1769,12 @@ namespace LOICollection::data {
                         return ll::makeStringError(r.error().message());
                 }
 
-                return mTx->commit();
+                auto committed = mTx->commit();
+                if (!committed.has_value())
+                    return ll::makeStringError(committed.error().message());
+
+                bumpTypedTableRevision();
+                return committed;
             }
 
             [[nodiscard]] ll::Expected<bool> rollback() { return mTx->rollback(); }
@@ -1642,6 +1802,7 @@ namespace LOICollection::data {
         if (!removed.has_value())
             return ll::makeStringError(removed.error().message());
 
+        bumpTypedTableRevision();
         return {};
     }
 }
