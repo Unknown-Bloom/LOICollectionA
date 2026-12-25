@@ -55,14 +55,40 @@ namespace LOICollection::server::Plugins {
         std::vector<std::int64_t> ids;
     };
 
+    struct BehaviorEventSubChunkKey {
+        int dimension = 0;
+        int chunkX = 0;
+        int subY = 0;
+        int chunkZ = 0;
+
+        auto operator<=>(BehaviorEventSubChunkKey const&) const = default;
+    };
+
+    struct BehaviorEventRestoreBatch {
+        std::size_t begin = 0;
+        std::size_t end = 0;
+
+        [[nodiscard]] std::size_t size() const noexcept {
+            return this->end - this->begin;
+        }
+    };
+
     class BehaviorEventRollback {
     public:
+        static constexpr std::size_t kRestoreBatchTargets = 256;
+
         [[nodiscard]] static std::int64_t orderingKey(std::int64_t order, std::int64_t timestamp) noexcept {
             return order > 0 ? order : timestamp * 1000;
         }
 
         [[nodiscard]] static std::int64_t orderingKey(BehaviorEventRecord const& record) noexcept {
             return orderingKey(record.order, record.timestamp);
+        }
+
+        [[nodiscard]] static BehaviorEventSubChunkKey subChunkKey(BehaviorEventPosition const& position) noexcept {
+            return BehaviorEventSubChunkKey{
+                position.dimension, position.x >> 4, position.y >> 4, position.z >> 4
+            };
         }
 
         [[nodiscard]] static std::vector<BehaviorEventRestoreTarget> merge(std::span<const BehaviorEventRecord> records) {
@@ -113,6 +139,62 @@ namespace LOICollection::server::Plugins {
             }
 
             return targets;
+        }
+
+        [[nodiscard]] static std::vector<BehaviorEventRestoreBatch> arrangeBySubChunk(
+            std::vector<BehaviorEventRestoreTarget>& targets,
+            std::size_t maxTargetsPerBatch = kRestoreBatchTargets
+        ) {
+            if (targets.empty())
+                return {};
+
+            if (maxTargetsPerBatch == 0)
+                maxTargetsPerBatch = 1;
+
+            struct Entry {
+                BehaviorEventSubChunkKey key;
+                std::size_t index = 0;
+            };
+
+            std::vector<Entry> entries;
+            entries.reserve(targets.size());
+
+            for (std::size_t index = 0; index < targets.size(); ++index)
+                entries.emplace_back(Entry{ subChunkKey(targets[index].position), index });
+
+            std::ranges::sort(entries, [](Entry const& left, Entry const& right) {
+                return std::tuple{ left.key, left.index } < std::tuple{ right.key, right.index };
+            });
+
+            std::vector<BehaviorEventRestoreTarget> arranged;
+            arranged.reserve(targets.size());
+
+            for (auto const& entry : entries)
+                arranged.emplace_back(std::move(targets[entry.index]));
+
+            targets = std::move(arranged);
+
+            std::vector<BehaviorEventRestoreBatch> batches;
+            std::size_t cursor = 0;
+
+            while (cursor < entries.size()) {
+                std::size_t begin = cursor;
+
+                while (cursor < entries.size()) {
+                    std::size_t groupEnd = cursor + 1;
+                    while (groupEnd < entries.size() && entries[groupEnd].key == entries[cursor].key)
+                        ++groupEnd;
+
+                    if (cursor != begin && groupEnd - begin > maxTargetsPerBatch)
+                        break;
+
+                    cursor = groupEnd;
+                }
+
+                batches.push_back(BehaviorEventRestoreBatch{ begin, cursor });
+            }
+
+            return batches;
         }
     };
 }

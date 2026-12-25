@@ -162,7 +162,7 @@ When you upgrade the plugin version, newly added configuration items are automat
                 "CleanThresholdEvent": 10000, // Behavior event cleanup threshold
                 "CleanDatabaseInterval": 1, // Automatic database cleanup interval (in hours)
                 "RefreshIntervalInMinutes": 5, // Behavior event recording interval (in minutes)
-                "SingleBacktrackingQuantity": 2000, // Maximum number of events per backtracking run (requests above the limit are rejected; within the limit, blocks are written in bulk and the rollback completes within a single tick)
+                "SingleBacktrackingQuantity": 10000, // Maximum number of events per backtracking run (requests above the limit are rejected; within the limit, blocks are restored and packets are sent in batches grouped by subchunk, yielding a tick between batches)
                 "Events": { // Behavior event configuration
                     "onPlayerConnect": { // Player connect event
                         "ModuleEnabled": true, // Whether to enable this event

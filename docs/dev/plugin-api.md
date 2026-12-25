@@ -232,7 +232,7 @@ if (!result && result.error().code() == WalletPlugin::makeErrorCode(WalletPlugin
 | `getEventsByPosition(dimension, filter(x,y,z), limit = -1)` | 按坐标范围查询 |
 | `filter(const std::vector<std::string>& ids)` | 过滤出仍存在的事件 id，并按事件顺序返回 |
 | `write(const BehaviorEventPlugin::Event&)` | 写入一个事件，返回其 id |
-| `back(const std::vector<std::string>& ids)` | 批量回溯指定事件（按事件顺序归并最终状态后写入区块并按子区块发包；事件数超过 `SingleBacktrackingQuantity` 时拒绝） |
+| `back(const std::vector<std::string>& ids)` | 批量回溯指定事件（按事件顺序归并最终状态，按子区块分批写入区块并发包，批间让出 tick；事件数超过 `SingleBacktrackingQuantity` 时拒绝） |
 | `clean(int hours)` | 清理早于指定小时数的事件 |
 | `setExecutor(const ll::coro::Executor&)` | 设置异步执行器 |
 

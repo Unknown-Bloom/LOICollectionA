@@ -232,7 +232,7 @@ Headers: `LOICollectionA/include/server/Plugins/behaviorevent/BehaviorEventPlugi
 | `getEventsByPosition(dimension, filter(x,y,z), limit = -1)` | Queries by coordinate range |
 | `filter(const std::vector<std::string>& ids)` | Narrows to event ids that still exist, ordered by event order |
 | `write(const BehaviorEventPlugin::Event&)` | Writes an event and returns its id |
-| `back(const std::vector<std::string>& ids)` | Rolls back the given events in bulk (merges final state in event order, writes chunks and sends one packet per affected subchunk; rejects requests above `SingleBacktrackingQuantity`) |
+| `back(const std::vector<std::string>& ids)` | Rolls back the given events in bulk (merges final state in event order, restores blocks and sends one packet per affected subchunk in subchunk-aligned batches, yielding a tick between batches; rejects requests above `SingleBacktrackingQuantity`) |
 | `clean(int hours)` | Cleans up events older than the given number of hours |
 | `setExecutor(const ll::coro::Executor&)` | Sets the asynchronous executor |
 

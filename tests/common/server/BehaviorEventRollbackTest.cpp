@@ -147,3 +147,118 @@ TEST(BehaviorEventRollbackTest, EntityOnlyWinsWhenNoOlderBlockFieldExists) {
     EXPECT_FALSE(targets[0].block.has_value());
     EXPECT_EQ(targets[0].entity, "entity");
 }
+
+namespace {
+    BehaviorEventRestoreTarget makeTarget(int dimension, int x, int y, int z, std::int64_t id) {
+        return BehaviorEventRestoreTarget{
+            BehaviorEventPosition{ dimension, x, y, z },
+            std::nullopt,
+            std::nullopt,
+            std::vector<std::int64_t>{ id }
+        };
+    }
+}
+
+TEST(BehaviorEventRollbackTest, SubChunkBatchesKeepTargetsTogether) {
+    std::vector<BehaviorEventRestoreTarget> targets{
+        makeTarget(0, 0, 0, 0, 1),
+        makeTarget(0, 16, 0, 0, 2),
+        makeTarget(0, 1, 0, 0, 3),
+        makeTarget(0, 0, 0, 16, 4),
+        makeTarget(1, 0, 0, 0, 5)
+    };
+
+    auto batches = BehaviorEventRollback::arrangeBySubChunk(targets, 10);
+    ASSERT_EQ(batches.size(), 1);
+    EXPECT_EQ(batches[0].begin, 0);
+    EXPECT_EQ(batches[0].end, 5);
+
+    ASSERT_EQ(targets.size(), 5);
+    EXPECT_EQ(targets[0].ids, (std::vector<std::int64_t>{ 1 }));
+    EXPECT_EQ(targets[1].ids, (std::vector<std::int64_t>{ 3 }));
+    EXPECT_EQ(targets[2].ids, (std::vector<std::int64_t>{ 4 }));
+    EXPECT_EQ(targets[3].ids, (std::vector<std::int64_t>{ 2 }));
+    EXPECT_EQ(targets[4].ids, (std::vector<std::int64_t>{ 5 }));
+}
+
+TEST(BehaviorEventRollbackTest, SubChunkBatchesRespectTargetLimit) {
+    std::vector<BehaviorEventRestoreTarget> targets{
+        makeTarget(0, 0, 0, 0, 1),
+        makeTarget(0, 16, 0, 0, 2),
+        makeTarget(0, 1, 0, 0, 3),
+        makeTarget(0, 0, 0, 16, 4),
+        makeTarget(1, 0, 0, 0, 5)
+    };
+
+    auto batches = BehaviorEventRollback::arrangeBySubChunk(targets, 3);
+    ASSERT_EQ(batches.size(), 2);
+    EXPECT_EQ(batches[0].begin, 0);
+    EXPECT_EQ(batches[0].end, 3);
+    EXPECT_EQ(batches[0].size(), 3);
+    EXPECT_EQ(batches[1].begin, 3);
+    EXPECT_EQ(batches[1].end, 5);
+    EXPECT_EQ(batches[1].size(), 2);
+
+    std::vector<std::pair<BehaviorEventSubChunkKey, std::size_t>> keys;
+    for (std::size_t batchIndex = 0; batchIndex < batches.size(); ++batchIndex) {
+        for (std::size_t position = batches[batchIndex].begin; position < batches[batchIndex].end; ++position)
+            keys.emplace_back(BehaviorEventRollback::subChunkKey(targets[position].position), batchIndex);
+    }
+
+    for (std::size_t i = 1; i < keys.size(); ++i) {
+        if (keys[i].first == keys[i - 1].first) {
+            EXPECT_EQ(keys[i].second, keys[i - 1].second);
+        }
+    }
+
+    EXPECT_EQ(targets[batches[0].begin].ids, (std::vector<std::int64_t>{ 1 }));
+    EXPECT_EQ(targets[batches[1].begin].ids, (std::vector<std::int64_t>{ 2 }));
+}
+
+TEST(BehaviorEventRollbackTest, OversizedSubChunkStaysInSingleBatch) {
+    std::vector<BehaviorEventRestoreTarget> targets{
+        makeTarget(0, 0, 0, 0, 1),
+        makeTarget(0, 1, 0, 0, 2),
+        makeTarget(0, 2, 0, 0, 3),
+        makeTarget(0, 16, 0, 0, 4)
+    };
+
+    auto batches = BehaviorEventRollback::arrangeBySubChunk(targets, 2);
+    ASSERT_EQ(batches.size(), 2);
+    EXPECT_EQ(batches[0].begin, 0);
+    EXPECT_EQ(batches[0].end, 3);
+    EXPECT_EQ(batches[0].size(), 3);
+    EXPECT_EQ(batches[1].begin, 3);
+    EXPECT_EQ(batches[1].end, 4);
+    EXPECT_EQ(batches[1].size(), 1);
+
+    EXPECT_EQ(targets[0].ids, (std::vector<std::int64_t>{ 1 }));
+    EXPECT_EQ(targets[1].ids, (std::vector<std::int64_t>{ 2 }));
+    EXPECT_EQ(targets[2].ids, (std::vector<std::int64_t>{ 3 }));
+    EXPECT_EQ(targets[3].ids, (std::vector<std::int64_t>{ 4 }));
+}
+
+TEST(BehaviorEventRollbackTest, EmptyAndZeroLimitBatches) {
+    std::vector<BehaviorEventRestoreTarget> empty;
+    EXPECT_TRUE(BehaviorEventRollback::arrangeBySubChunk(empty).empty());
+
+    std::vector<BehaviorEventRestoreTarget> sameSubChunk{
+        makeTarget(0, 0, 0, 0, 1),
+        makeTarget(0, 1, 0, 0, 2)
+    };
+
+    auto batches = BehaviorEventRollback::arrangeBySubChunk(sameSubChunk, 0);
+    ASSERT_EQ(batches.size(), 1);
+    EXPECT_EQ(batches[0].begin, 0);
+    EXPECT_EQ(batches[0].end, 2);
+
+    std::vector<BehaviorEventRestoreTarget> differentSubChunks{
+        makeTarget(0, 0, 0, 0, 1),
+        makeTarget(0, 16, 0, 0, 2)
+    };
+
+    auto split = BehaviorEventRollback::arrangeBySubChunk(differentSubChunks, 0);
+    ASSERT_EQ(split.size(), 2);
+    EXPECT_EQ(split[0].size(), 1);
+    EXPECT_EQ(split[1].size(), 1);
+}

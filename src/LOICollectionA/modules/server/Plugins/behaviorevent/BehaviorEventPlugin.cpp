@@ -1,4 +1,5 @@
 #include <tuple>
+#include <span>
 #include <atomic>
 #include <chrono>
 #include <limits>
@@ -1168,6 +1169,7 @@ namespace LOICollection::server::Plugins {
             }
 
             auto merged = BehaviorEventRollback::merge(records);
+            auto batches = BehaviorEventRollback::arrangeBySubChunk(merged);
             std::vector<BehaviorEventRestoreInput> inputs;
             inputs.reserve(merged.size());
 
@@ -1202,33 +1204,56 @@ namespace LOICollection::server::Plugins {
             }
 
             auto allIds = std::move(query);
-            ll::thread::ServerThreadExecutor::getDefault().execute(
-                [log, logger, inputs = std::move(inputs), allIds = std::move(allIds), databaseMs]() mutable {
-                    auto applyStarted = std::chrono::steady_clock::now();
-                    auto applied = BehaviorEventRestorer::apply(inputs, logger);
-                    auto applyMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - applyStarted).count();
+            [log, logger, inputs = std::move(inputs), batches = std::move(batches), allIds = std::move(allIds), databaseMs]() -> ll::coro::CoroTask<> {
+                auto started = std::chrono::steady_clock::now();
+                std::int64_t applyMs = 0;
+                BehaviorEventRestoreResult applied;
+                std::vector<std::int64_t> retained;
+                retained.reserve(inputs.size());
 
-                    std::unordered_set<std::int64_t> retained(applied.retained.begin(), applied.retained.end());
-                    std::vector<BlockId> eraseIds;
-                    eraseIds.reserve(allIds.size());
-
-                    for (auto id : allIds) {
-                        if (!retained.contains(id))
-                            eraseIds.emplace_back(id);
-                    }
-
-                    if (!eraseIds.empty()) {
-                        if (auto erased = log->erase(eraseIds); !erased)
-                            logger->error("BehavorEventPlugin erase restored events failed: {}", erased.error().message());
-                    }
-
-                    logger->info(
-                        "BehavorEventPlugin rollback: events={}, targets={}, blocks={}, entities={}, subChunks={}, packets={}, skipped={}, retained={}, database={}ms, apply={}ms",
-                        allIds.size(), applied.targets, applied.blocks, applied.entities, applied.subChunks, applied.packets,
-                        applied.skipped, applied.retained.size(), databaseMs, applyMs
+                for (std::size_t index = 0; index < batches.size(); ++index) {
+                    const auto& batch = batches[index];
+                    auto batchStarted = std::chrono::steady_clock::now();
+                    auto current = BehaviorEventRestorer::apply(
+                        std::span<const BehaviorEventRestoreInput>(inputs).subspan(batch.begin, batch.size()),
+                        logger
                     );
+                    applyMs += std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - batchStarted).count();
+
+                    applied.targets += current.targets;
+                    applied.subChunks += current.subChunks;
+                    applied.packets += current.packets;
+                    applied.blocks += current.blocks;
+                    applied.entities += current.entities;
+                    applied.skipped += current.skipped;
+                    retained.insert(retained.end(), current.retained.begin(), current.retained.end());
+
+                    if (index + 1 < batches.size())
+                        co_await ll::chrono::ticks{1};
                 }
-            );
+
+                auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+
+                std::unordered_set<std::int64_t> retainedIds(retained.begin(), retained.end());
+                std::vector<BlockId> eraseIds;
+                eraseIds.reserve(allIds.size());
+
+                for (auto id : allIds) {
+                    if (!retainedIds.contains(id))
+                        eraseIds.emplace_back(id);
+                }
+
+                if (!eraseIds.empty()) {
+                    if (auto erased = log->erase(eraseIds); !erased)
+                        logger->error("BehavorEventPlugin erase restored events failed: {}", erased.error().message());
+                }
+
+                logger->info(
+                    "BehavorEventPlugin rollback: events={}, targets={}, batches={}, blocks={}, entities={}, subChunks={}, packets={}, skipped={}, retained={}, database={}ms, apply={}ms, elapsed={}ms",
+                    allIds.size(), applied.targets, batches.size(), applied.blocks, applied.entities, applied.subChunks, applied.packets,
+                    applied.skipped, retained.size(), databaseMs, applyMs, elapsedMs
+                );
+            }).launch(ll::thread::ServerThreadExecutor::getDefault());
         });
 
         return {};
