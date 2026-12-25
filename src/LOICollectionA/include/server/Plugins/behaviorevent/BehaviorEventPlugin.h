@@ -140,6 +140,7 @@ namespace LOICollection::server::Plugins {
         std::string eventType;
 
         std::int64_t eventEpoch = 0;
+        std::int64_t eventOrder = 0;
 
         int posX;
         int posY;

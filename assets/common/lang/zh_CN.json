@@ -64,6 +64,7 @@
     "commands.behaviorevent.description": "§e§lLOICollection -> §b行为事件",
     "commands.behaviorevent.error.query": "没有查询到任何行为事件",
     "commands.behaviorevent.error.back": "没有指定行为事件",
+    "commands.behaviorevent.error.limit": "回溯事件数量超过上限({0})，请缩小回溯范围",
     "commands.behaviorevent.success.clean": "已清除所有规定的行为事件",
     "commands.behaviorevent.success.query": "当前查询行为事件列表如下(只显示前 {0} 条): {1}",
     "commands.behaviorevent.success.query.info": "目标行为事件信息:",

@@ -392,3 +392,82 @@ TEST_F(BehaviorEventLogTest, ReadUnknownIdReturnsEmptyRow) {
     ASSERT_TRUE(row.has_value());
     EXPECT_TRUE(row->empty());
 }
+
+TEST_F(BehaviorEventLogTest, ReadOrderedSortsByExplicitOrder) {
+    auto log = makeLog("read_ordered");
+    ASSERT_NE(log, nullptr);
+
+    auto newer = makeEvent("PlayerDestroyBlock", "Operable", 100, 1, 2, 3, 0);
+    newer.order = 300;
+    auto older = makeEvent("PlayerPlaceBlock", "Operable", 200, 1, 2, 3, 0);
+    older.order = 100;
+    auto middle = makeEvent("PlayerOpenContainer", "Operable", 300, 1, 2, 3, 0);
+    middle.order = 200;
+
+    std::vector<LOICollection::server::Plugins::BehaviorEventLog::PreparedEvent> events{ newer, older, middle };
+
+    auto ids = log->appendMany(events);
+    ASSERT_TRUE(ids.has_value());
+    ASSERT_EQ(ids->size(), 3);
+
+    std::vector<BlockId> query{ ids->at(0), ids->at(2), ids->at(1) };
+    auto rows = log->readOrdered(query);
+    ASSERT_TRUE(rows.has_value());
+    ASSERT_EQ(rows->size(), 3);
+
+    EXPECT_EQ(rows->at(0).order, 100);
+    EXPECT_EQ(rows->at(0).row.at("event_name"), "PlayerPlaceBlock");
+    EXPECT_EQ(rows->at(1).order, 200);
+    EXPECT_EQ(rows->at(1).row.at("event_name"), "PlayerOpenContainer");
+    EXPECT_EQ(rows->at(2).order, 300);
+    EXPECT_EQ(rows->at(2).row.at("event_name"), "PlayerDestroyBlock");
+    EXPECT_EQ(rows->at(0).row.at("position_x"), "1");
+}
+
+TEST_F(BehaviorEventLogTest, ReadOrderedFallsBackToTimestampAndId) {
+    auto log = makeLog("read_ordered_legacy");
+    ASSERT_NE(log, nullptr);
+
+    auto late = makeEvent("Late", "Operable", 300, 0, 0, 0, 0);
+    auto earlyA = makeEvent("EarlyA", "Operable", 100, 0, 0, 0, 0);
+    auto earlyB = makeEvent("EarlyB", "Operable", 100, 0, 0, 0, 0);
+
+    std::vector<LOICollection::server::Plugins::BehaviorEventLog::PreparedEvent> events{ late, earlyA, earlyB };
+
+    auto ids = log->appendMany(events);
+    ASSERT_TRUE(ids.has_value());
+    ASSERT_EQ(ids->size(), 3);
+
+    auto rows = log->readOrdered(*ids);
+    ASSERT_TRUE(rows.has_value());
+    ASSERT_EQ(rows->size(), 3);
+
+    EXPECT_EQ(rows->at(0).id, ids->at(1));
+    EXPECT_EQ(rows->at(1).id, ids->at(2));
+    EXPECT_EQ(rows->at(2).id, ids->at(0));
+}
+
+TEST_F(BehaviorEventLogTest, ReadOrderedSkipsDeletedAndUnknownIds) {
+    auto log = makeLog("read_ordered_skips");
+    ASSERT_NE(log, nullptr);
+
+    auto first = makeEvent("First", "Operable", 100, 0, 0, 0, 0);
+    first.order = 100;
+    auto second = makeEvent("Second", "Operable", 200, 0, 0, 0, 0);
+    second.order = 200;
+
+    std::vector<LOICollection::server::Plugins::BehaviorEventLog::PreparedEvent> events{ first, second };
+
+    auto ids = log->appendMany(events);
+    ASSERT_TRUE(ids.has_value());
+
+    BlockId removed = ids->at(1);
+    auto erased = log->erase(std::span<const BlockId>(&removed, 1));
+    ASSERT_TRUE(erased.has_value());
+
+    std::vector<BlockId> query{ ids->at(0), ids->at(1), static_cast<BlockId>(999999) };
+    auto rows = log->readOrdered(query);
+    ASSERT_TRUE(rows.has_value());
+    ASSERT_EQ(rows->size(), 1);
+    EXPECT_EQ(rows->at(0).id, ids->at(0));
+}

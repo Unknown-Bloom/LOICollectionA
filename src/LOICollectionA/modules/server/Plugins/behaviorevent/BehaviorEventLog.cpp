@@ -1,7 +1,9 @@
+#include <tuple>
 #include <limits>
 #include <memory>
 #include <string>
 #include <utility>
+#include <algorithm>
 
 #include "LOICollectionA/data/sqlite/block/Payload.h"
 #include "LOICollectionA/data/sqlite/block/WriteBatch.h"
@@ -10,6 +12,7 @@
 #include "LOICollectionA/utils/core/SystemUtils.h"
 
 #include "LOICollectionA/include/server/Plugins/behaviorevent/BehaviorEventLog.h"
+#include "LOICollectionA/include/server/Plugins/behaviorevent/BehaviorEventRollback.h"
 
 namespace LOICollection::server::Plugins::detail {
     bool isNotFound(ll::Error& error) {
@@ -38,6 +41,7 @@ namespace LOICollection::server::Plugins {
 
         auto intern = [&log](std::string_view name) -> ll::Expected<PropKey> { return log->intern(name); };
         auto ts = intern("event_timestamp");
+        auto od = intern("event_order");
         auto ty = intern("event_type");
         auto ac = intern("event_actor");
         auto dm = intern("event_dimension");
@@ -45,10 +49,11 @@ namespace LOICollection::server::Plugins {
         auto py = intern("event_pos_y");
         auto pz = intern("event_pos_z");
 
-        if (!ts.has_value() || !ty.has_value() || !ac.has_value() || !dm.has_value() || !px.has_value() || !py.has_value() || !pz.has_value())
+        if (!ts.has_value() || !od.has_value() || !ty.has_value() || !ac.has_value() || !dm.has_value() || !px.has_value() || !py.has_value() || !pz.has_value())
             return ll::makeStringError("intern event props failed");
 
         log->mKeyTimestamp = *ts;
+        log->mKeyOrder = *od;
         log->mKeyType = *ty;
         log->mKeyActor = *ac;
         log->mKeyDim = *dm;
@@ -152,6 +157,10 @@ namespace LOICollection::server::Plugins {
 
         if (event.timestamp.has_value()) {
             if (auto r = batch.setProp(*id, mKeyTimestamp, *event.timestamp); !r.has_value())
+                return ll::makeStringError(r.error().message());
+        }
+        if (event.order > 0) {
+            if (auto r = batch.setProp(*id, mKeyOrder, event.order); !r.has_value())
                 return ll::makeStringError(r.error().message());
         }
         if (encoded.type.has_value()) {
@@ -308,6 +317,44 @@ namespace LOICollection::server::Plugins {
             if (!row->empty())
                 rows.emplace(std::to_string(id), std::move(*row));
         }
+
+        return rows;
+    }
+
+    ll::Expected<std::vector<BehaviorEventLog::OrderedRow>> BehaviorEventLog::readOrdered(std::span<const BlockId> ids) {
+        auto records = mStore->rowsByIds(ids, true);
+        if (!records.has_value())
+            return ll::makeStringError(records.error().message());
+
+        std::vector<OrderedRow> rows;
+        rows.reserve(records->size());
+
+        for (auto const& record : *records) {
+            if (record.state == BlockLifecycle::Deleted || record.state == BlockLifecycle::Archived)
+                continue;
+
+            auto row = this->decode(record);
+            if (!row.has_value())
+                return ll::makeStringError(row.error().message());
+
+            OrderedRow ordered{ record.id, std::move(*row), 0, 0 };
+            for (auto const& prop : record.props) {
+                if (prop.key == mKeyOrder)
+                    ordered.order = prop.intValue;
+                else if (prop.key == mKeyTimestamp)
+                    ordered.timestamp = prop.intValue;
+            }
+
+            rows.emplace_back(std::move(ordered));
+        }
+
+        std::ranges::sort(rows, [](OrderedRow const& left, OrderedRow const& right) {
+            return std::tuple{
+                BehaviorEventRollback::orderingKey(left.order, left.timestamp), left.timestamp, left.id
+            } < std::tuple{
+                BehaviorEventRollback::orderingKey(right.order, right.timestamp), right.timestamp, right.id
+            };
+        });
 
         return rows;
     }

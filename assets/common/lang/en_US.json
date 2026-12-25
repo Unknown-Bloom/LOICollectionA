@@ -64,6 +64,7 @@
     "commands.behaviorevent.description": "§e§lLOICollection -> §bBehavior Events",
     "commands.behaviorevent.error.query": "No behavior events found",
     "commands.behaviorevent.error.back": "No behavior event specified",
+    "commands.behaviorevent.error.limit": "Behavior event rollback exceeds the limit ({0}), please narrow the range",
     "commands.behaviorevent.success.clean": "All specified behavior events have been cleared",
     "commands.behaviorevent.success.query": "Current behavior event list (showing first {0} entries): {1}",
     "commands.behaviorevent.success.query.info": "Target behavior event info:",

@@ -1,3 +1,4 @@
+#include <tuple>
 #include <atomic>
 #include <chrono>
 #include <limits>
@@ -95,6 +96,9 @@
 
 #include "LOICollectionA/include/server/Plugins/behaviorevent/BehaviorEventPlugin.h"
 #include "LOICollectionA/include/server/Plugins/behaviorevent/BehaviorEventLog.h"
+#include "LOICollectionA/include/server/Plugins/behaviorevent/BehaviorEventRollback.h"
+
+#include "LOICollectionA/modules/server/Plugins/behaviorevent/BehaviorEventRestore.h"
 
 struct Traits : moodycamel::ConcurrentQueueDefaultTraits {
     static const size_t BLOCK_SIZE = 1024;
@@ -104,6 +108,21 @@ struct Traits : moodycamel::ConcurrentQueueDefaultTraits {
 using I18nUtilsTools::tr;
 
 namespace LOICollection::server::Plugins {
+    namespace detail {
+        std::int64_t nextEventOrder() {
+            static std::atomic<std::int64_t> last{ 0 };
+
+            auto floor = SystemUtils::getEpochMilliseconds() * 1000;
+            auto previous = last.load(std::memory_order_relaxed);
+
+            for (;;) {
+                auto next = std::max(previous + 1, floor);
+                if (last.compare_exchange_weak(previous, next, std::memory_order_relaxed))
+                    return next;
+            }
+        }
+    }
+
     struct BehaviorEventPlugin::operation {
         CommandPosition PositionOrigin;
         CommandPosition PositionTarget;
@@ -126,7 +145,7 @@ namespace LOICollection::server::Plugins {
 
         std::shared_ptr<ConnectionPool> pool;
         std::shared_ptr<BlockStore> store;
-        std::unique_ptr<BehaviorEventLog> log;
+        std::shared_ptr<BehaviorEventLog> log;
         std::shared_ptr<ll::io::Logger> logger;
 
         std::unordered_map<std::string, ll::event::ListenerPtr> mListeners;
@@ -298,10 +317,16 @@ namespace LOICollection::server::Plugins {
                 mEvents.emplace_back(mEvent);
 
             std::ranges::sort(mEvents.begin(), mEvents.end(), {}, [](const Event& mEvent) {
-                return std::tie(mEvent.eventName, mEvent.eventTime, mEvent.eventType, mEvent.posX, mEvent.posY, mEvent.posZ, mEvent.dimension);
+                return std::tie(
+                    mEvent.eventName, mEvent.eventTime, mEvent.eventType, mEvent.posX, mEvent.posY, mEvent.posZ,
+                    mEvent.dimension, mEvent.extendedFields, mEvent.eventEpoch, mEvent.eventOrder
+                );
             });
             auto [first, last] = std::ranges::unique(mEvents.begin(), mEvents.end(), {}, [](const Event& mEvent) {
-                return std::tie(mEvent.eventName, mEvent.eventTime, mEvent.eventType, mEvent.posX, mEvent.posY, mEvent.posZ, mEvent.dimension);
+                return std::tie(
+                    mEvent.eventName, mEvent.eventTime, mEvent.eventType, mEvent.posX, mEvent.posY, mEvent.posZ,
+                    mEvent.dimension, mEvent.extendedFields
+                );
             });
             mEvents.erase(first, last);
 
@@ -316,6 +341,7 @@ namespace LOICollection::server::Plugins {
                 mPrepared.name = mEvent.eventName;
                 mPrepared.type = mEvent.eventType;
                 mPrepared.timestamp = mEvent.eventEpoch;
+                mPrepared.order = mEvent.eventOrder > 0 ? mEvent.eventOrder : detail::nextEventOrder();
                 mPrepared.posX = mEvent.posX;
                 mPrepared.posY = mEvent.posY;
                 mPrepared.posZ = mEvent.posZ;
@@ -546,6 +572,13 @@ namespace LOICollection::server::Plugins {
                         return {};
                     }
 
+                    const auto maxEvents = std::max(this->mImpl->options.SingleBacktrackingQuantity, 1);
+                    if (result.size() > static_cast<size_t>(maxEvents)) {
+                        output.error(fmt::runtime(tr(origin.getLocaleCode(), "commands.behaviorevent.error.limit")), maxEvents);
+
+                        return {};
+                    }
+
                     output.success(tr(origin.getLocaleCode(), "commands.behaviorevent.success.back"));
 
                     return this->back(result);
@@ -576,6 +609,13 @@ namespace LOICollection::server::Plugins {
                 }).and_then([this, &output, &origin](const std::vector<std::string>& result) -> ll::Expected<void> {
                     if (result.empty()) {
                         output.error(tr(origin.getLocaleCode(), "commands.behaviorevent.error.back"));
+
+                        return {};
+                    }
+
+                    const auto maxEvents = std::max(this->mImpl->options.SingleBacktrackingQuantity, 1);
+                    if (result.size() > static_cast<size_t>(maxEvents)) {
+                        output.error(fmt::runtime(tr(origin.getLocaleCode(), "commands.behaviorevent.error.limit")), maxEvents);
 
                         return {};
                     }
@@ -930,6 +970,7 @@ namespace LOICollection::server::Plugins {
         mEvent.eventName = name;
         mEvent.eventTime = SystemUtils::getNowTime();
         mEvent.eventEpoch = SystemUtils::getEpochSeconds();
+        mEvent.eventOrder = detail::nextEventOrder();
         mEvent.eventType = type;
         mEvent.posX = static_cast<int>(position.x);
         mEvent.posY = static_cast<int>(position.y);
@@ -975,12 +1016,13 @@ namespace LOICollection::server::Plugins {
 
         return (filter ? this->getBehaviorEventLog()->all(maxRows)
                        : select(*this->getBehaviorEventLog(), conditions, maxRows))
-            .and_then([this](const std::vector<BlockId>& ids) -> ll::Expected<BehaviorEventLog::Rows> {
-                return this->getBehaviorEventLog()->read(ids);
+            .and_then([this](const std::vector<BlockId>& ids) -> ll::Expected<std::vector<BehaviorEventLog::OrderedRow>> {
+                return this->getBehaviorEventLog()->readOrdered(ids);
             })
-            .transform([&conditions, &filter](BehaviorEventLog::Rows mData) -> std::vector<std::string> {
+            .transform([&conditions, &filter](std::vector<BehaviorEventLog::OrderedRow> mData) -> std::vector<std::string> {
                 std::vector<std::string> result;
-                for (auto& [id, data] : mData) {
+                for (auto& ordered : mData) {
+                    auto& data = ordered.row;
                     auto view = conditions | std::views::filter([&data, filter](const std::pair<std::string, std::string>& condition) -> bool {
                         auto it = data.find(condition.first);
                         if (it == data.end())
@@ -990,7 +1032,7 @@ namespace LOICollection::server::Plugins {
                     });
 
                     if (static_cast<size_t>(std::ranges::distance(view)) == conditions.size())
-                        result.emplace_back(id);
+                        result.emplace_back(std::to_string(ordered.id));
                 }
 
                 return result;
@@ -1002,12 +1044,13 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(makeErrorCode(BehaviorEventPluginErrorCode::Invalid));
 
         return this->getBehaviorEventLog()->byDimension(dimension, limit > 0 ? static_cast<size_t>(limit) : 0)
-            .and_then([this](const std::vector<BlockId>& ids) -> ll::Expected<BehaviorEventLog::Rows> {
-                return this->getBehaviorEventLog()->read(ids);
+            .and_then([this](const std::vector<BlockId>& ids) -> ll::Expected<std::vector<BehaviorEventLog::OrderedRow>> {
+                return this->getBehaviorEventLog()->readOrdered(ids);
             })
-            .transform([dimension, filter = std::move(filter)](BehaviorEventLog::Rows mData) -> std::vector<std::string> {
+            .transform([dimension, filter = std::move(filter)](std::vector<BehaviorEventLog::OrderedRow> mData) -> std::vector<std::string> {
                 std::vector<std::string> mResult;
-                for (auto& [id, data] : mData) {
+                for (auto& ordered : mData) {
+                    auto& data = ordered.row;
                     if (SystemUtils::toInt(readBehaviorEventLogFieldOf(data, "position_dimension"), 0) != dimension)
                         continue;
 
@@ -1016,7 +1059,7 @@ namespace LOICollection::server::Plugins {
                     int z = SystemUtils::toInt(readBehaviorEventLogFieldOf(data, "position_z"), 0);
 
                     if (filter(x, y, z))
-                        mResult.emplace_back(id);
+                        mResult.emplace_back(std::to_string(ordered.id));
                 }
 
                 return mResult;
@@ -1033,31 +1076,16 @@ namespace LOICollection::server::Plugins {
               })
             | std::ranges::to<std::vector<BlockId>>();
 
-        return this->getBehaviorEventLog()->read(data)
-            .transform([&ids](BehaviorEventLog::Rows mData) -> std::vector<std::string> {
-                std::map<std::string, std::string> events;
-                for (auto& key : ids) {
-                    auto it = mData.find(key);
-                    if (it == mData.end())
-                        continue;
+        std::ranges::sort(data);
+        data.erase(std::unique(data.begin(), data.end()), data.end());
 
-                    std::string id = std::format("{}_{}.{}.{}.{}:{}",
-                        readBehaviorEventLogFieldOf(it->second, "event_name"),
-                        readBehaviorEventLogFieldOf(it->second, "event_time"),
-                        readBehaviorEventLogFieldOf(it->second, "position_x"),
-                        readBehaviorEventLogFieldOf(it->second, "position_y"),
-                        readBehaviorEventLogFieldOf(it->second, "position_z"),
-                        readBehaviorEventLogFieldOf(it->second, "position_dimension")
-                    );
-
-                    events.insert_or_assign(id, key);
-                }
-
+        return this->getBehaviorEventLog()->readOrdered(data)
+            .transform([](std::vector<BehaviorEventLog::OrderedRow> const& rows) -> std::vector<std::string> {
                 std::vector<std::string> result;
-                result.reserve(events.size());
+                result.reserve(rows.size());
 
-                for (auto& [id, key] : events)
-                    result.emplace_back(key);
+                for (auto const& ordered : rows)
+                    result.emplace_back(std::to_string(ordered.id));
 
                 return result;
             });
@@ -1071,6 +1099,7 @@ namespace LOICollection::server::Plugins {
         mPrepared.name = event.eventName;
         mPrepared.type = event.eventType;
         mPrepared.timestamp = event.eventEpoch;
+        mPrepared.order = event.eventOrder > 0 ? event.eventOrder : detail::nextEventOrder();
         mPrepared.posX = event.posX;
         mPrepared.posY = event.posY;
         mPrepared.posZ = event.posZ;
@@ -1088,56 +1117,119 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(BehaviorEventPluginErrorCode::Invalid));
 
-        std::vector<std::vector<BlockId>> chunks = ids
+        auto query = ids
             | std::views::transform([](std::string const& id) -> BlockId {
                   return SystemUtils::toLongLong(id);
               })
-            | std::ranges::to<std::vector<BlockId>>()
-            | std::views::chunk(std::max(this->mImpl->options.SingleBacktrackingQuantity, 1))
-            | std::ranges::to<std::vector<std::vector<BlockId>>>();
+            | std::ranges::to<std::vector<BlockId>>();
 
-        ll::coro::keepThis([this, chunks]() -> ll::coro::CoroTask<> {
-            for (auto& chunk : chunks) {
-                co_await ll::chrono::ticks(1);
+        std::ranges::sort(query);
+        query.erase(std::unique(query.begin(), query.end()), query.end());
 
-                this->getBehaviorEventLog()->read(chunk)
-                    .and_then([this, chunk](BehaviorEventLog::Rows mData) -> ll::Expected<void> {
-                        for (auto& [id, data] : mData) {
-                            BlockPos mPosition(
-                                SystemUtils::toInt(readBehaviorEventLogFieldOf(data, "position_x"), 0),
-                                SystemUtils::toInt(readBehaviorEventLogFieldOf(data, "position_y"), 0),
-                                SystemUtils::toInt(readBehaviorEventLogFieldOf(data, "position_z"), 0)
-                            );
-                            int mDimension = SystemUtils::toInt(readBehaviorEventLogFieldOf(data, "position_dimension"), 0);
+        if (query.empty())
+            return {};
 
-                            if (auto it = data.find("event_operable"); it != data.end()) {
-                                auto mNbt = CompoundTag::fromSnbt(it->second);
-                                if (!mNbt) {
-                                    this->getLogger()->error("BehavorEventPlugin restore block failed: {}", mNbt.error().message());
+        const auto maxEvents = static_cast<size_t>(std::max(this->mImpl->options.SingleBacktrackingQuantity, 1));
+        if (query.size() > maxEvents)
+            return ll::makeStringError(fmt::format("BehaviorEvent rollback exceeds the limit of {} events", maxEvents));
 
-                                    continue;
-                                }
+        auto log = this->mImpl->log;
+        auto logger = this->getLogger();
 
-                                BlockUtils::setBlock(mPosition, mDimension, *mNbt);
-                            } else if (auto it = data.find("event_operable_entity"); it != data.end()) {
-                                auto mNbt = CompoundTag::fromSnbt(it->second);
-                                if (!mNbt) {
-                                    this->getLogger()->error("BehavorEventPlugin restore block entity failed: {}", mNbt.error().message());
+        this->mImpl->mExecutor.execute([log = std::move(log), logger = std::move(logger), query = std::move(query)]() mutable {
+            auto databaseStarted = std::chrono::steady_clock::now();
+            auto rows = log->readOrdered(query);
+            auto databaseMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - databaseStarted).count();
 
-                                    continue;
-                                }
-
-                                BlockUtils::setBlockEntity(mPosition, mDimension, *mNbt);
-                            }
-                        }
-
-                        return this->getBehaviorEventLog()->erase(chunk);
-                    })
-                    .or_else(modules::defaultErrorHandler<BehaviorEventPlugin>);
+            if (!rows.has_value()) {
+                logger->error("BehavorEventPlugin read ordered events failed: {}", rows.error().message());
+                return;
             }
 
-            co_return;
-        }).launch(ll::thread::ServerThreadExecutor::getDefault());
+            std::vector<BehaviorEventRecord> records;
+            records.reserve(rows->size());
+
+            for (auto const& ordered : *rows) {
+                BehaviorEventRecord record;
+                record.id = ordered.id;
+                record.order = ordered.order;
+                record.timestamp = ordered.timestamp;
+                record.posX = SystemUtils::toInt(readBehaviorEventLogFieldOf(ordered.row, "position_x"), 0);
+                record.posY = SystemUtils::toInt(readBehaviorEventLogFieldOf(ordered.row, "position_y"), 0);
+                record.posZ = SystemUtils::toInt(readBehaviorEventLogFieldOf(ordered.row, "position_z"), 0);
+                record.dimension = SystemUtils::toInt(readBehaviorEventLogFieldOf(ordered.row, "position_dimension"), 0);
+
+                if (auto block = ordered.row.find("event_operable"); block != ordered.row.end())
+                    record.block = block->second;
+                if (auto entity = ordered.row.find("event_operable_entity"); entity != ordered.row.end())
+                    record.entity = entity->second;
+
+                records.emplace_back(std::move(record));
+            }
+
+            auto merged = BehaviorEventRollback::merge(records);
+            std::vector<BehaviorEventRestoreInput> inputs;
+            inputs.reserve(merged.size());
+
+            for (auto& target : merged) {
+                BehaviorEventRestoreInput input;
+                input.position = target.position;
+                input.ids = std::move(target.ids);
+
+                if (target.block) {
+                    auto block = CompoundTag::fromSnbt(*target.block);
+                    if (block.has_value())
+                        input.block = std::move(*block);
+                    else
+                        logger->error(
+                            "BehavorEventPlugin restore block parse failed at ({}, {}, {}): {}",
+                            target.position.x, target.position.y, target.position.z, block.error().message()
+                        );
+                }
+
+                if (target.entity) {
+                    auto entity = CompoundTag::fromSnbt(*target.entity);
+                    if (entity.has_value())
+                        input.entity = std::move(*entity);
+                    else
+                        logger->error(
+                            "BehavorEventPlugin restore block entity parse failed at ({}, {}, {}): {}",
+                            target.position.x, target.position.y, target.position.z, entity.error().message()
+                        );
+                }
+
+                inputs.emplace_back(std::move(input));
+            }
+
+            auto allIds = std::move(query);
+            ll::thread::ServerThreadExecutor::getDefault().execute(
+                [log, logger, inputs = std::move(inputs), allIds = std::move(allIds), databaseMs]() mutable {
+                    auto applyStarted = std::chrono::steady_clock::now();
+                    auto applied = BehaviorEventRestorer::apply(inputs, logger);
+                    auto applyMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - applyStarted).count();
+
+                    std::unordered_set<std::int64_t> retained(applied.retained.begin(), applied.retained.end());
+                    std::vector<BlockId> eraseIds;
+                    eraseIds.reserve(allIds.size());
+
+                    for (auto id : allIds) {
+                        if (!retained.contains(id))
+                            eraseIds.emplace_back(id);
+                    }
+
+                    if (!eraseIds.empty()) {
+                        if (auto erased = log->erase(eraseIds); !erased)
+                            logger->error("BehavorEventPlugin erase restored events failed: {}", erased.error().message());
+                    }
+
+                    logger->info(
+                        "BehavorEventPlugin rollback: events={}, targets={}, blocks={}, entities={}, subChunks={}, packets={}, skipped={}, retained={}, database={}ms, apply={}ms",
+                        allIds.size(), applied.targets, applied.blocks, applied.entities, applied.subChunks, applied.packets,
+                        applied.skipped, applied.retained.size(), databaseMs, applyMs
+                    );
+                }
+            );
+        });
 
         return {};
     }
@@ -1182,7 +1274,7 @@ namespace LOICollection::server::Plugins {
 
         this->mImpl->pool = std::move(*pool);
         this->mImpl->store = std::move(*store);
-        this->mImpl->log = std::move(*log);
+        this->mImpl->log = std::shared_ptr<BehaviorEventLog>(std::move(*log));
 
         this->mImpl->logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
         this->mImpl->options = ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get().ServerConfig.Plugins.BehaviorEvent;

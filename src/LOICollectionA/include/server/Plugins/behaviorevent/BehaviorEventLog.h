@@ -29,12 +29,20 @@ namespace LOICollection::server::Plugins {
             std::string name;
             std::string type;
             std::optional<std::int64_t> timestamp;
+            std::int64_t order = 0;
             std::int64_t actor = 0;
             std::int64_t posX = 0;
             std::int64_t posY = 0;
             std::int64_t posZ = 0;
             std::int64_t dimension = 0;
             std::vector<std::pair<std::string, std::string>> fields;
+        };
+
+        struct OrderedRow {
+            BlockId id = 0;
+            Row row;
+            std::int64_t order = 0;
+            std::int64_t timestamp = 0;
         };
 
         LOICOLLECTION_A_API ~BehaviorEventLog();
@@ -49,6 +57,7 @@ namespace LOICollection::server::Plugins {
 
         LOICOLLECTION_A_NDAPI ll::Expected<Row> read(BlockId id);
         LOICOLLECTION_A_NDAPI ll::Expected<Rows> read(std::span<const BlockId> ids);
+        LOICOLLECTION_A_NDAPI ll::Expected<std::vector<OrderedRow>> readOrdered(std::span<const BlockId> ids);
 
         LOICOLLECTION_A_NDAPI ll::Expected<std::vector<BlockId>> all(size_t limit = 0);
         
@@ -99,6 +108,7 @@ namespace LOICollection::server::Plugins {
         std::unordered_set<std::int32_t> mMissingIds;
 
         PropKey mKeyTimestamp = 0;
+        PropKey mKeyOrder = 0;
         PropKey mKeyType = 0;
         PropKey mKeyActor = 0;
         PropKey mKeyDim = 0;
