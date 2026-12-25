@@ -337,7 +337,7 @@ if (dog instanceof Animal) [
 | `ShopForm` | 商店表单，`new ShopForm(id, data)`；方法：`label`、`divider`、`previousButton`、`nextButton`、`chooseButton`、`closeButton`、`show`；回调结果为 `closeReason`、`resultCode`、`shop`、`itemIndex`、`item`、`fromId` |
 | `ScoreRequirement` | Score 需求，包含 `objective`、`value` |
 | `PaginatedForm` | 分页表单，`new PaginatedForm(guiId, title, elements[, pageSize])`；方法：`previous`、`next`、`choose`、`previousButton`、`nextButton`、`chooseButton`、`button`、`closeButton`、`divider`、`dropdown`、`header`、`label`、`slider`、`spacer`、`textField`、`toggle`、`show`、`close`、`isShowing`；回调结果为 `closeReason`、`selection`、`selectionIndex`、`page` |
-| `ObservableString` / `ObservableNumber` / `ObservableBoolean` | 可观察数据，构造参数为（初始值，客户端是否可写）；方法：`getData`、`setData`、`subscribe`、`unsubscribe`、`isClientWritable` |
+| `ObservableString` / `ObservableNumber` / `ObservableBoolean` | 可观察数据，构造参数为（初始值，客户端是否可写）；顶层声明自动按会话保留，可选第三参数为显式持久化键，空字符串表示不保留；方法：`getData`、`setData`、`subscribe`、`unsubscribe`、`isClientWritable` |
 | `TextOptions` / `ButtonOptions` / `TextFieldOptions` / `DropdownOptions` / `DropdownItem` / `SliderOptions` / `ToggleOptions` / `DividerOptions` / `SpacingOptions` | 表单控件选项类 |
 | `GlobalValue` | 全局值容器，包含 `value` 字段 |
 | `Proc` | 协作式任务调度静态类：`spawn`、`yield`、`sleep`、`send`、`recv`、`cancel`、`join` |

@@ -16,11 +16,11 @@ Unlike business forms such as `MenuForm` and `ShopForm`, native UI does not incl
 
 ## Form Lifecycle and GUIManager
 
-When a form is created (e.g. `new CustomForm(id, title)`), the form is registered in `GUIManager` with `id` as the key, per player UUID. The form is automatically unregistered after it is closed; if the same player creates a form with the same `id` again, the old instance is overwritten.
+When a form is created (e.g. `new CustomForm(id, title)`), the form is registered in `GUIManager` with `id` as the key, per player UUID. The form is automatically unregistered after it is closed; if the same player creates a form with the same `id` again, the old instance is overwritten. Opening again re-executes the script and rebuilds the form view, but the state of `Observable*` objects is kept in memory per player and reused across opens (see [Observable Persistence](#observable-persistence)); if the target `formId` is already showing, `open` returns directly without re-executing the script.
 
 | Function | Description |
 | --- | --- |
-| `GUIManager::open(id, formId, type[, ctx])` | Executes the loaded lcui script and opens the `formId` form registered under `id` |
+| `GUIManager::open(id, formId, type[, ctx])` | Executes the loaded lcui script and opens the `formId` form registered under `id`; if the same `formId` is already showing, returns directly without re-executing the script |
 | `GUIManager::switchTo(id, type)` | Switches directly to the form registered under `id` without re-executing the script |
 | `GUIManager::value(id)` | Gets the GUI value registered by the plugin (returns an array) |
 | `GUIManager::request(id, args)` | Requests the GUI data registered by the plugin (returns an array) |
@@ -258,6 +258,25 @@ let raw = new ObservableUIRawMessage(UIRawMessage.text("hello"), true);
 
 The construction parameters are (initial value, client writable). When `clientWritable` is `true`, the player can modify the data in the interface.
 
+### Observable Persistence
+
+UI state of `Observable*` objects is persisted in memory per script and player. Closing and reopening a form or reloading the script keeps the same observable object and its current value; the state is released when the player leaves or the plugin unloads.
+
+- A top-level `let name = new ObservableXxx(...)` is persisted automatically under the variable name `name`; existing scripts do not need changes.
+- An optional third constructor argument sets an explicit key for top-level variables and function-local objects:
+
+```lcui
+let title = new ObservableString("", true);                       // automatic key: title
+let field = new ObservableString("", true, "form.field");         // explicit key: form.field
+let temp = new ObservableString("", true, "");                    // empty key: not persisted
+```
+
+- Within the same session, a matching key with the same type reuses the existing object and ignores its new initial value; a changed type or an empty key discards the old state.
+- Keys not declared in the current run are retained so conditional branches can restore their state on a later open.
+- Only `ObservableString`, `ObservableNumber`, `ObservableBoolean`, and `ObservableUIRawMessage` take part in persistence; `GlobalValue`, ordinary variables, closures, and native objects are not retained.
+- Bound controls and `subscribe` callbacks remain valid after reuse, so `setData` from background tasks or old callbacks updates the newly opened UI.
+- To reset an explicit-key cell, call `setData` in the script when needed. Persistence lives only in server memory and is never written to disk.
+
 ### Observable Methods
 
 | Method | Description |
@@ -359,4 +378,4 @@ options.visible = true;
 - **Wrong number of parameters in the `show` callback**: the `show` callbacks of `CustomForm`, `MessageBox`, and `PaginatedForm` must accept exactly one parameter, otherwise `show callback must take exactly one parameter` is reported.
 - **Button callback with parameters**: the `button` callback cannot accept parameters, otherwise `button callback must not take any arguments` is reported.
 - **Adding pagination buttons repeatedly**: adding `previousButton`, `nextButton`, or `chooseButton` repeatedly reports an error (e.g. `previousButton has already been added`).
-- **Form cannot be shown again after closing**: after a form is closed, it is automatically unregistered from GUIManager; the lcui script must be re-executed to create a new instance.
+- **Opening a form again after closing**: after a form is closed, it is automatically unregistered from GUIManager; opening it again re-executes the lcui script and rebuilds the view. The state of `Observable*` objects is preserved automatically, while `GlobalValue` and plain variables are not. If the same `formId` is already showing, `open` returns directly without re-executing the script.

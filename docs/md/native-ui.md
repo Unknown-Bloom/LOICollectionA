@@ -16,11 +16,11 @@
 
 ## 表单生命周期与 GUIManager
 
-创建表单时（如 `new CustomForm(id, title)`），表单会以 `id` 为键、按玩家 UUID 注册到 `GUIManager` 中。表单关闭后会自动注销；同一玩家再次创建相同 `id` 的表单会覆盖旧实例。
+创建表单时（如 `new CustomForm(id, title)`），表单会以 `id` 为键、按玩家 UUID 注册到 `GUIManager` 中。表单关闭后会自动注销；同一玩家再次创建相同 `id` 的表单会覆盖旧实例。再次 `open` 会重新执行脚本并重建表单视图，但 `Observable*` 的状态按玩家保留在内存中，跨 `open` 复用（见 [Observable 持久化](#observable-持久化)）；若目标 `formId` 正在显示，`open` 直接返回，不重跑脚本。
 
 | 函数 | 说明 |
 | --- | --- |
-| `GUIManager::open(id, formId, type[, ctx])` | 执行已加载的 lcui 脚本，并打开 `id` 下注册的 `formId` 表单 |
+| `GUIManager::open(id, formId, type[, ctx])` | 执行已加载的 lcui 脚本，并打开 `id` 下注册的 `formId` 表单；若同一 `formId` 正在显示则直接返回，不重复执行脚本 |
 | `GUIManager::switchTo(id, type)` | 直接切换到 `id` 下已注册的表单，不重新执行脚本 |
 | `GUIManager::value(id)` | 获取插件注册的 GUI 值（返回数组） |
 | `GUIManager::request(id, args)` | 请求插件注册的 GUI 数据（返回数组） |
@@ -258,6 +258,25 @@ let raw = new ObservableUIRawMessage(UIRawMessage.text("hello"), true);
 
 构造参数为（初始值，客户端是否可写）。`clientWritable` 为 `true` 时，玩家可以在界面上修改该数据。
 
+### Observable 持久化
+
+`Observable*` 的 UI 状态在游戏内按“脚本 × 玩家”会话持久化：关闭并重新打开表单、脚本重载后，同一可观察对象及其当前值保持不变；玩家退出或插件卸载时释放。
+
+- 顶层 `let name = new ObservableXxx(...)` 自动以变量名 `name` 为键持久化，不需要改写原有脚本。
+- 构造时传入第三个参数可作为显式键，支持顶层变量与函数内局部对象：
+
+```lcui
+let title = new ObservableString("", true);                       // 自动键：title
+let field = new ObservableString("", true, "form.field");         // 显式键：form.field
+let temp = new ObservableString("", true, "");                    // 空键：不持久化
+```
+
+- 同一会话内，命中相同键且类型一致时复用旧对象，初始值不再覆盖旧值；类型变化或空键则丢弃旧状态。
+- 未在本轮声明的键会保留，供条件分支在后续打开时恢复。
+- 仅 `ObservableString`、`ObservableNumber`、`ObservableBoolean`、`ObservableUIRawMessage` 参与持久化；`GlobalValue`、普通变量、闭包与原生对象不保留。
+- 已绑定的控件与 `subscribe` 回调在对象复用后仍然有效，后台任务或旧回调的 `setData` 会更新新打开的界面。
+- 使用显式键且初始值失效时，可在脚本中按需 `setData` 重置；持久化仅限当前服务器内存，不写入磁盘。
+
 ### Observable 方法
 
 | 方法 | 说明 |
@@ -356,4 +375,4 @@ options.visible = true;
 - **`show` 回调参数数量错误**：`CustomForm`、`MessageBox`、`PaginatedForm` 的 `show` 回调必须恰好接收一个参数，否则会报 `show callback must take exactly one parameter`。
 - **按钮回调带参数**：`button` 的回调不能接收参数，否则会报 `button callback must not take any arguments`。
 - **重复添加分页按钮**：`previousButton`、`nextButton`、`chooseButton` 重复添加会报错（如 `previousButton has already been added`）。
-- **表单关闭后无法再次显示**：表单关闭后会自动从 GUIManager 注销，需要重新执行 lcui 脚本创建新实例。
+- **表单关闭后再次打开**：表单关闭后会自动从 GUIManager 注销，再次 `open` 会重新执行 lcui 脚本并重建视图；`Observable*` 的状态会自动保留，`GlobalValue` 与普通变量不会保留。若同一 `formId` 正在显示，`open` 直接返回，不会重跑脚本。

@@ -2238,7 +2238,7 @@ ll::Expected<ObjectRef> makeCtxValue(const CallbackTypeValues& args, const Callb
 }
 ```
 
-脚本由此成为"表单工厂"：每次 `open` 都重新执行一遍，`new CustomForm("main", ...)` 的副作用就是往注册表里写入一个新 Handle；随后 `switchTo*` 从注册表取出这个 Handle 并 `show`。
+脚本由此成为"表单工厂"：目标表单未在显示时 `open` 会重新执行脚本，`new CustomForm("main", ...)` 的副作用就是往注册表里写入一个新 Handle；随后 `switchTo*` 从注册表取出这个 Handle 并 `show`。同一 `formId` 正在显示时 `open` 直接返回，不重跑脚本；`Observable*` 的状态按玩家保留在内存中，重跑时复用旧对象。
 
 `switchTo*` 四个函数同样同构，以 `switchToCustomForm` 的关闭回调为例：
 
@@ -2632,8 +2632,8 @@ options.visible = new ObservableBoolean(true, false);
 同时也要诚实地说说它的取舍：
 
 - **单线程、无锁**：`GUIManager` 没有加任何锁，它信任 LeviLamina 的 UI 回调模型（同线程串行）。如果你要在自己的项目里多线程操作表单，需要自己加同步。
-- **`open` 每次重跑脚本**：简单、可预测，但每次打开都要重新构建一遍表单对象。对菜单这种低频 UI 完全够用；高频刷新建议直接复用已注册实例。
-- **表单关闭即注销**：一个表单的生命周期等于"从 `open` 到关闭"。想再次显示必须重新执行脚本——这是刻意的，因为它强制你以"声明"为单位思考，而不是维护一堆半死的表单对象。
+- **`open` 重跑脚本，但状态跨 `open` 保留**：目标表单未显示时 `open` 重新执行脚本并重建视图；同一 `formId` 正在显示时直接返回。`Observable*` 按玩家在内存中持久化（顶层变量按变量名自动复用，显式 key 通过构造第三参数复用），`GlobalValue` 与普通变量不保留。
+- **表单关闭即注销**：一个表单实例的生命周期等于"从 `open` 到关闭"，关闭后从注册表注销；再次显示只能重新执行脚本（`open`），不能指望 `switchTo` 还能找到它。
 
 到这里，你手里已经有两样东西了：一门完整的脚本语言（第一到第五部分），以及一个让脚本"活"在服务器里的注册表与生命周期框架（本部分）。第七部分，我们就用这两样东西，从零搭建一个属于你自己的 `声明式` GUI——把 `GUIManager` 这套范式真正变成"你也能写"的代码。
 
@@ -2826,7 +2826,7 @@ func renderMenu(declaration) -> void {
 
 几个要点：
 
-- `new CustomForm(declaration.id, declaration.title)` 这一行就是第六部分的注册动作：表单一出生就进了 `GUIManager`，玩家关闭后自动注销。
+- `new CustomForm(declaration.id, declaration.title)` 这一行就是第六部分的注册动作：表单一出生就进了 `GUIManager`，玩家关闭后自动注销，重新 `open` 时 `Observable*` 状态保留。
 - `open` 分支里的 lambda 捕获的是 `item` 这个 `ObjectRef`，不是 `target` 的副本——第五部分刚讲过，对象字段的修改是共享的，这里读取 `item.target` 当然是活的。
 - 按钮回调里先 `findAction` 再执行，权限与 Score 检查被放在描述字段里、由 `GUIManager::request("my.check", ...)` 交给 C++ 判定。`my.check` 这个 ID 现在还不存在，它是你自己的插件要注册的回调，第六部分的 `registerRequest` 就是干这个的。
 - `form.show(func (result) -> void {})` 必须接收一个参数，这是 CustomForm 的硬性约定。
@@ -2938,7 +2938,7 @@ form::GUIManager::getInstance().open("mygui", "example.main", form::GUIManagerTy
 
 这一节的坑全部来自前六部分的机制，现在集中列一次：
 
-1. **表单关闭即注销**。`example.main` 被玩家关闭后，注册表里就没有它了。想再打开，只能重新执行脚本（`open`），不能指望 `switchTo` 还能找到它。
+1. **表单关闭即注销，Observable 状态保留**。`example.main` 被玩家关闭后，注册表里就没有它了。想再打开，只能重新执行脚本（`open`），不能指望 `switchTo` 还能找到它；重新 `open` 会重建视图，但 `Observable*` 的状态会自动恢复。
 2. **动作注册表要在渲染前填完**。`findAction` 找不到名字时返回空动作，界面不会报错，但按钮会"没反应"。排查时先确认 `registerAction` 的执行顺序。
 3. **Observable 要和控件一一对应**。`form.label(item.text, ...)` 传的是 `ObservableString` 时，一个 observable 只喂给一个控件；同一个 observable 同时绑两个控件，值会互相覆盖，行为很难猜。
 4. **回调之间共享状态要用 `GlobalValue`**。两个按钮的 lambda 各自捕获一份快照；想让一个回调的修改被另一个回调读到，就把它放进 `ObjectRef` 的字段里（第五部分的结论，这里不重复展开）。
@@ -3055,7 +3055,7 @@ GUIManager::getInstance().registerRequest("my.check", [](frontend::ArrayRef args
 | 描述载体 | 静态嵌套 JSON，`title`/`content`/`customize` 全部写死 | JSON + `observable` 数据层，控件按 observable id 引用 | lcui 脚本：声明类对象 + 动作注册表 |
 | 动态数据 | 无；文本与数值都是字面量 | `observable` 集中声明，`run`/`options` 用 `{id}` 插值 | `ObservableString`/`Number`/`Boolean` 直接绑定控件，`subscribe`/`setData` 回流 |
 | 事件与变更 | 按钮只有 `run` 命令，`permission`/`scores` 写死 | `change` 按 observable id 改值，`close` 可控，`show.run` 收尾 | 按钮/`show` 回调是脚本函数；动作注册表按名取；权限走 `GUIManager::request` |
-| 生命周期 | 表单开与关，没有注册概念 | 描述仍是数据，需要配套运行时去解释（理想模型） | `GUIManager` 注册表 + `open`/`switchTo` + 关闭自动注销 |
+| 生命周期 | 表单开与关，没有注册概念 | 描述仍是数据，需要配套运行时去解释（理想模型） | `GUIManager` 注册表 + `open`/`switchTo` + 关闭自动注销 + Observable 内存持久化 |
 | 扩展成本 | 加一种控件 = 改 JSON 结构 + 改解析逻辑 | 控件类型仍是枚举，但数据与行为已经解耦 | 加一种控件 = 改渲染器函数，语言侧不动 |
 | 表达力 | 命令字符串 | 数据 + 引用 + 变更 | 完整语言：变量、类、循环、lambda |
 | 定位 | 配置文件 | 数据驱动的设计范式（理想模型） | 声明式 GUI 系统 |
