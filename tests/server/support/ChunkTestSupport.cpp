@@ -115,7 +115,7 @@ namespace LOICollection::test {
     }
 
     std::uint64_t ChunkTestSupport::blockHash(Block const& block) {
-        return static_cast<std::uint64_t>(block.mSerializationIdHash.get());
+        return static_cast<std::uint64_t>(block.mSerializationIdHash);
     }
 
     std::string ChunkTestSupport::blockSnbt(Block const& block) {
