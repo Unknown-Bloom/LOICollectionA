@@ -12,14 +12,12 @@
 #include <utility>
 #include <vector>
 
-#include <ll/api/event/EventBus.h>
 #include <ll/api/io/Logger.h>
 #include <ll/api/service/Bedrock.h>
 #include <ll/api/thread/ServerThreadExecutor.h>
 
 #include <mc/deps/core/math/Vec3.h>
 
-#include <mc/world/level/BlockPos.h>
 #include <mc/world/level/Level.h>
 #include <mc/world/level/block/Block.h>
 #include <mc/world/level/chunk/LevelChunk.h>
@@ -29,7 +27,6 @@
 #include "LOICollectionA/base/ServiceProvider.h"
 #include "LOICollectionA/base/Wrapper.h"
 
-#include "LOICollectionA/include/server/Events/world/BlockExplodedEvent.h"
 #include "LOICollectionA/include/server/Plugins/behaviorevent/BehaviorEventLog.h"
 #include "LOICollectionA/include/server/Plugins/behaviorevent/BehaviorEventPlugin.h"
 
@@ -258,11 +255,23 @@ protected:
     }
 
     void recordAndMutate(RollbackWorldSample const& sample, Block const& target) {
-        BlockPos position(sample.chunk.worldX(sample.x), sample.y, sample.chunk.worldZ(sample.z));
         auto const& current = ChunkTestSupport::getBlock(sample.chunk, sample.x, sample.y, sample.z);
 
-        LOICollection::server::Events::BlockExplodedEvent event(position, current, 0, nullptr);
-        ll::event::EventBus::getInstance().publish(event);
+        auto event = this->mPlugin->getBasicEvent(
+            "BlockExplode",
+            "Operable",
+            Vec3(
+                static_cast<double>(sample.chunk.worldX(sample.x)),
+                static_cast<double>(sample.y),
+                static_cast<double>(sample.chunk.worldZ(sample.z))
+            ),
+            0
+        );
+        ASSERT_TRUE(event.has_value()) << event.error().message();
+        event.value().extendedFields.emplace_back("event_operable", ChunkTestSupport::blockSnbt(current));
+
+        auto id = this->mPlugin->write(event.value());
+        ASSERT_TRUE(id.has_value()) << id.error().message();
 
         ChunkTestSupport::setBlock(sample.chunk, sample.x, sample.y, sample.z, target);
     }
