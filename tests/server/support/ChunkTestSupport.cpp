@@ -18,7 +18,6 @@
 #include <mc/world/level/Level.h>
 #include <mc/world/level/block/Block.h>
 #include <mc/world/level/block/BlockChangeContext.h>
-#include <mc/server/ServerLevel.h>
 #include <mc/world/actor/player/AbilitiesIndex.h>
 #include <mc/world/actor/player/LayeredAbilities.h>
 #include <mc/world/actor/player/Player.h>
@@ -89,11 +88,10 @@ namespace LOICollection::test {
                 player->getAbilities().setAbility(AbilitiesIndex::Invulnerable, true);
             }
 
-            auto& serverLevel = static_cast<ServerLevel&>(*level);
             constexpr int kMaxAttempts = 1200;
             for (int attempt = 0; attempt < kMaxAttempts && !chunk; ++attempt) {
                 chunkSource.checkAndLaunchChunkGenerationTasks(false);
-                serverLevel.$_subTick();
+                level->tick();
 
                 if (auto existing = chunkSource.getExistingChunk(position)) {
                     auto state = existing->mLoadState->load();
