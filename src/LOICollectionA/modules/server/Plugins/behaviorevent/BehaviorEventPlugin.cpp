@@ -100,6 +100,7 @@
 #include "LOICollectionA/include/server/Plugins/behaviorevent/BehaviorEventRollback.h"
 
 #include "LOICollectionA/modules/server/Plugins/behaviorevent/BehaviorEventRestore.h"
+#include "LOICollectionA/modules/server/Plugins/behaviorevent/BehaviorEventBacktrack.h"
 
 struct Traits : moodycamel::ConcurrentQueueDefaultTraits {
     static const size_t BLOCK_SIZE = 1024;
@@ -1153,120 +1154,39 @@ namespace LOICollection::server::Plugins {
         auto logger = this->getLogger();
 
         this->mImpl->mExecutor.execute([log = std::move(log), logger = std::move(logger), query = std::move(query)]() mutable {
-            auto databaseStarted = std::chrono::steady_clock::now();
-            auto rows = log->readOrdered(query);
-            auto databaseMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - databaseStarted).count();
-
-            if (!rows.has_value()) {
-                logger->error("BehavorEventPlugin read ordered events failed: {}", rows.error().message());
+            auto prepared = BehaviorEventBacktrack::prepare(*log, query, logger);
+            if (!prepared.has_value()) {
+                logger->error("BehavorEventPlugin read ordered events failed: {}", prepared.error().message());
                 return;
             }
 
-            std::vector<BehaviorEventRecord> records;
-            records.reserve(rows->size());
+            auto plan = std::move(*prepared);
+            auto databaseMs = plan.databaseMs;
 
-            for (auto const& ordered : *rows) {
-                BehaviorEventRecord record;
-                record.id = ordered.id;
-                record.order = ordered.order;
-                record.timestamp = ordered.timestamp;
-                record.posX = SystemUtils::toInt(readBehaviorEventLogFieldOf(ordered.row, "position_x"), 0);
-                record.posY = SystemUtils::toInt(readBehaviorEventLogFieldOf(ordered.row, "position_y"), 0);
-                record.posZ = SystemUtils::toInt(readBehaviorEventLogFieldOf(ordered.row, "position_z"), 0);
-                record.dimension = SystemUtils::toInt(readBehaviorEventLogFieldOf(ordered.row, "position_dimension"), 0);
-
-                if (auto block = ordered.row.find("event_operable"); block != ordered.row.end())
-                    record.block = block->second;
-                if (auto entity = ordered.row.find("event_operable_entity"); entity != ordered.row.end())
-                    record.entity = entity->second;
-
-                records.emplace_back(std::move(record));
-            }
-
-            auto merged = BehaviorEventRollback::merge(records);
-            auto batches = BehaviorEventRollback::arrangeBySubChunk(merged);
-            std::vector<BehaviorEventRestoreInput> inputs;
-            inputs.reserve(merged.size());
-
-            for (auto& target : merged) {
-                BehaviorEventRestoreInput input;
-                input.position = target.position;
-                input.ids = std::move(target.ids);
-
-                if (target.block) {
-                    auto block = CompoundTag::fromSnbt(*target.block);
-                    if (block.has_value())
-                        input.block = std::move(*block);
-                    else
-                        logger->error(
-                            "BehavorEventPlugin restore block parse failed at ({}, {}, {}): {}",
-                            target.position.x, target.position.y, target.position.z, block.error().message()
-                        );
-                }
-
-                if (target.entity) {
-                    auto entity = CompoundTag::fromSnbt(*target.entity);
-                    if (entity.has_value())
-                        input.entity = std::move(*entity);
-                    else
-                        logger->error(
-                            "BehavorEventPlugin restore block entity parse failed at ({}, {}, {}): {}",
-                            target.position.x, target.position.y, target.position.z, entity.error().message()
-                        );
-                }
-
-                inputs.emplace_back(std::move(input));
-            }
-
-            auto allIds = std::move(query);
-            ll::coro::keepThis([log, logger, inputs = std::move(inputs), batches = std::move(batches), allIds = std::move(allIds), databaseMs]() -> ll::coro::CoroTask<> {
+            ll::coro::keepThis([log, logger, plan = std::move(plan), databaseMs]() -> ll::coro::CoroTask<> {
                 auto started = std::chrono::steady_clock::now();
                 std::int64_t applyMs = 0;
                 BehaviorEventRestoreResult applied;
-                std::vector<std::int64_t> retained;
-                retained.reserve(inputs.size());
 
-                for (std::size_t index = 0; index < batches.size(); ++index) {
-                    const auto& batch = batches[index];
+                for (std::size_t index = 0; index < plan.batches.size(); ++index) {
                     auto batchStarted = std::chrono::steady_clock::now();
-                    auto current = BehaviorEventRestorer::apply(
-                        std::span<const BehaviorEventRestoreInput>(inputs).subspan(batch.begin, batch.size()),
-                        logger
-                    );
+                    auto current = BehaviorEventBacktrack::applyBatch(plan, index, logger);
                     applyMs += std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - batchStarted).count();
 
-                    applied.targets += current.targets;
-                    applied.subChunks += current.subChunks;
-                    applied.packets += current.packets;
-                    applied.blocks += current.blocks;
-                    applied.entities += current.entities;
-                    applied.skipped += current.skipped;
-                    retained.insert(retained.end(), current.retained.begin(), current.retained.end());
+                    BehaviorEventBacktrack::accumulate(applied, current);
 
-                    if (index + 1 < batches.size())
+                    if (index + 1 < plan.batches.size())
                         co_await ll::chrono::ticks{1};
                 }
 
                 auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
 
-                std::unordered_set<std::int64_t> retainedIds(retained.begin(), retained.end());
-                std::vector<BlockId> eraseIds;
-                eraseIds.reserve(allIds.size());
-
-                for (auto id : allIds) {
-                    if (!retainedIds.contains(id))
-                        eraseIds.emplace_back(id);
-                }
-
-                if (!eraseIds.empty()) {
-                    if (auto erased = log->erase(eraseIds); !erased)
-                        logger->error("BehavorEventPlugin erase restored events failed: {}", erased.error().message());
-                }
+                BehaviorEventBacktrack::finish(*log, plan, applied, logger);
 
                 logger->info(
                     "BehavorEventPlugin rollback: events={}, targets={}, batches={}, blocks={}, entities={}, subChunks={}, packets={}, skipped={}, retained={}, database={}ms, apply={}ms, elapsed={}ms",
-                    allIds.size(), applied.targets, batches.size(), applied.blocks, applied.entities, applied.subChunks, applied.packets,
-                    applied.skipped, retained.size(), databaseMs, applyMs, elapsedMs
+                    plan.allIds.size(), applied.targets, plan.batches.size(), applied.blocks, applied.entities, applied.subChunks, applied.packets,
+                    applied.skipped, applied.retained.size(), databaseMs, applyMs, elapsedMs
                 );
             }).launch(ll::thread::ServerThreadExecutor::getDefault());
         });

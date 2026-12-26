@@ -1,0 +1,132 @@
+#include <chrono>
+#include <format>
+#include <thread>
+
+#include <ll/api/Expected.h>
+#include <ll/api/service/Bedrock.h>
+
+#include <mc/deps/core/string/HashedString.h>
+#include <mc/deps/nbt/CompoundTag.h>
+#include <mc/deps/nbt/Tag.h>
+
+#include <mc/world/level/BlockPos.h>
+#include <mc/world/level/BlockSource.h>
+#include <mc/world/level/ChunkBlockPos.h>
+#include <mc/world/level/ChunkLocalHeight.h>
+#include <mc/world/level/Level.h>
+#include <mc/world/level/block/Block.h>
+#include <mc/world/level/block/BlockChangeContext.h>
+#include <mc/world/level/chunk/ChunkSource.h>
+#include <mc/world/level/chunk/LevelChunk.h>
+#include <mc/world/level/dimension/Dimension.h>
+#include <mc/world/level/dimension/DimensionHeightRange.h>
+#include <mc/world/level/dimension/DimensionType.h>
+
+#include "server/support/ChunkTestSupport.h"
+
+namespace LOICollection::test {
+    namespace {
+        ChunkBlockPos localPosition(TestChunk const& chunk, int x, int y, int z) {
+            return ChunkBlockPos(
+                static_cast<uchar>(x & 0xf),
+                ChunkLocalHeight{ static_cast<short>(y - chunk.minHeight) },
+                static_cast<uchar>(z & 0xf)
+            );
+        }
+    }
+
+    ll::Expected<TestChunk> ChunkTestSupport::loadChunk(int dimensionId, int chunkX, int chunkZ) {
+        auto level = ll::service::getLevel();
+        if (!level)
+            return ll::makeStringError("level is unavailable");
+
+        auto dimension = level->getOrCreateDimension(DimensionType(dimensionId)).lock();
+        if (!dimension)
+            return ll::makeStringError(std::format("dimension {} is unavailable", dimensionId));
+
+        BlockSource& source = dimension->getBlockSourceFromMainChunkSource();
+        ChunkSource& chunkSource = source.getChunkSource();
+        ChunkPos position(chunkX, chunkZ);
+
+        auto chunk = chunkSource.getAvailableChunk(position);
+        std::shared_ptr<LevelChunk> pending;
+        if (!chunk) {
+            pending = chunkSource.getOrLoadChunk(position, ChunkSource::LoadMode::None, false);
+            if (!pending)
+                return ll::makeStringError(std::format("chunk ({}, {}) in dimension {} could not be created", chunkX, chunkZ, dimensionId));
+
+            constexpr int kMaxAttempts = 2000;
+            for (int attempt = 0; attempt < kMaxAttempts && !chunk; ++attempt) {
+                chunkSource.checkAndLaunchChunkGenerationTasks(false);
+
+                chunk = chunkSource.getAvailableChunk(position);
+                if (chunk)
+                    break;
+
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+
+        if (!chunk)
+            return ll::makeStringError(std::format("chunk ({}, {}) in dimension {} did not finish loading", chunkX, chunkZ, dimensionId));
+
+        return TestChunk{
+            std::move(chunk),
+            static_cast<short>(dimension->mHeightRange->mMin),
+            static_cast<short>(dimension->mHeightRange->mMax),
+            chunkX,
+            chunkZ
+        };
+    }
+
+    Block const& ChunkTestSupport::getBlock(TestChunk const& chunk, int x, int y, int z) {
+        return chunk.chunk->getBlock(localPosition(chunk, x, y, z));
+    }
+
+    void ChunkTestSupport::setBlock(TestChunk const& chunk, int x, int y, int z, Block const& block) {
+        auto local = localPosition(chunk, x, y, z);
+        if (chunk.chunk->getBlockEntity(local))
+            (void)chunk.chunk->removeBlockEntity(BlockPos(chunk.worldX(x), y, chunk.worldZ(z)));
+
+        (void)chunk.chunk->setBlock(
+            local,
+            block,
+            nullptr,
+            nullptr,
+            BlockChangeContext(StatelessBlockChangeContext::Commands)
+        );
+    }
+
+    bool ChunkTestSupport::setBlockFromSnbt(TestChunk const& chunk, int x, int y, int z, std::string_view snbt) {
+        auto tag = CompoundTag::fromSnbt(snbt);
+        if (!tag.has_value())
+            return false;
+
+        auto block = Block::tryGetFromRegistry(*tag);
+        if (!block.has_value())
+            return false;
+
+        setBlock(chunk, x, y, z, *block);
+        return true;
+    }
+
+    bool ChunkTestSupport::hasBlockEntity(TestChunk const& chunk, int x, int y, int z) {
+        return chunk.chunk->getBlockEntity(localPosition(chunk, x, y, z)) != nullptr;
+    }
+
+    std::uint64_t ChunkTestSupport::blockHash(Block const& block) {
+        return static_cast<std::uint64_t>(block.mSerializationIdHash.get());
+    }
+
+    std::string ChunkTestSupport::blockSnbt(Block const& block) {
+        return block.mSerializationId->toSnbt(SnbtFormat::Minimize, 0);
+    }
+
+    Block const* ChunkTestSupport::findBlock(std::string_view name) {
+        auto block = Block::tryGetFromRegistry(HashedString(name));
+        if (!block.has_value())
+            return nullptr;
+
+        return &*block;
+    }
+}
