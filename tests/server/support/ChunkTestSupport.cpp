@@ -73,10 +73,10 @@ namespace LOICollection::test {
                     auto existing = chunkSource.getExistingChunk(position);
                     if (existing && existing->mLoadState->load() == ChunkState::LightingFinished) {
                         completionRequested = true;
-                        chunkSource.loadChunk(*existing, true);
-                        chunk = chunkSource.getAvailableChunk(position);
-                        if (chunk)
+                        if (existing->tryChangeState(ChunkState::LightingFinished, ChunkState::Loaded)) {
+                            chunk = std::move(existing);
                             break;
+                        }
                     }
                 }
 
