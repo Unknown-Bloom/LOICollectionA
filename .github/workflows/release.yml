@@ -23,9 +23,9 @@ jobs:
               with:
                 path: |
                     ~/AppData/Local/.xmake
-                key: xmake-${{ hashFiles('xmake.lua') }}
+                key: xmake-v2-${{ hashFiles('xmake.lua') }}
                 restore-keys: |
-                    xmake-
+                    xmake-v2-
 
             - uses: ZhongRuoyu/setup-llvm@v0
               with:
