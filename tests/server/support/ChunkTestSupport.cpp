@@ -71,7 +71,7 @@ namespace LOICollection::test {
                 auto state = target->mLoadState->load();
                 if (state == ChunkState::Loaded)
                     return true;
-                if (state < ChunkState::StructurePostProcessed)
+                if (state < ChunkState::Generated)
                     return false;
 
                 if (!target->tryChangeState(state, ChunkState::Loaded))
