@@ -56,30 +56,33 @@ namespace LOICollection::test {
 
         auto chunk = chunkSource.getAvailableChunk(position);
         if (!chunk) {
-            auto pending = chunkSource.getOrLoadChunk(position, ChunkSource::LoadMode::Deferred, false);
-            if (!pending)
-                pending = chunkSource.createNewChunk(position, ChunkSource::LoadMode::Deferred, false);
-            if (!pending)
-                return ll::makeStringError(std::format(
-                    "chunk ({}, {}) in dimension {} could not be created", chunkX, chunkZ, dimensionId
-                ));
+            auto requestChunk = [&chunkSource](ChunkPos const& pos) {
+                if (chunkSource.getExistingChunk(pos))
+                    return;
 
-            std::vector<std::shared_ptr<LevelChunk>> neighbours;
-            neighbours.reserve(8);
-            for (int dx = -1; dx <= 1; ++dx) {
-                for (int dz = -1; dz <= 1; ++dz) {
-                    if (dx == 0 && dz == 0)
+                if (!chunkSource.getOrLoadChunk(pos, ChunkSource::LoadMode::Deferred, false))
+                    (void)chunkSource.createNewChunk(pos, ChunkSource::LoadMode::Deferred, false);
+            };
+
+            auto settleLoaded = [](std::shared_ptr<LevelChunk> const& target) -> bool {
+                if (!target)
+                    return false;
+
+                auto state = target->mLoadState->load();
+                while (state >= ChunkState::DecorationPostProcessed && state < ChunkState::Loaded) {
+                    auto next = static_cast<ChunkState>(static_cast<uchar>(state) + 1);
+                    if (target->tryChangeState(state, next)) {
+                        state = target->mLoadState->load();
                         continue;
-                    auto pos = ChunkPos(chunkX + dx, chunkZ + dz);
-                    if (chunkSource.getAvailableChunk(pos))
-                        continue;
-                    auto requested = chunkSource.getOrLoadChunk(pos, ChunkSource::LoadMode::Deferred, false);
-                    if (!requested)
-                        requested = chunkSource.createNewChunk(pos, ChunkSource::LoadMode::Deferred, false);
-                    if (requested)
-                        neighbours.emplace_back(std::move(requested));
+                    }
+
+                    if (target->tryChangeState(state, ChunkState::Loaded))
+                        return true;
+                    return false;
                 }
-            }
+
+                return state == ChunkState::Loaded;
+            };
 
             auto* player = level->getPlayer("test_player");
             bool  wasInvulnerable = false;
@@ -88,29 +91,31 @@ namespace LOICollection::test {
                 player->getAbilities().setAbility(AbilitiesIndex::Invulnerable, true);
             }
 
+            constexpr int kNeighbourRadius = 2;
             constexpr int kMaxAttempts = 1200;
             for (int attempt = 0; attempt < kMaxAttempts && !chunk; ++attempt) {
                 chunkSource.checkAndLaunchChunkGenerationTasks(false);
                 level->tick();
 
-                if (auto existing = chunkSource.getExistingChunk(position)) {
-                    auto state = existing->mLoadState->load();
-                    while (state >= ChunkState::DecorationPostProcessed && state < ChunkState::Loaded) {
-                        auto next = static_cast<ChunkState>(static_cast<uchar>(state) + 1);
-                        if (!existing->tryChangeState(state, next)) {
-                            if (existing->tryChangeState(state, ChunkState::Loaded))
-                                state = ChunkState::Loaded;
-                            break;
+                for (int dx = -kNeighbourRadius; dx <= kNeighbourRadius; ++dx) {
+                    for (int dz = -kNeighbourRadius; dz <= kNeighbourRadius; ++dz) {
+                        auto pos = ChunkPos(chunkX + dx, chunkZ + dz);
+                        auto existing = chunkSource.getExistingChunk(pos);
+                        if (!existing) {
+                            requestChunk(pos);
+                            continue;
                         }
-                        state = existing->mLoadState->load();
-                    }
-                    if (state == ChunkState::Loaded) {
-                        chunk = std::move(existing);
-                        break;
+
+                        if (!settleLoaded(existing))
+                            continue;
+
+                        if (dx == 0 && dz == 0)
+                            chunk = std::move(existing);
                     }
                 }
 
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (!chunk)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
 
             if (player)
