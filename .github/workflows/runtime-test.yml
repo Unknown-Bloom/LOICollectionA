@@ -1,6 +1,9 @@
 name: Runtime Test
 
 on:
+    push:
+        branches:
+            - test/behaviorevent-rollback-world
     workflow_dispatch:
         inputs:
             levilamina_version:
