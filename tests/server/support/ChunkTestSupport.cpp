@@ -16,6 +16,7 @@
 #include <mc/world/level/Level.h>
 #include <mc/world/level/block/Block.h>
 #include <mc/world/level/block/BlockChangeContext.h>
+#include <mc/server/ServerLevel.h>
 #include <mc/world/level/chunk/ChunkSource.h>
 #include <mc/world/level/chunk/LevelChunk.h>
 #include <mc/world/level/dimension/Dimension.h>
@@ -49,26 +50,34 @@ namespace LOICollection::test {
         ChunkPos position(chunkX, chunkZ);
 
         auto chunk = chunkSource.getAvailableChunk(position);
-        std::shared_ptr<LevelChunk> pending;
         if (!chunk) {
-            pending = chunkSource.getOrLoadChunk(position, ChunkSource::LoadMode::None, false);
+            auto pending = chunkSource.getOrLoadChunk(position, ChunkSource::LoadMode::Deferred, false);
+            if (!pending)
+                pending = chunkSource.createNewChunk(position, ChunkSource::LoadMode::Deferred, false);
             if (!pending)
                 return ll::makeStringError(std::format("chunk ({}, {}) in dimension {} could not be created", chunkX, chunkZ, dimensionId));
 
-            constexpr int kMaxAttempts = 2000;
-            for (int attempt = 0; attempt < kMaxAttempts && !chunk; ++attempt) {
+            auto& serverLevel = static_cast<ServerLevel&>(*level);
+            constexpr int kMaxTicks = 1200;
+            for (int attempt = 0; attempt < kMaxTicks && !chunk; ++attempt) {
                 chunkSource.checkAndLaunchChunkGenerationTasks(false);
+                serverLevel.$_subTick();
 
                 chunk = chunkSource.getAvailableChunk(position);
                 if (chunk)
                     break;
 
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+
+            if (!chunk) {
+                auto existing = chunkSource.getExistingChunk(position);
+                auto state = existing ? static_cast<int>(existing->mLoadState->load()) : -1;
+                return ll::makeStringError(std::format(
+                    "chunk ({}, {}) in dimension {} did not finish loading (state {})", chunkX, chunkZ, dimensionId, state
+                ));
             }
         }
-
-        if (!chunk)
-            return ll::makeStringError(std::format("chunk ({}, {}) in dimension {} did not finish loading", chunkX, chunkZ, dimensionId));
 
         return TestChunk{
             std::move(chunk),
