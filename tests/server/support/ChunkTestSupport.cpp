@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cstdint>
 #include <format>
 #include <memory>
 #include <thread>
@@ -11,6 +12,8 @@
 #include <mc/deps/nbt/CompoundTag.h>
 #include <mc/deps/nbt/Tag.h>
 
+#include <mc/platform/UUID.h>
+#include <mc/util/Bounds.h>
 #include <mc/world/level/BlockPos.h>
 #include <mc/world/level/BlockSource.h>
 #include <mc/world/level/ChunkBlockPos.h>
@@ -56,6 +59,34 @@ namespace LOICollection::test {
 
         auto chunk = chunkSource.getAvailableChunk(position);
         if (!chunk) {
+            constexpr int           kNeighbourRadius = 2;
+            constexpr int           kMaxAttempts     = 1200;
+            constexpr std::uint64_t kAreaScope       = 0x4C4F4943ULL;
+
+            Bounds bounds{};
+            bounds.mMin->x = chunkX - kNeighbourRadius;
+            bounds.mMin->y = 0;
+            bounds.mMin->z = chunkZ - kNeighbourRadius;
+            bounds.mMax->x = chunkX + kNeighbourRadius;
+            bounds.mMax->y = 0;
+            bounds.mMax->z = chunkZ + kNeighbourRadius;
+            bounds.mDim->x = kNeighbourRadius * 2 + 1;
+            bounds.mDim->y = 1;
+            bounds.mDim->z = kNeighbourRadius * 2 + 1;
+            bounds.mArea   = bounds.mDim->x * bounds.mDim->z;
+            bounds.mVolume = bounds.mArea;
+            bounds.mSide   = 16;
+
+            auto areaId = mce::UUID::random();
+            auto area   = level->getTickingAreasMgr().addTransientScopedArea(
+                DimensionType(dimensionId),
+                "LOICollectionA rollback test",
+                kAreaScope,
+                areaId,
+                bounds
+            );
+            (void)area;
+
             auto requestChunk = [&chunkSource](ChunkPos const& pos) {
                 if (chunkSource.getExistingChunk(pos))
                     return;
@@ -86,8 +117,6 @@ namespace LOICollection::test {
                 player->getAbilities().setAbility(AbilitiesIndex::Invulnerable, true);
             }
 
-            constexpr int kNeighbourRadius = 2;
-            constexpr int kMaxAttempts = 1200;
             for (int attempt = 0; attempt < kMaxAttempts && !chunk; ++attempt) {
                 chunkSource.checkAndLaunchChunkGenerationTasks(false);
                 level->tick();
@@ -115,6 +144,8 @@ namespace LOICollection::test {
 
             if (player)
                 player->getAbilities().setAbility(AbilitiesIndex::Invulnerable, wasInvulnerable);
+
+            level->getTickingAreasMgr().removeScopedAreas({areaId});
 
             if (!chunk) {
                 auto existing = chunkSource.getExistingChunk(position);
