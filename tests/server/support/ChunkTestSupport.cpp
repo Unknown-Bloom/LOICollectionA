@@ -69,19 +69,14 @@ namespace LOICollection::test {
                     return false;
 
                 auto state = target->mLoadState->load();
-                while (state >= ChunkState::DecorationPostProcessed && state < ChunkState::Loaded) {
-                    auto next = static_cast<ChunkState>(static_cast<uchar>(state) + 1);
-                    if (target->tryChangeState(state, next)) {
-                        state = target->mLoadState->load();
-                        continue;
-                    }
-
-                    if (target->tryChangeState(state, ChunkState::Loaded))
-                        return true;
+                if (state == ChunkState::Loaded)
+                    return true;
+                if (state < ChunkState::StructurePostProcessed)
                     return false;
-                }
 
-                return state == ChunkState::Loaded;
+                if (!target->tryChangeState(state, ChunkState::Loaded))
+                    target->mLoadState->store(ChunkState::Loaded);
+                return true;
             };
 
             auto* player = level->getPlayer("test_player");
