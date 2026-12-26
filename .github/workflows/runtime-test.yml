@@ -1,11 +1,6 @@
 name: Runtime Test
 
 on:
-    push:
-        branches:
-            - test/behaviorevent-rollback-world
-        tags:
-            - "v*"
     workflow_dispatch:
         inputs:
             levilamina_version:
@@ -14,6 +9,9 @@ on:
                 default: ""
     schedule:
         - cron: "0 18 * * 0"
+    push:
+        tags:
+            - "v*"
 
 concurrency:
     group: runtime-test-${{ github.ref }}
