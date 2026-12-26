@@ -16,6 +16,10 @@
 #include <mc/world/level/Level.h>
 #include <mc/world/level/block/Block.h>
 #include <mc/world/level/block/BlockChangeContext.h>
+#include <mc/server/ServerLevel.h>
+#include <mc/world/actor/player/AbilitiesIndex.h>
+#include <mc/world/actor/player/LayeredAbilities.h>
+#include <mc/world/actor/player/Player.h>
 #include <mc/world/level/chunk/ChunkSource.h>
 #include <mc/world/level/chunk/ChunkState.h>
 #include <mc/world/level/chunk/LevelChunk.h>
@@ -59,9 +63,18 @@ namespace LOICollection::test {
                     "chunk ({}, {}) in dimension {} could not be created", chunkX, chunkZ, dimensionId
                 ));
 
+            auto* player = level->getPlayer("test_player");
+            bool  wasInvulnerable = false;
+            if (player) {
+                wasInvulnerable = player->getAbilities().getBool(AbilitiesIndex::Invulnerable);
+                player->getAbilities().setAbility(AbilitiesIndex::Invulnerable, true);
+            }
+
+            auto& serverLevel = static_cast<ServerLevel&>(*level);
             constexpr int kMaxAttempts = 1200;
             for (int attempt = 0; attempt < kMaxAttempts && !chunk; ++attempt) {
                 chunkSource.checkAndLaunchChunkGenerationTasks(false);
+                serverLevel.$_subTick();
 
                 if (auto existing = chunkSource.getExistingChunk(position)) {
                     auto state = existing->mLoadState->load();
@@ -79,6 +92,9 @@ namespace LOICollection::test {
 
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
+
+            if (player)
+                player->getAbilities().setAbility(AbilitiesIndex::Invulnerable, wasInvulnerable);
 
             if (!chunk) {
                 auto existing = chunkSource.getExistingChunk(position);
