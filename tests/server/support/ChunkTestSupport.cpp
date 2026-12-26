@@ -1,6 +1,8 @@
 #include <chrono>
 #include <format>
+#include <memory>
 #include <thread>
+#include <vector>
 
 #include <ll/api/Expected.h>
 #include <ll/api/service/Bedrock.h>
@@ -63,6 +65,23 @@ namespace LOICollection::test {
                     "chunk ({}, {}) in dimension {} could not be created", chunkX, chunkZ, dimensionId
                 ));
 
+            std::vector<std::shared_ptr<LevelChunk>> neighbours;
+            neighbours.reserve(8);
+            for (int dx = -1; dx <= 1; ++dx) {
+                for (int dz = -1; dz <= 1; ++dz) {
+                    if (dx == 0 && dz == 0)
+                        continue;
+                    auto pos = ChunkPos(chunkX + dx, chunkZ + dz);
+                    if (chunkSource.getAvailableChunk(pos))
+                        continue;
+                    auto requested = chunkSource.getOrLoadChunk(pos, ChunkSource::LoadMode::Deferred, false);
+                    if (!requested)
+                        requested = chunkSource.createNewChunk(pos, ChunkSource::LoadMode::Deferred, false);
+                    if (requested)
+                        neighbours.emplace_back(std::move(requested));
+                }
+            }
+
             auto* player = level->getPlayer("test_player");
             bool  wasInvulnerable = false;
             if (player) {
@@ -78,10 +97,13 @@ namespace LOICollection::test {
 
                 if (auto existing = chunkSource.getExistingChunk(position)) {
                     auto state = existing->mLoadState->load();
-                    while (state >= ChunkState::NeedsLighting && state < ChunkState::Loaded) {
+                    while (state >= ChunkState::DecorationPostProcessed && state < ChunkState::Loaded) {
                         auto next = static_cast<ChunkState>(static_cast<uchar>(state) + 1);
-                        if (!existing->tryChangeState(state, next))
+                        if (!existing->tryChangeState(state, next)) {
+                            if (existing->tryChangeState(state, ChunkState::Loaded))
+                                state = ChunkState::Loaded;
                             break;
+                        }
                         state = existing->mLoadState->load();
                     }
                     if (state == ChunkState::Loaded) {
