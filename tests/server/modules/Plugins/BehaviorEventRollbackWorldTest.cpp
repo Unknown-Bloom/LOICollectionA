@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -88,6 +90,17 @@ namespace {
         int z = 0;
         std::uint64_t originalHash = 0;
     };
+
+    std::vector<std::pair<int, int>> rollbackWorldChunks() {
+        std::vector<std::pair<int, int>> chunks;
+        for (int i = 1; i <= 20; ++i)
+            chunks.emplace_back(i, 0);
+        for (int i = 1; i <= 30; ++i)
+            chunks.emplace_back(0, i);
+        for (int i = 1; i <= 50; ++i)
+            chunks.emplace_back(i, i);
+        return chunks;
+    }
 }
 
 class BehaviorEventRollbackWorldTest : public testing::Test {
@@ -322,6 +335,70 @@ protected:
         return std::move(*ids);
     }
 
+    struct BacktrackMeasurement {
+        BehaviorEventBacktrackSummary summary;
+        std::int64_t wallMicros = 0;
+    };
+
+    ll::Expected<BacktrackMeasurement> measureBacktrack(std::span<const BlockId> ids) {
+        auto started = std::chrono::steady_clock::now();
+        auto summary = BehaviorEventBacktrack::run(*this->mPlugin->getBehaviorEventLog(), ids, this->mPlugin->getLogger());
+        auto wallMicros = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started
+        ).count();
+
+        if (!summary.has_value())
+            return ll::makeStringError(summary.error().message());
+
+        return BacktrackMeasurement{ *summary, wallMicros };
+    }
+
+    void reportBenchmark(std::string_view name, std::vector<BacktrackMeasurement> measurements) {
+        ASSERT_FALSE(measurements.empty());
+
+        std::ranges::sort(measurements, {}, &BacktrackMeasurement::wallMicros);
+        auto const& selected = measurements[measurements.size() / 2];
+        auto const& summary = selected.summary;
+
+        auto seconds = static_cast<double>(std::max<std::int64_t>(selected.wallMicros, 1)) / 1'000'000.0;
+        auto eventsPerSecond = static_cast<double>(summary.events) / seconds;
+        auto blocksPerSecond = static_cast<double>(summary.restore.blocks) / seconds;
+
+        auto line = std::format(
+            "[Benchmark] {}: rounds={} events={} targets={} blocks={} batches={} sub_chunks={} packets={} database_ms={} apply_ms={} elapsed_ms={} wall_ms={:.3f} events_per_second={:.1f} blocks_per_second={:.1f}",
+            name,
+            measurements.size(),
+            summary.events,
+            summary.restore.targets,
+            summary.restore.blocks,
+            summary.batches,
+            summary.restore.subChunks,
+            summary.restore.packets,
+            summary.databaseMs,
+            summary.applyMs,
+            summary.elapsedMs,
+            selected.wallMicros / 1000.0,
+            eventsPerSecond,
+            blocksPerSecond
+        );
+        this->mPlugin->getLogger()->info("{}", line);
+
+        RecordProperty("benchmark", std::string(name));
+        RecordProperty("rounds", std::to_string(measurements.size()));
+        RecordProperty("events", std::to_string(summary.events));
+        RecordProperty("targets", std::to_string(summary.restore.targets));
+        RecordProperty("blocks", std::to_string(summary.restore.blocks));
+        RecordProperty("batches", std::to_string(summary.batches));
+        RecordProperty("sub_chunks", std::to_string(summary.restore.subChunks));
+        RecordProperty("packets", std::to_string(summary.restore.packets));
+        RecordProperty("database_ms", std::to_string(summary.databaseMs));
+        RecordProperty("apply_ms", std::to_string(summary.applyMs));
+        RecordProperty("elapsed_ms", std::to_string(summary.elapsedMs));
+        RecordProperty("wall_ms", std::format("{:.3f}", selected.wallMicros / 1000.0));
+        RecordProperty("events_per_second", std::format("{:.1f}", eventsPerSecond));
+        RecordProperty("blocks_per_second", std::format("{:.1f}", blocksPerSecond));
+    }
+
 protected:
     std::shared_ptr<BehaviorEventPlugin> mPlugin;
     std::unique_ptr<MockExecutor> mExecutor;
@@ -471,13 +548,7 @@ TEST_F(BehaviorEventRollbackWorldTest, SingleTimelineRestoresStateAtSelectedEven
 }
 
 TEST_F(BehaviorEventRollbackWorldTest, MultipleChunksRestoreAllSampledBlocks) {
-    std::vector<std::pair<int, int>> chunks;
-    for (int i = 1; i <= 20; ++i)
-        chunks.emplace_back(i, 0);
-    for (int i = 1; i <= 30; ++i)
-        chunks.emplace_back(0, i);
-    for (int i = 1; i <= 50; ++i)
-        chunks.emplace_back(i, i);
+    auto chunks = rollbackWorldChunks();
 
     ASSERT_EQ(chunks.size(), 100u);
 
@@ -559,4 +630,108 @@ TEST_F(BehaviorEventRollbackWorldTest, SingleChunkRestoresAllSampledBlocks) {
     EXPECT_TRUE(summary->restore.retained.empty());
     EXPECT_GT(summary->restore.packets, 0u);
     EXPECT_EQ(this->verifySamples(samples), 0u);
+}
+
+TEST_F(BehaviorEventRollbackWorldTest, BenchmarkMultiChunkRestore) {
+    constexpr std::size_t kBlocksPerChunk = 100;
+    constexpr int kRounds = 3;
+
+    auto chunks = rollbackWorldChunks();
+    ASSERT_EQ(chunks.size(), 100u);
+
+    auto* air = ChunkTestSupport::findBlock("minecraft:air");
+    ASSERT_NE(air, nullptr);
+
+    std::mt19937 rng(0xBE2C4001);
+    std::vector<RollbackWorldSample> samples;
+    samples.reserve(chunks.size() * kBlocksPerChunk);
+
+    for (auto const& [chunkX, chunkZ] : chunks) {
+        auto loaded = ChunkTestSupport::loadChunk(0, chunkX, chunkZ);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().message();
+
+        auto selected = this->selectSamples(*loaded, kBlocksPerChunk, rng);
+        ASSERT_EQ(selected.size(), kBlocksPerChunk);
+
+        samples.insert(samples.end(), selected.begin(), selected.end());
+    }
+
+    std::vector<BacktrackMeasurement> measurements;
+    measurements.reserve(kRounds);
+
+    for (int round = 0; round < kRounds; ++round) {
+        std::mt19937 mutationRng(0xBE2C4100 + round);
+
+        for (auto const& sample : samples) {
+            auto const& target = this->chooseMutation(sample, mutationRng, *air);
+            this->recordAndMutate(sample, target);
+        }
+
+        this->mExecutor->advanceTime(std::chrono::minutes(std::max(this->mConfig.RefreshIntervalInMinutes, 1)));
+
+        auto ids = this->publishedEventIds();
+        ASSERT_EQ(ids.size(), samples.size());
+
+        auto measured = this->measureBacktrack(ids);
+        ASSERT_TRUE(measured.has_value()) << measured.error().message();
+
+        auto const& summary = measured->summary;
+        EXPECT_EQ(summary.events, samples.size());
+        EXPECT_EQ(summary.restore.blocks, samples.size());
+        EXPECT_EQ(summary.restore.skipped, 0u);
+        EXPECT_TRUE(summary.restore.retained.empty());
+        EXPECT_GT(summary.restore.packets, 0u);
+        EXPECT_EQ(this->verifySamples(samples), 0u);
+
+        measurements.emplace_back(*measured);
+    }
+
+    this->reportBenchmark("multi_chunk_100x100", std::move(measurements));
+}
+
+TEST_F(BehaviorEventRollbackWorldTest, BenchmarkSingleChunkRestore) {
+    constexpr std::size_t kBlocks = 3000;
+    constexpr int kRounds = 5;
+
+    auto loaded = ChunkTestSupport::loadChunk(0, 0, 0);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().message();
+
+    auto* air = ChunkTestSupport::findBlock("minecraft:air");
+    ASSERT_NE(air, nullptr);
+
+    std::mt19937 rng(0xBE2C4002);
+    auto samples = this->selectSamples(*loaded, kBlocks, rng);
+    ASSERT_EQ(samples.size(), kBlocks);
+
+    std::vector<BacktrackMeasurement> measurements;
+    measurements.reserve(kRounds);
+
+    for (int round = 0; round < kRounds; ++round) {
+        std::mt19937 mutationRng(0xBE2C4200 + round);
+
+        for (auto const& sample : samples) {
+            auto const& target = this->chooseMutation(sample, mutationRng, *air);
+            this->recordAndMutate(sample, target);
+        }
+
+        this->mExecutor->advanceTime(std::chrono::minutes(std::max(this->mConfig.RefreshIntervalInMinutes, 1)));
+
+        auto ids = this->publishedEventIds();
+        ASSERT_EQ(ids.size(), samples.size());
+
+        auto measured = this->measureBacktrack(ids);
+        ASSERT_TRUE(measured.has_value()) << measured.error().message();
+
+        auto const& summary = measured->summary;
+        EXPECT_EQ(summary.events, samples.size());
+        EXPECT_EQ(summary.restore.blocks, samples.size());
+        EXPECT_EQ(summary.restore.skipped, 0u);
+        EXPECT_TRUE(summary.restore.retained.empty());
+        EXPECT_GT(summary.restore.packets, 0u);
+        EXPECT_EQ(this->verifySamples(samples), 0u);
+
+        measurements.emplace_back(*measured);
+    }
+
+    this->reportBenchmark("single_chunk_3000", std::move(measurements));
 }
