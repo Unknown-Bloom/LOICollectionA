@@ -18,6 +18,7 @@
 #include <mc/world/level/block/BlockChangeContext.h>
 #include <mc/server/ServerLevel.h>
 #include <mc/world/level/chunk/ChunkSource.h>
+#include <mc/world/level/chunk/ChunkState.h>
 #include <mc/world/level/chunk/LevelChunk.h>
 #include <mc/world/level/dimension/Dimension.h>
 #include <mc/world/level/dimension/DimensionHeightRange.h>
@@ -51,19 +52,14 @@ namespace LOICollection::test {
 
         auto chunk = chunkSource.getAvailableChunk(position);
         if (!chunk) {
-            auto requestChunk = [&chunkSource](ChunkPos const& pos) {
-                if (chunkSource.getAvailableChunk(pos))
-                    return;
-
-                if (!chunkSource.getOrLoadChunk(pos, ChunkSource::LoadMode::Deferred, false))
-                    (void)chunkSource.createNewChunk(pos, ChunkSource::LoadMode::Deferred, false);
-            };
-
-            for (int dx = -1; dx <= 1; ++dx)
-                for (int dz = -1; dz <= 1; ++dz)
-                    requestChunk(ChunkPos(chunkX + dx, chunkZ + dz));
+            auto pending = chunkSource.getOrLoadChunk(position, ChunkSource::LoadMode::Deferred, false);
+            if (!pending)
+                pending = chunkSource.createNewChunk(position, ChunkSource::LoadMode::Deferred, false);
+            if (!pending)
+                return ll::makeStringError(std::format("chunk ({}, {}) in dimension {} could not be created", chunkX, chunkZ, dimensionId));
 
             auto& serverLevel = static_cast<ServerLevel&>(*level);
+            bool completionRequested = false;
             constexpr int kMaxTicks = 1200;
             for (int attempt = 0; attempt < kMaxTicks && !chunk; ++attempt) {
                 chunkSource.checkAndLaunchChunkGenerationTasks(false);
@@ -72,6 +68,17 @@ namespace LOICollection::test {
                 chunk = chunkSource.getAvailableChunk(position);
                 if (chunk)
                     break;
+
+                if (!completionRequested) {
+                    auto existing = chunkSource.getExistingChunk(position);
+                    if (existing && existing->mLoadState->load() == ChunkState::LightingFinished) {
+                        completionRequested = true;
+                        chunkSource.loadChunk(*existing, true);
+                        chunk = chunkSource.getAvailableChunk(position);
+                        if (chunk)
+                            break;
+                    }
+                }
 
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
