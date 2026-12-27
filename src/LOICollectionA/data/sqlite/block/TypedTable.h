@@ -605,7 +605,7 @@ namespace LOICollection::data {
 
             auto core = detail::TypedTableCore::open(store, std::move(spec));
             if (!core.has_value())
-                return ll::makeStringError(core.error().message());
+                return ll::forwardError(core.error());
 
             return TypedTable(std::move(*core));
         }
