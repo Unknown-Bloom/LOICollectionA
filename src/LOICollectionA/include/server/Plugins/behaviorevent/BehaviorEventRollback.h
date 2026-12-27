@@ -24,6 +24,10 @@ namespace LOICollection::server::Plugins {
 
         std::optional<std::string> block;
         std::optional<std::string> entity;
+
+        // Binary NBT restore payloads (preferred over the legacy text fields above).
+        std::optional<std::vector<std::byte>> blockNbt;
+        std::optional<std::vector<std::byte>> entityNbt;
     };
 
     struct BehaviorEventPosition {
@@ -51,6 +55,8 @@ namespace LOICollection::server::Plugins {
 
         std::optional<std::string> block;
         std::optional<std::string> entity;
+        std::optional<std::vector<std::byte>> blockNbt;
+        std::optional<std::vector<std::byte>> entityNbt;
 
         std::vector<std::int64_t> ids;
     };
@@ -116,16 +122,28 @@ namespace LOICollection::server::Plugins {
                     targets.emplace_back(BehaviorEventRestoreTarget{ position, std::nullopt, std::nullopt, {} });
 
                 auto& target = targets[found->second];
-                if (record.block)
+                if (record.block) {
                     target.block = record.block;
-                if (record.entity)
+                    target.blockNbt.reset();
+                }
+                if (record.blockNbt) {
+                    target.blockNbt = record.blockNbt;
+                    target.block.reset();
+                }
+                if (record.entity) {
                     target.entity = record.entity;
+                    target.entityNbt.reset();
+                }
+                if (record.entityNbt) {
+                    target.entityNbt = record.entityNbt;
+                    target.entity.reset();
+                }
 
                 target.ids.emplace_back(record.id);
             }
 
             std::erase_if(targets, [](BehaviorEventRestoreTarget const& target) -> bool {
-                return !target.block && !target.entity;
+                return !target.block && !target.blockNbt && !target.entity && !target.entityNbt;
             });
 
             std::ranges::sort(targets, {}, [](BehaviorEventRestoreTarget const& target) {

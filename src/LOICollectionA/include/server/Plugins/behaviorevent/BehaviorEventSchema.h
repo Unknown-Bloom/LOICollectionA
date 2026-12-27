@@ -16,7 +16,9 @@ namespace LOICollection::server::Plugins {
         posX,
         posY,
         posZ,
-        data
+        data,
+        block,
+        entity
     };
 }
 
@@ -33,6 +35,8 @@ namespace LOICollection::data {
             std::int64_t,
             std::int64_t,
             std::int64_t,
+            Blob,
+            Blob,
             Blob
         >;
     };

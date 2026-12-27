@@ -157,6 +157,8 @@ public:
 
     LOICOLLECTION_A_NDAPI ll::Expected<void> controlChildren(BlockId parent, BlockLifecycle to);
 
+    LOICOLLECTION_A_API void invalidate(BlockId id);
+    LOICOLLECTION_A_API void invalidateName(BlockId parent, std::string_view name);
     LOICOLLECTION_A_API void invalidateAll();
 
     LOICOLLECTION_A_NDAPI ll::Expected<void> withQuery(

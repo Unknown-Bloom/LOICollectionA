@@ -1,6 +1,7 @@
 #pragma once
 
 #include <span>
+#include <cstddef>
 #include <mutex>
 #include <memory>
 #include <string>
@@ -36,6 +37,8 @@ namespace LOICollection::server::Plugins {
             std::int64_t posZ = 0;
             std::int64_t dimension = 0;
             std::vector<std::pair<std::string, std::string>> fields;
+            // Values already serialized as binary NBT (currently event_operable / event_operable_entity).
+            std::vector<std::pair<std::string, std::vector<std::byte>>> binaryFields;
         };
 
         struct OrderedRow {
@@ -43,6 +46,22 @@ namespace LOICollection::server::Plugins {
             Row row;
             std::int64_t order = 0;
             std::int64_t timestamp = 0;
+        };
+
+        // Structured event view used by rollback/backtrack to avoid string maps and SNBT parsing.
+        struct Record {
+            BlockId id = 0;
+            std::int64_t order = 0;
+            std::int64_t timestamp = 0;
+            int posX = 0;
+            int posY = 0;
+            int posZ = 0;
+            int dimension = 0;
+
+            std::optional<std::string> blockSnbt;
+            std::optional<std::string> entitySnbt;
+            std::optional<std::vector<std::byte>> blockNbt;
+            std::optional<std::vector<std::byte>> entityNbt;
         };
 
         LOICOLLECTION_A_API ~BehaviorEventLog();
@@ -58,6 +77,7 @@ namespace LOICollection::server::Plugins {
         LOICOLLECTION_A_NDAPI ll::Expected<Row> read(BlockId id);
         LOICOLLECTION_A_NDAPI ll::Expected<Rows> read(std::span<const BlockId> ids);
         LOICOLLECTION_A_NDAPI ll::Expected<std::vector<OrderedRow>> readOrdered(std::span<const BlockId> ids);
+        LOICOLLECTION_A_NDAPI ll::Expected<std::vector<Record>> readRecords(std::span<const BlockId> ids);
 
         LOICOLLECTION_A_NDAPI ll::Expected<std::vector<BlockId>> all(size_t limit = 0);
         

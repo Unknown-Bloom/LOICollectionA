@@ -21,6 +21,7 @@ namespace LOICollection::server::Plugins {
         std::vector<BehaviorEventRestoreInput> inputs;
         std::vector<BehaviorEventRestoreBatch> batches;
         std::int64_t databaseMs = 0;
+        std::int64_t databaseUs = 0;
     };
 
     struct BehaviorEventBacktrackSummary {
@@ -30,6 +31,9 @@ namespace LOICollection::server::Plugins {
         std::int64_t databaseMs = 0;
         std::int64_t applyMs = 0;
         std::int64_t elapsedMs = 0;
+        std::int64_t databaseUs = 0;
+        std::int64_t applyUs = 0;
+        std::int64_t elapsedUs = 0;
     };
 
     class BehaviorEventBacktrack {

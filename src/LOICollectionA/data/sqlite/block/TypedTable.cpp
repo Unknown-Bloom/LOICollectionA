@@ -60,6 +60,28 @@ namespace LOICollection::data {
             auto size = static_cast<std::size_t>(column.getBytes());
             return text != nullptr && size != 0 ? std::string(text, size) : std::string{};
         }
+
+        // One fixed shape for every IN batch: short tails repeat the last id.
+        // This keeps a single prepared statement per query instead of one per batch size.
+        constexpr std::size_t kInChunk = 500;
+
+        std::string fixedInClause() {
+            std::string sql = "(";
+            sql.reserve(kInChunk * 2 + 1);
+            for (std::size_t i = 0; i < kInChunk; ++i) {
+                if (i)
+                    sql.push_back(',');
+                sql.push_back('?');
+            }
+            sql.push_back(')');
+            return sql;
+        }
+
+        void appendFixedIds(std::vector<BlockProp>& params, std::span<const BlockId> ids, std::size_t offset) {
+            std::size_t count = std::min(kInChunk, ids.size() - offset);
+            for (std::size_t i = 0; i < kInChunk; ++i)
+                params.push_back(intParam(ids[offset + std::min(i, count - 1)]));
+        }
     }
 
     std::uint64_t typedTableRevision() noexcept {
@@ -673,7 +695,7 @@ namespace LOICollection::data {
                     if (!any)
                         continue;
 
-                    auto inserted = (*batch)->execCells("sideBackfill:" + side, insert, params);
+                    auto inserted = (*batch)->execCellsUntracked("sideBackfill:" + side, insert, params);
                     if (!inserted.has_value())
                         return ll::makeStringError(inserted.error().message());
                 }
@@ -777,11 +799,13 @@ namespace LOICollection::data {
                 const std::size_t columnsCount = columns.size();
                 const std::size_t perRow = columnsCount + 1;
                 // Keep every statement comfortably below SQLite's 999-variable legacy limit.
-                std::size_t chunkSize = std::max<std::size_t>(1, std::min<std::size_t>(400, 900 / perRow));
-                std::size_t total = ids.size();
+                const std::size_t chunkSize = std::max<std::size_t>(1, std::min<std::size_t>(400, 900 / perRow));
+                const std::size_t total = ids.size();
+                const std::string prefix = replace
+                    ? "typedInsert:" + side + ":r"
+                    : "typedInsert:" + side;
 
-                for (std::size_t offset = 0; offset < total; offset += chunkSize) {
-                    std::size_t count = std::min(chunkSize, total - offset);
+                auto runRows = [&](std::size_t offset, std::size_t count, std::string_view shape) -> ll::Expected<void> {
                     std::string sql = replace
                         ? "INSERT OR REPLACE INTO \"" + side + "\"(id"
                         : "INSERT INTO \"" + side + "\"(id";
@@ -807,23 +831,30 @@ namespace LOICollection::data {
                         params.push_back(intParam(ids[offset + row]));
                         for (std::size_t column = 0; column < columnsCount; ++column) {
                             auto cell = view[column];
-                            if (cell.type == PayloadType::Null) {
-                                cell.key = static_cast<PropKey>(column);
-                                params.push_back(std::move(cell));
-                                continue;
-                            }
                             cell.key = static_cast<PropKey>(column);
                             params.push_back(std::move(cell));
                         }
                     }
 
-                    auto inserted = batch.execCells(
-                        "typedInsert:" + side + (replace ? ":r" : "")
-                            + (count == chunkSize ? ":full" : ":tail"),
-                        sql, params
+                    auto inserted = batch.execCellsUntracked(
+                        prefix + std::string(shape), sql, params
                     );
                     if (!inserted.has_value())
                         return ll::makeStringError(inserted.error().message());
+                    return {};
+                };
+
+                // Fixed-shape statements only: full chunks, then single-row tail.
+                std::size_t offset = 0;
+                while (offset + chunkSize <= total) {
+                    if (auto done = runRows(offset, chunkSize, ":full"); !done.has_value())
+                        return ll::makeStringError(done.error().message());
+                    offset += chunkSize;
+                }
+                while (offset < total) {
+                    if (auto done = runRows(offset, 1, ":one"); !done.has_value())
+                        return ll::makeStringError(done.error().message());
+                    ++offset;
                 }
 
                 return {};
@@ -1427,11 +1458,8 @@ namespace LOICollection::data {
                 return ll::makeStringError(root.error().message());
 
             const std::size_t columnsCount = this->mImpl->columns.size();
-            constexpr std::size_t kChunk = 500;
 
-            for (std::size_t offset = 0; offset < ids.size(); offset += kChunk) {
-                std::size_t count = std::min(kChunk, ids.size() - offset);
-
+            for (std::size_t offset = 0; offset < ids.size(); offset += kInChunk) {
                 const bool identity = this->mImpl->mode == TypedRowMode::Identity;
                 std::string sql = "SELECT s.id";
                 for (std::size_t i = 0; i < columnsCount; ++i)
@@ -1440,26 +1468,18 @@ namespace LOICollection::data {
                        " WHERE b.parent=? AND b.state<8";
                 if (identity)
                     sql += " AND b.kind=?";
-                sql += " AND s.id IN (";
-                for (std::size_t i = 0; i < count; ++i) {
-                    if (i)
-                        sql.push_back(',');
-                    sql.push_back('?');
-                }
-                sql += ") ORDER BY b.id";
+                sql += " AND s.id IN " + fixedInClause() + " ORDER BY b.id";
 
                 std::vector<BlockProp> params;
-                params.reserve(count + 2);
+                params.reserve(kInChunk + 2);
                 params.push_back(parentParamOf(root.value()));
                 if (identity)
                     params.push_back(intParam(kTypedRecordKind));
-                for (std::size_t i = 0; i < count; ++i)
-                    params.push_back(intParam(ids[offset + i]));
+                appendFixedIds(params, ids, offset);
 
                 std::string error;
                 auto result = this->mImpl->store->withQuery(
-                    "typedRecords:" + this->mImpl->side
-                        + (count == kChunk ? ":full" : ":tail"),
+                    "typedRecords:" + this->mImpl->side,
                     sql, params,
                     [&](SQLite::Statement& statement) {
                         if (!error.empty())
@@ -1595,29 +1615,20 @@ namespace LOICollection::data {
                 return ll::makeStringError(batch.error().message());
 
             const std::int64_t timestamp = SystemUtils::getEpochMilliseconds();
-            constexpr std::size_t kChunk = 500;
 
-            for (std::size_t offset = 0; offset < ids.size(); offset += kChunk) {
-                std::size_t count = std::min(kChunk, ids.size() - offset);
-                std::string sql = "UPDATE block SET state=?, updated=? WHERE parent=? AND id IN (";
-                for (std::size_t i = 0; i < count; ++i) {
-                    if (i)
-                        sql.push_back(',');
-                    sql.push_back('?');
-                }
-                sql += ")";
+            for (std::size_t offset = 0; offset < ids.size(); offset += kInChunk) {
+                std::string sql = "UPDATE block SET state=?, updated=? WHERE parent=? AND id IN "
+                                + fixedInClause();
 
                 std::vector<BlockProp> params;
-                params.reserve(count + 3);
+                params.reserve(kInChunk + 3);
                 params.push_back(intParam(static_cast<std::int64_t>(to)));
                 params.push_back(intParam(timestamp));
                 params.push_back(parentParamOf(root.value()));
-                for (std::size_t i = 0; i < count; ++i)
-                    params.push_back(intParam(ids[offset + i]));
+                appendFixedIds(params, ids, offset);
 
                 auto result = (*batch)->execCells(
-                    "typedControl:" + this->mImpl->side
-                        + (count == kChunk ? ":full" : ":tail"),
+                    "typedControl:" + this->mImpl->side,
                     sql, params
                 );
                 if (!result.has_value())
@@ -1651,27 +1662,18 @@ namespace LOICollection::data {
             if (!batch.has_value())
                 return ll::makeStringError(batch.error().message());
 
-            constexpr std::size_t kChunk = 500;
-            for (std::size_t offset = 0; offset < ids.size(); offset += kChunk) {
-                std::size_t count = std::min(kChunk, ids.size() - offset);
-                std::string sql = "UPDATE block SET kind=? WHERE parent=? AND id IN (";
-                for (std::size_t i = 0; i < count; ++i) {
-                    if (i)
-                        sql.push_back(',');
-                    sql.push_back('?');
-                }
-                sql += ")";
+            for (std::size_t offset = 0; offset < ids.size(); offset += kInChunk) {
+                std::string sql = "UPDATE block SET kind=? WHERE parent=? AND id IN "
+                                + fixedInClause();
 
                 std::vector<BlockProp> params;
-                params.reserve(count + 2);
+                params.reserve(kInChunk + 2);
                 params.push_back(intParam(kTypedRecordKind));
                 params.push_back(parentParamOf(root.value()));
-                for (std::size_t i = 0; i < count; ++i)
-                    params.push_back(intParam(ids[offset + i]));
+                appendFixedIds(params, ids, offset);
 
                 auto result = (*batch)->execCells(
-                    "typedAdoptKind:" + this->mImpl->side
-                        + (count == kChunk ? ":full" : ":tail"),
+                    "typedAdoptKind:" + this->mImpl->side,
                     sql, params
                 );
                 if (!result.has_value())

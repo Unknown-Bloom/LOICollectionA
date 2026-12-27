@@ -82,6 +82,7 @@ ll::Expected<BlockId> WriteBatch::append(
     if (!res.has_value())
         return ll::makeStringError(res.error().message());
 
+    this->markDirtyName(parent, name);
     return id;
 }
 
@@ -95,24 +96,79 @@ ll::Expected<std::vector<BlockId>> WriteBatch::appendRecordRows(
         return ids;
 
     auto& conn = *mTxn->connection();
+    ids.reserve(count);
+    const std::int64_t ts = SystemUtils::getEpochMilliseconds();
+
+    const auto bindRow = [&](SQLite::Statement& stmt, int& idx) {
+        stmt.bind(idx++, static_cast<std::int64_t>(parent));
+        stmt.bind(idx++, std::string());
+        stmt.bind(idx++, kTypedRecordKind);
+        stmt.bind(idx++, static_cast<std::int64_t>(BlockLifecycle::Active));
+        stmt.bind(idx++, ts);
+        stmt.bind(idx++, ts);
+    };
+
+    constexpr int kReturningSince = 3035000;
+    if (sqlite3_libversion_number() >= kReturningSince) {
+        constexpr std::size_t kRowsPerStmt = 128;
+
+        std::string fullSql = "INSERT INTO block(parent,name,kind,state,created,updated) VALUES ";
+        for (std::size_t row = 0; row < kRowsPerStmt; ++row) {
+            if (row)
+                fullSql.push_back(',');
+            fullSql += "(?,?,?,?,?,?)";
+        }
+        fullSql += " RETURNING id";
+        std::string const oneSql =
+            "INSERT INTO block(parent,name,kind,state,created,updated) VALUES (?,?,?,?,?,?) RETURNING id";
+
+        auto runStatement = [&](std::string_view key, std::string const& sql, std::size_t rows) -> ll::Expected<void> {
+            auto stmt = conn.statements().ensure(key, sql);
+            if (!stmt)
+                return ll::makeStringError("prepare statement '" + std::string(key) + "' failed");
+
+            stmt->reset();
+            stmt->clearBindings();
+            int idx = 1;
+            for (std::size_t row = 0; row < rows; ++row)
+                bindRow(*stmt, idx);
+
+            int rc = 0;
+            while ((rc = stmt->tryExecuteStep()) == SQLITE_ROW)
+                ids.emplace_back(stmt->getColumn(0).getInt64());
+            stmt->reset();
+            if (rc != SQLITE_DONE)
+                return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+            return {};
+        };
+
+        std::size_t offset = 0;
+        while (offset + kRowsPerStmt <= count) {
+            auto done = runStatement("insertRecordRows:full", fullSql, kRowsPerStmt);
+            if (!done.has_value())
+                return ll::makeStringError(done.error().message());
+            offset += kRowsPerStmt;
+        }
+        while (offset < count) {
+            auto done = runStatement("insertRecordRows:one", oneSql, 1);
+            if (!done.has_value())
+                return ll::makeStringError(done.error().message());
+            ++offset;
+        }
+        return ids;
+    }
+
     auto stmt = conn.statements().ensure(
         "insertRecordRow",
-        "INSERT INTO block(parent,name,kind,state,created,updated) VALUES(?,?,?,?,?,?)"
+        "INSERT INTO block(parent,name,kind,state,created,updated) VALUES (?,?,?,?,?,?)"
     );
     if (!stmt)
         return ll::makeStringError("prepare statement 'insertRecordRow' failed");
 
-    ids.reserve(count);
-    const std::int64_t ts = SystemUtils::getEpochMilliseconds();
-
     for (std::size_t i = 0; i < count; ++i) {
         stmt->reset();
-        stmt->bind(1, static_cast<std::int64_t>(parent));
-        stmt->bind(2, std::string());
-        stmt->bind(3, kTypedRecordKind);
-        stmt->bind(4, static_cast<std::int64_t>(BlockLifecycle::Active));
-        stmt->bind(5, ts);
-        stmt->bind(6, ts);
+        int idx = 1;
+        bindRow(*stmt, idx);
 
         int rc = stmt->tryExecuteStep();
         if (rc != SQLITE_DONE) {
@@ -150,42 +206,63 @@ ll::Expected<BlockId> WriteBatch::upsertRow(
 ) {
     if (mFinished)
         return ll::makeStringError("write batch already finished");
-    return mStore->implUpsertRow(*mTxn->connection(), parent, name, payload);
+
+    auto result = mStore->implUpsertRow(*mTxn->connection(), parent, name, payload);
+    if (result.has_value()) {
+        this->markDirty(*result);
+        this->markDirtyName(parent, name);
+    }
+    return result;
 }
 
 ll::Expected<void> WriteBatch::setPayload(BlockId id, std::string_view payload) {
     if (mFinished)
         return ll::makeStringError("write batch already finished");
 
-    return mStore->implSetPayload(*mTxn->connection(), id, payload);
+    auto result = mStore->implSetPayload(*mTxn->connection(), id, payload);
+    if (result.has_value())
+        this->markDirty(id);
+    return result;
 }
 
 ll::Expected<void> WriteBatch::control(BlockId id, BlockLifecycle to) {
     if (mFinished)
         return ll::makeStringError("write batch already finished");
 
-    return mStore->implControl(*mTxn->connection(), id, to);
+    auto result = mStore->implControl(*mTxn->connection(), id, to);
+    if (result.has_value())
+        this->markDirty(id);
+    return result;
 }
 
 ll::Expected<void> WriteBatch::setProp(BlockId id, PropKey key, std::int64_t value) {
     if (mFinished)
         return ll::makeStringError("write batch already finished");
 
-    return mStore->implSetProp(*mTxn->connection(), id, key, PayloadType::Int, value, 0.0, {});
+    auto result = mStore->implSetProp(*mTxn->connection(), id, key, PayloadType::Int, value, 0.0, {});
+    if (result.has_value())
+        this->markDirty(id);
+    return result;
 }
 
 ll::Expected<void> WriteBatch::setProp(BlockId id, PropKey key, double value) {
     if (mFinished)
         return ll::makeStringError("write batch already finished");
 
-    return mStore->implSetProp(*mTxn->connection(), id, key, PayloadType::Double, 0, value, {});
+    auto result = mStore->implSetProp(*mTxn->connection(), id, key, PayloadType::Double, 0, value, {});
+    if (result.has_value())
+        this->markDirty(id);
+    return result;
 }
 
 ll::Expected<void> WriteBatch::setProp(BlockId id, PropKey key, std::string_view value) {
     if (mFinished)
         return ll::makeStringError("write batch already finished");
 
-    return mStore->implSetProp(*mTxn->connection(), id, key, PayloadType::Text, 0, 0.0, value);
+    auto result = mStore->implSetProp(*mTxn->connection(), id, key, PayloadType::Text, 0, 0.0, value);
+    if (result.has_value())
+        this->markDirty(id);
+    return result;
 }
 
 ll::Expected<void> WriteBatch::setProp(
@@ -195,7 +272,10 @@ ll::Expected<void> WriteBatch::setProp(
     if (mFinished)
         return ll::makeStringError("write batch already finished");
 
-    return mStore->implSetProp(*mTxn->connection(), id, key, type, ival, rval, tval);
+    auto result = mStore->implSetProp(*mTxn->connection(), id, key, type, ival, rval, tval);
+    if (result.has_value())
+        this->markDirty(id);
+    return result;
 }
 
 ll::Expected<void> WriteBatch::exec(std::string_view sql) {
@@ -208,10 +288,22 @@ ll::Expected<void> WriteBatch::exec(std::string_view sql) {
     if (rc != SQLITE_OK)
         return ll::makeStringError(std::string(db.getErrorMsg()));
 
+    mFullInvalidate = true;
     return {};
 }
 
 ll::Expected<void> WriteBatch::execCells(
+    std::string_view key, std::string_view sql, std::span<const BlockProp> params
+) {
+    if (mFinished)
+        return ll::makeStringError("write batch already finished");
+
+    // Raw SQL may touch block/name rows, so the commit drops the shared caches.
+    mFullInvalidate = true;
+    return this->execCellsUntracked(key, sql, params);
+}
+
+ll::Expected<void> WriteBatch::execCellsUntracked(
     std::string_view key, std::string_view sql, std::span<const BlockProp> params
 ) {
     if (mFinished)
@@ -262,6 +354,29 @@ ll::Expected<void> WriteBatch::link(BlockId src, BlockId dst, std::int32_t kind)
     return mStore->implLink(*mTxn->connection(), src, dst, kind);
 }
 
+void WriteBatch::markDirty(BlockId id) {
+    mDirtyBlocks.emplace(id);
+}
+
+void WriteBatch::markDirtyName(BlockId parent, std::string_view name) {
+    mDirtyNames.emplace_back(parent, std::string(name));
+}
+
+void WriteBatch::runInvalidation() {
+    if (!mStore)
+        return;
+
+    if (mFullInvalidate) {
+        mStore->invalidateAll();
+        return;
+    }
+
+    for (auto id : mDirtyBlocks)
+        mStore->invalidate(id);
+    for (auto const& [parent, name] : mDirtyNames)
+        mStore->invalidateName(parent, name);
+}
+
 ll::Expected<bool> WriteBatch::commit() {
     if (mFinished)
         return ll::makeStringError("write batch already finished");
@@ -273,7 +388,7 @@ ll::Expected<bool> WriteBatch::commit() {
 
     auto ok = mTxn->commit();
     if (ok.has_value())
-        mStore->invalidateAll();
+        this->runInvalidation();
 
     return ok;
 }
@@ -289,7 +404,7 @@ ll::Expected<bool> WriteBatch::rollback() {
 
     auto ok = mTxn->rollback();
     if (ok.has_value())
-        mStore->invalidateAll();
+        this->runInvalidation();
 
     return ok;
 }

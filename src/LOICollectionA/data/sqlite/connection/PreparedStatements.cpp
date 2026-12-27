@@ -55,19 +55,19 @@ namespace LOICollection::data::detail {
         { "deleteProp", "DELETE FROM prop WHERE block_id=? AND key=?" },
         { "queryPropText",
             "SELECT DISTINCT b.id FROM block b JOIN prop p ON p.block_id=b.id "
-            "WHERE p.key=? AND p.tval=? AND b.state < 8 ORDER BY b.id LIMIT ?" },
+            "WHERE p.key=? AND p.type=3 AND p.tval=? AND b.state < 8 ORDER BY b.id LIMIT ?" },
         { "queryPropInt",
             "SELECT DISTINCT b.id FROM block b JOIN prop p ON p.block_id=b.id "
-            "WHERE p.key=? AND p.ival>=? AND p.ival<=? AND b.state < 8 ORDER BY b.id LIMIT ?" },
+            "WHERE p.key=? AND p.type=1 AND p.ival>=? AND p.ival<=? AND b.state < 8 ORDER BY b.id LIMIT ?" },
         { "queryPropIntUnder",
             "SELECT DISTINCT b.id FROM block b JOIN prop p ON p.block_id=b.id "
-            "WHERE p.key=? AND p.ival>=? AND p.ival<=? AND b.parent=? AND b.state < 8 ORDER BY b.id LIMIT ?" },
+            "WHERE p.key=? AND p.type=1 AND p.ival>=? AND p.ival<=? AND b.parent=? AND b.state < 8 ORDER BY b.id LIMIT ?" },
         { "queryPropTextUnder",
             "SELECT DISTINCT b.id FROM block b JOIN prop p ON p.block_id=b.id "
-            "WHERE p.key=? AND p.tval=? AND b.parent=? AND b.state < 8 ORDER BY b.id LIMIT ?" },
+            "WHERE p.key=? AND p.type=3 AND p.tval=? AND b.parent=? AND b.state < 8 ORDER BY b.id LIMIT ?" },
         { "queryPropTextUnderNames",
             "SELECT b.id, b.name FROM block b JOIN prop p ON p.block_id=b.id "
-            "WHERE p.key=? AND p.tval=? AND b.parent=? AND b.state < 8 ORDER BY b.id LIMIT ?" },
+            "WHERE p.key=? AND p.type=3 AND p.tval=? AND b.parent=? AND b.state < 8 ORDER BY b.id LIMIT ?" },
         { "insertDict", "INSERT INTO dict(name) VALUES(?) ON CONFLICT(name) DO NOTHING" },
         { "getDictId", "SELECT id FROM dict WHERE name=?" },
         { "getDictName", "SELECT name FROM dict WHERE id=?" },

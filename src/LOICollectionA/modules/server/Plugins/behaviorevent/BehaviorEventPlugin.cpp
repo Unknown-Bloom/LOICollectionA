@@ -1,4 +1,5 @@
 #include <tuple>
+#include <cstring>
 #include <span>
 #include <atomic>
 #include <chrono>
@@ -122,6 +123,13 @@ namespace LOICollection::server::Plugins {
                 if (last.compare_exchange_weak(previous, next, std::memory_order_relaxed))
                     return next;
             }
+        }
+
+        std::vector<std::byte> toBytes(std::string const& value) {
+            std::vector<std::byte> bytes(value.size());
+            if (!value.empty())
+                std::memcpy(bytes.data(), value.data(), value.size());
+            return bytes;
         }
     }
 
@@ -321,13 +329,14 @@ namespace LOICollection::server::Plugins {
             std::ranges::sort(mEvents.begin(), mEvents.end(), {}, [](const Event& mEvent) {
                 return std::tie(
                     mEvent.eventName, mEvent.eventTime, mEvent.eventType, mEvent.posX, mEvent.posY, mEvent.posZ,
-                    mEvent.dimension, mEvent.extendedFields, mEvent.eventEpoch, mEvent.eventOrder
+                    mEvent.dimension, mEvent.extendedFields, mEvent.binaryFields,
+                    mEvent.eventEpoch, mEvent.eventOrder
                 );
             });
             auto [first, last] = std::ranges::unique(mEvents.begin(), mEvents.end(), {}, [](const Event& mEvent) {
                 return std::tie(
                     mEvent.eventName, mEvent.eventTime, mEvent.eventType, mEvent.posX, mEvent.posY, mEvent.posZ,
-                    mEvent.dimension, mEvent.extendedFields
+                    mEvent.dimension, mEvent.extendedFields, mEvent.binaryFields
                 );
             });
             mEvents.erase(first, last);
@@ -353,6 +362,7 @@ namespace LOICollection::server::Plugins {
                 for (const auto& field : mEvent.extendedFields)
                     mPrepared.fields.emplace_back(field.first, field.second);
 
+                mPrepared.binaryFields = mEvent.binaryFields;
                 prepared.emplace_back(std::move(mPrepared));
             }
 
@@ -763,12 +773,12 @@ namespace LOICollection::server::Plugins {
             auto& sevent = static_cast<ll::event::PlayerDestroyBlockEvent&>(event);
 
             if (auto mBlock = BlockUtils::getBlock(sevent.pos(), sevent.self().getDimensionId()); mBlock.has_value())
-                mEvent.extendedFields.emplace_back("event_operable", mBlock.value()->mSerializationId->toSnbt(SnbtFormat::Minimize, 0));
+                mEvent.binaryFields.emplace_back("event_operable", detail::toBytes(mBlock.value()->mSerializationId->toBinaryNbt()));
             if (auto mBlockEntity = BlockUtils::getBlockEntity(sevent.pos(), sevent.self().getDimensionId()); mBlockEntity.has_value()) {
                 CompoundTag mTag;
                 mBlockEntity.value()->save(mTag, *SaveContextFactory::createCloneSaveContext());
 
-                mEvent.extendedFields.emplace_back("event_operable_entity", mTag.toSnbt(SnbtFormat::Minimize, 0));
+                mEvent.binaryFields.emplace_back("event_operable_entity", detail::toBytes(mTag.toBinaryNbt()));
             }
             mEvent.extendedFields.emplace_back("player_name", sevent.self().getRealName());
         }, [](std::string message, ll::event::Event& event) -> std::string {
@@ -795,7 +805,7 @@ namespace LOICollection::server::Plugins {
 
             HashedString mHashedId("minecraft:air");
 
-            mEvent.extendedFields.emplace_back("event_operable", Block::tryGetFromRegistry(mHashedId).value().mSerializationId->toSnbt(SnbtFormat::Minimize, 0));
+            mEvent.binaryFields.emplace_back("event_operable", detail::toBytes(Block::tryGetFromRegistry(mHashedId).value().mSerializationId->toBinaryNbt()));
             mEvent.extendedFields.emplace_back("player_name", sevent.self().getRealName());
         }, [](std::string message, ll::event::Event& event) -> std::string {
             auto& sevent = static_cast<ll::event::PlayerPlacedBlockEvent&>(event);
@@ -902,7 +912,7 @@ namespace LOICollection::server::Plugins {
                 CompoundTag mTag;
                 mBlockEntity.value()->save(mTag, *SaveContextFactory::createCloneSaveContext());
 
-                mEvent.extendedFields.emplace_back("event_operable_entity", mTag.toSnbt(SnbtFormat::Minimize, 0));
+                mEvent.binaryFields.emplace_back("event_operable_entity", detail::toBytes(mTag.toBinaryNbt()));
             }
             mEvent.extendedFields.emplace_back("player_name", sevent.self().getRealName());
         }, [](std::string message, ll::event::Event& event) -> std::string {
@@ -923,13 +933,13 @@ namespace LOICollection::server::Plugins {
         }, [](ll::event::Event& event, Event& mEvent) -> void {
             auto& sevent = static_cast<LOICollection::server::Events::BlockExplodedEvent&>(event);
 
-            mEvent.extendedFields.emplace_back("event_operable", sevent.getBlock().mSerializationId->toSnbt(SnbtFormat::Minimize, 0));
+            mEvent.binaryFields.emplace_back("event_operable", detail::toBytes(sevent.getBlock().mSerializationId->toBinaryNbt()));
 
             if (auto mBlockEntity = BlockUtils::getBlockEntity(sevent.getPosition(), sevent.getDimensionId()); mBlockEntity.has_value()) {
                 CompoundTag mTag;
                 mBlockEntity.value()->save(mTag, *SaveContextFactory::createCloneSaveContext());
 
-                mEvent.extendedFields.emplace_back("event_operable_entity", mTag.toSnbt(SnbtFormat::Minimize, 0));
+                mEvent.binaryFields.emplace_back("event_operable_entity", detail::toBytes(mTag.toBinaryNbt()));
             }
         }, [](std::string message, ll::event::Event& event) -> std::string {
             auto& sevent = static_cast<LOICollection::server::Events::BlockExplodedEvent&>(event);
@@ -1126,6 +1136,7 @@ namespace LOICollection::server::Plugins {
         for (auto& field : event.extendedFields)
             mPrepared.fields.emplace_back(field.first, field.second);
 
+        mPrepared.binaryFields = event.binaryFields;
         return this->getBehaviorEventLog()->append(mPrepared)
             .transform([](BlockId id) -> std::string { return std::to_string(id); });
     }
@@ -1161,17 +1172,17 @@ namespace LOICollection::server::Plugins {
             }
 
             auto plan = std::move(*prepared);
-            auto databaseMs = plan.databaseMs;
+            auto databaseUs = plan.databaseUs;
 
-            ll::coro::keepThis([log, logger, plan = std::move(plan), databaseMs]() -> ll::coro::CoroTask<> {
+            ll::coro::keepThis([log, logger, plan = std::move(plan), databaseUs]() -> ll::coro::CoroTask<> {
                 auto started = std::chrono::steady_clock::now();
-                std::int64_t applyMs = 0;
+                std::int64_t applyUs = 0;
                 BehaviorEventRestoreResult applied;
 
                 for (std::size_t index = 0; index < plan.batches.size(); ++index) {
                     auto batchStarted = std::chrono::steady_clock::now();
                     auto current = BehaviorEventBacktrack::applyBatch(plan, index, logger);
-                    applyMs += std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - batchStarted).count();
+                    applyUs += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - batchStarted).count();
 
                     BehaviorEventBacktrack::accumulate(applied, current);
 
@@ -1179,14 +1190,17 @@ namespace LOICollection::server::Plugins {
                         co_await ll::chrono::ticks{1};
                 }
 
-                auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+                auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
 
                 BehaviorEventBacktrack::finish(*log, plan, applied, logger);
 
                 logger->info(
-                    "BehavorEventPlugin rollback: events={}, targets={}, batches={}, blocks={}, entities={}, subChunks={}, packets={}, skipped={}, retained={}, database={}ms, apply={}ms, elapsed={}ms",
+                    "BehavorEventPlugin rollback: events={}, targets={}, batches={}, blocks={}, entities={}, subChunks={}, packets={}, skipped={}, retained={}, database={:.3f}ms, apply={:.3f}ms, elapsed={:.3f}ms",
                     plan.allIds.size(), applied.targets, plan.batches.size(), applied.blocks, applied.entities, applied.subChunks, applied.packets,
-                    applied.skipped, applied.retained.size(), databaseMs, applyMs, elapsedMs
+                    applied.skipped, applied.retained.size(),
+                    static_cast<double>(databaseUs) / 1000.0,
+                    static_cast<double>(applyUs) / 1000.0,
+                    static_cast<double>(elapsedUs) / 1000.0
                 );
             }).launch(ll::thread::ServerThreadExecutor::getDefault());
         });

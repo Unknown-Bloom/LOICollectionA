@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <cstddef>
 #include <string>
 #include <vector> 
 #include <utility>
@@ -148,5 +149,7 @@ namespace LOICollection::server::Plugins {
         int dimension;
 
         std::vector<std::pair<std::string, std::string>> extendedFields;
+        // Pre-serialized binary NBT values (event_operable / event_operable_entity).
+        std::vector<std::pair<std::string, std::vector<std::byte>>> binaryFields;
     };
 }

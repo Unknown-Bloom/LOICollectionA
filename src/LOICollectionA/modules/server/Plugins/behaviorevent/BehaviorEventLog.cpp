@@ -2,8 +2,12 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <cstring>
 #include <utility>
 #include <algorithm>
+
+#include <mc/deps/nbt/Tag.h>
+#include <mc/deps/nbt/CompoundTag.h>
 
 #include "LOICollectionA/data/sqlite/block/Payload.h"
 #include "LOICollectionA/data/sqlite/block/BlockError.h"
@@ -24,6 +28,28 @@ namespace LOICollection::server::Plugins {
 
         bool hasCell(BehaviorEventLog::Table::Row const& row, BehaviorEventCol column) {
             return row.cells[slotOf(column)].type != PayloadType::Null;
+        }
+
+        constexpr std::string_view kBlockField = "event_operable";
+        constexpr std::string_view kEntityField = "event_operable_entity";
+
+        ll::Expected<std::vector<std::byte>> binaryNbtOf(std::string_view snbt) {
+            auto tag = CompoundTag::fromSnbt(snbt);
+            if (!tag.has_value())
+                return ll::makeStringError(tag.error().message());
+
+            auto binary = tag.value().toBinaryNbt();
+            std::vector<std::byte> bytes(binary.size());
+            if (!binary.empty())
+                std::memcpy(bytes.data(), binary.data(), binary.size());
+            return bytes;
+        }
+
+        std::optional<std::string> snbtOfBinary(std::string_view binary) {
+            auto tag = CompoundTag::fromBinaryNbt(binary);
+            if (!tag.has_value())
+                return std::nullopt;
+            return tag.value().toSnbt(SnbtFormat::Minimize, 0);
         }
     }
 
@@ -136,8 +162,43 @@ namespace LOICollection::server::Plugins {
         if (auto set = row.set(BehaviorEventCol::posZ, event.posZ); !set.has_value())
             return ll::makeStringError(set.error().message());
 
+        // Restore payloads are stored as binary NBT in dedicated Blob columns.
+        bool hasBlock = false;
+        bool hasEntity = false;
+
+        for (auto const& [key, value] : event.binaryFields) {
+            if (key == kBlockField && !hasBlock) {
+                if (auto set = row.set(BehaviorEventCol::block, value); !set.has_value())
+                    return ll::makeStringError(set.error().message());
+                hasBlock = true;
+            } else if (key == kEntityField && !hasEntity) {
+                if (auto set = row.set(BehaviorEventCol::entity, value); !set.has_value())
+                    return ll::makeStringError(set.error().message());
+                hasEntity = true;
+            }
+        }
+
         PayloadWriter writer;
         for (auto const& [key, value] : event.fields) {
+            // Legacy text payloads still convert to the same binary column when possible.
+            if (key == kBlockField && !hasBlock) {
+                auto bytes = binaryNbtOf(value);
+                if (bytes.has_value()) {
+                    if (auto set = row.set(BehaviorEventCol::block, *bytes); !set.has_value())
+                        return ll::makeStringError(set.error().message());
+                    hasBlock = true;
+                    continue;
+                }
+            } else if (key == kEntityField && !hasEntity) {
+                auto bytes = binaryNbtOf(value);
+                if (bytes.has_value()) {
+                    if (auto set = row.set(BehaviorEventCol::entity, *bytes); !set.has_value())
+                        return ll::makeStringError(set.error().message());
+                    hasEntity = true;
+                    continue;
+                }
+            }
+
             auto field = this->intern(key);
             if (!field.has_value())
                 return ll::makeStringError(field.error().message());
@@ -156,7 +217,7 @@ namespace LOICollection::server::Plugins {
 
     ll::Expected<BehaviorEventLog::Decoded> BehaviorEventLog::decode(Table::Row const& row) {
         Decoded decoded;
-        decoded.row.reserve(8);
+        decoded.row.reserve(10);
 
         if (auto nameId = intCell(row, BehaviorEventCol::name); nameId != 0) {
             if (auto name = this->unintern(static_cast<std::int32_t>(nameId)); name.has_value())
@@ -195,7 +256,103 @@ namespace LOICollection::server::Plugins {
             });
         }
 
+        auto decodeColumn = [&](BehaviorEventCol column, std::string_view fieldName) {
+            auto const& cell = row.cells[slotOf(column)];
+            if (cell.type == PayloadType::Null || cell.textValue.empty())
+                return;
+
+            auto snbt = snbtOfBinary(cell.textValue);
+            if (snbt.has_value())
+                decoded.row.insert_or_assign(std::string(fieldName), std::move(*snbt));
+        };
+
+        decodeColumn(BehaviorEventCol::block, kBlockField);
+        decodeColumn(BehaviorEventCol::entity, kEntityField);
+
         return decoded;
+    }
+
+    ll::Expected<std::vector<BehaviorEventLog::Record>> BehaviorEventLog::readRecords(
+        std::span<const BlockId> ids) {
+        auto records = this->mTable->readByIds(ids);
+        if (!records.has_value())
+            return ll::makeStringError(records.error().message());
+
+        std::vector<Record> out;
+        out.reserve(records->size());
+
+        std::optional<PropKey> legacyBlockKey;
+        std::optional<PropKey> legacyEntityKey;
+        bool legacyKeysResolved = false;
+
+        auto resolveLegacyKeys = [&]() {
+            if (legacyKeysResolved)
+                return;
+            legacyKeysResolved = true;
+
+            if (auto key = this->intern(kBlockField); key.has_value())
+                legacyBlockKey = static_cast<PropKey>(*key);
+            if (auto key = this->intern(kEntityField); key.has_value())
+                legacyEntityKey = static_cast<PropKey>(*key);
+        };
+
+        auto copyBlob = [](std::string const& text) -> std::vector<std::byte> {
+            std::vector<std::byte> bytes(text.size());
+            if (!text.empty())
+                std::memcpy(bytes.data(), text.data(), text.size());
+            return bytes;
+        };
+
+        for (auto const& entry : *records) {
+            Record record;
+            record.id = entry.id;
+            record.order = intCell(entry.row, BehaviorEventCol::order);
+            record.timestamp = intCell(entry.row, BehaviorEventCol::timestamp);
+            record.posX = static_cast<int>(intCell(entry.row, BehaviorEventCol::posX));
+            record.posY = static_cast<int>(intCell(entry.row, BehaviorEventCol::posY));
+            record.posZ = static_cast<int>(intCell(entry.row, BehaviorEventCol::posZ));
+            record.dimension = static_cast<int>(intCell(entry.row, BehaviorEventCol::dimension));
+
+            auto const& blockCell = entry.row.cells[slotOf(BehaviorEventCol::block)];
+            if (blockCell.type != PayloadType::Null && !blockCell.textValue.empty())
+                record.blockNbt = copyBlob(blockCell.textValue);
+
+            auto const& entityCell = entry.row.cells[slotOf(BehaviorEventCol::entity)];
+            if (entityCell.type != PayloadType::Null && !entityCell.textValue.empty())
+                record.entityNbt = copyBlob(entityCell.textValue);
+
+            // Older rows kept both restore payloads as text in the data payload.
+            if (!record.blockNbt.has_value() && !record.entityNbt.has_value()) {
+                auto const& dataCell = entry.row.cells[slotOf(BehaviorEventCol::data)];
+                if (dataCell.type != PayloadType::Null && !dataCell.textValue.empty()) {
+                    resolveLegacyKeys();
+
+                    PayloadReader reader(std::string_view(dataCell.textValue));
+                    reader.forEachView([&](PayloadField const& field) {
+                        if (field.type != PayloadType::Text)
+                            return;
+                        if (!record.blockNbt.has_value() && legacyBlockKey && field.key == *legacyBlockKey) {
+                            record.blockSnbt = std::string(field.textValue);
+                            return;
+                        }
+                        if (!record.entityNbt.has_value() && legacyEntityKey && field.key == *legacyEntityKey)
+                            record.entitySnbt = std::string(field.textValue);
+                    });
+                }
+            }
+
+            out.emplace_back(std::move(record));
+        }
+
+        std::ranges::sort(out, [](Record const& left, Record const& right) {
+            return std::tuple{
+                BehaviorEventRollback::orderingKey(left.order, left.timestamp), left.timestamp, left.id
+            } < std::tuple{
+                BehaviorEventRollback::orderingKey(right.order, right.timestamp), right.timestamp, right.id
+            };
+        });
+
+        return out;
     }
 
     ll::Expected<BlockId> BehaviorEventLog::append(PreparedEvent const& event) {

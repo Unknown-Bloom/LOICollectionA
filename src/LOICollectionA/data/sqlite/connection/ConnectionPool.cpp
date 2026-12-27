@@ -21,10 +21,13 @@
 
 namespace LOICollection::data::detail {
     constexpr auto kCommonPragmas = std::to_array<std::string_view>({
+        "PRAGMA page_size = 8192;",
         "PRAGMA busy_timeout = 5000;",
         "PRAGMA synchronous = NORMAL;",
         "PRAGMA temp_store = MEMORY;",
-        "PRAGMA cache_size = 8096;",
+        "PRAGMA cache_size = -65536;",
+        "PRAGMA mmap_size = 268435456;",
+        "PRAGMA wal_autocheckpoint = 2000;",
     });
 
     constexpr auto kWritePragmas = std::to_array<std::string_view>({

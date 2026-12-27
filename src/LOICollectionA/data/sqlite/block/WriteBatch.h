@@ -1,6 +1,8 @@
 #pragma once
 
 #include <span>
+#include <string>
+#include <unordered_set>
 #include <memory>
 #include <vector>
 #include <utility>
@@ -62,6 +64,12 @@ public:
         std::string_view key, std::string_view sql, std::span<const BlockProp> params
     );
 
+    // Writes only rows outside the block/name caches (e.g. typed side tables).
+    // The shared BlockRecord cache is left untouched, so commit() keeps cached rows.
+    LOICOLLECTION_A_NDAPI ll::Expected<void> execCellsUntracked(
+        std::string_view key, std::string_view sql, std::span<const BlockProp> params
+    );
+
     LOICOLLECTION_A_NDAPI ll::Expected<std::int32_t> intern(std::string_view name);
 
     LOICOLLECTION_A_NDAPI ll::Expected<void> link(BlockId src, BlockId dst, std::int32_t kind);
@@ -79,5 +87,12 @@ private:
 
     static constexpr int kAcquireTimeoutMs = 5000;
 
+    void markDirty(BlockId id);
+    void markDirtyName(BlockId parent, std::string_view name);
+    void runInvalidation();
+
+    std::unordered_set<BlockId> mDirtyBlocks;
+    std::vector<std::pair<BlockId, std::string>> mDirtyNames;
+    bool mFullInvalidate = false;
     bool mFinished = false;
 };

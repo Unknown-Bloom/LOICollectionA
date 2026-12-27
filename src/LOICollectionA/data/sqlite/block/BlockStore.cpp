@@ -213,6 +213,57 @@ namespace LOICollection::data::detail {
         return DbGuard{std::move(pool), std::move(*conn)};
     }
 
+    // Serializes every write path through the same pool-level write lock.
+    // Inside an active transaction the thread already owns that lock (WriteBatch),
+    // so nested writes just reuse the transaction connection.
+    class WriteLockGuard {
+    public:
+        WriteLockGuard() = default;
+        WriteLockGuard(WriteLockGuard const&) = delete;
+        WriteLockGuard& operator=(WriteLockGuard const&) = delete;
+
+        WriteLockGuard(WriteLockGuard&& other) noexcept
+            : mPool(other.mPool), mOwned(other.mOwned) {
+            other.mOwned = false;
+        }
+
+        WriteLockGuard& operator=(WriteLockGuard&& other) noexcept {
+            if (this != &other) {
+                this->release();
+                mPool = other.mPool;
+                mOwned = other.mOwned;
+                other.mOwned = false;
+            }
+            return *this;
+        }
+
+        ~WriteLockGuard() { this->release(); }
+
+        static ll::Expected<WriteLockGuard> acquire(ConnectionPool& pool) {
+            WriteLockGuard guard;
+            guard.mPool = &pool;
+
+            if (pool.activeTransaction())
+                return guard;
+
+            if (!pool.tryAcquireWrite(5000))
+                return ll::makeStringError("timed out waiting for the database write lock");
+
+            guard.mOwned = true;
+            return guard;
+        }
+
+    private:
+        void release() noexcept {
+            if (mOwned && mPool)
+                mPool->releaseWrite();
+            mOwned = false;
+        }
+
+        ConnectionPool* mPool = nullptr;
+        bool mOwned = false;
+    };
+
     std::string nameKey(BlockId parent, std::string_view name) {
         char buffer[24];
         auto result = std::to_chars(buffer, buffer + sizeof(buffer), parent);
@@ -261,7 +312,7 @@ ll::Expected<void> BlockStore::ensureSchema(SQLiteConnection& conn) {
     {
         conn.database().tryExec("PRAGMA wal_checkpoint(TRUNCATE)");
         
-        auto ic = conn.statements().ensure("integrityCheck", "PRAGMA integrity_check");
+        auto ic = conn.statements().ensure("integrityCheck", "PRAGMA quick_check");
         if (!ic)
             return prepareError("integrityCheck");
 
@@ -278,14 +329,14 @@ ll::Expected<void> BlockStore::ensureSchema(SQLiteConnection& conn) {
         ic->reset();
         
         if (!intact)
-            return ll::makeStringError("database integrity_check failed: corrupt WAL or schema; remove the data directory to rebuild");
+            return ll::makeStringError("database quick_check failed: corrupt WAL or schema; remove the data directory to rebuild");
     }
 
     constexpr std::string_view kTables[] = {
         "CREATE TABLE IF NOT EXISTS dict("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE)",
+        "id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
         "CREATE TABLE IF NOT EXISTS block("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER NOT NULL DEFAULT 0,"
+        "id INTEGER PRIMARY KEY, parent INTEGER NOT NULL DEFAULT 0,"
         "name TEXT NOT NULL, kind INTEGER NOT NULL DEFAULT 0,"
         "state INTEGER NOT NULL DEFAULT 1, payload BLOB,"
         "created INTEGER NOT NULL, updated INTEGER NOT NULL)",
@@ -314,11 +365,11 @@ ll::Expected<void> BlockStore::ensureSchema(SQLiteConnection& conn) {
             "CREATE INDEX IF NOT EXISTS idx_block_parent_kind_live ON block(parent, kind) WHERE state < 8",
             "parent,kind", "state < 8" },
         { "idx_prop_key_ival",
-            "CREATE INDEX IF NOT EXISTS idx_prop_key_ival ON prop(key, ival, block_id)",
-            "key,ival,block_id" },
+            "CREATE INDEX IF NOT EXISTS idx_prop_key_ival ON prop(key, ival, block_id) WHERE type=1",
+            "key,ival,block_id", "type=1" },
         { "idx_prop_key_tval",
-            "CREATE INDEX IF NOT EXISTS idx_prop_key_tval ON prop(key, tval, block_id)",
-            "key,tval,block_id" },
+            "CREATE INDEX IF NOT EXISTS idx_prop_key_tval ON prop(key, tval, block_id) WHERE type=3",
+            "key,tval,block_id", "type=3" },
         { "idx_link_dst_kind",
             "CREATE INDEX IF NOT EXISTS idx_link_dst_kind ON link(dst, kind)",
             "dst,kind" },
@@ -330,7 +381,7 @@ ll::Expected<void> BlockStore::ensureSchema(SQLiteConnection& conn) {
             return sqlError(conn);
     }
 
-    constexpr int kSchemaVersion = 2;
+    constexpr int kSchemaVersion = 3;
 
     constexpr std::string_view kRetiredIndexes[] = {
         "idx_block_parent",
@@ -383,6 +434,10 @@ ll::Expected<void> BlockStore::ensureSchema(SQLiteConnection& conn) {
 
 ll::Expected<std::unique_ptr<BlockStore>> BlockStore::create(std::shared_ptr<ConnectionPool> pool) {
     auto store = std::unique_ptr<BlockStore>(new BlockStore(std::move(pool)));
+    auto lock = WriteLockGuard::acquire(*store->mPool);
+    if (!lock.has_value())
+        return ll::forwardError(lock.error());
+
     auto guard = acquireConnection(store->mPool);
     if (!guard.has_value())
         return ll::forwardError(guard.error());
@@ -395,6 +450,10 @@ ll::Expected<std::unique_ptr<BlockStore>> BlockStore::create(std::shared_ptr<Con
 
 ll::Expected<BlockId> BlockStore::createBlock(
     BlockId parent, std::int32_t kind, std::string_view name, std::string_view payload) {
+    auto lock = WriteLockGuard::acquire(*this->mPool);
+    if (!lock.has_value())
+        return ll::forwardError(lock.error());
+
     auto guard = acquireConnection(this->mPool);
     if (!guard.has_value())
         return ll::forwardError(guard.error());
@@ -455,6 +514,10 @@ ll::Expected<void> BlockStore::implCreateBlock(
 
 ll::Expected<BlockId> BlockStore::upsertRow(
     BlockId parent, std::string_view name, std::string_view payload) {
+    auto lock = WriteLockGuard::acquire(*this->mPool);
+    if (!lock.has_value())
+        return ll::forwardError(lock.error());
+
     auto guard = acquireConnection(this->mPool);
     if (!guard.has_value())
         return ll::forwardError(guard.error());
@@ -681,6 +744,10 @@ ll::Expected<BlockRecord> BlockStore::readBlock(SQLiteConnection& conn, BlockId 
 }
 
 ll::Expected<void> BlockStore::setPayload(BlockId id, std::string_view payload) {
+    auto lock = WriteLockGuard::acquire(*this->mPool);
+    if (!lock.has_value())
+        return ll::forwardError(lock.error());
+
     auto guard = acquireConnection(this->mPool);
     if (!guard.has_value())
         return ll::forwardError(guard.error());
@@ -721,6 +788,10 @@ ll::Expected<void> BlockStore::remove(BlockId id) {
 }
 
 ll::Expected<void> BlockStore::control(BlockId id, BlockLifecycle to) {
+    auto lock = WriteLockGuard::acquire(*this->mPool);
+    if (!lock.has_value())
+        return ll::forwardError(lock.error());
+
     auto guard = acquireConnection(this->mPool);
     if (!guard.has_value())
         return ll::forwardError(guard.error());
@@ -963,6 +1034,10 @@ ll::Expected<void> BlockStore::setProp(BlockId id, PropKey key, std::string_view
 
 ll::Expected<void> BlockStore::setProp(
     BlockId id, PropKey key, PayloadType type, std::int64_t ival, double rval, std::string_view tval) {
+    auto lock = WriteLockGuard::acquire(*this->mPool);
+    if (!lock.has_value())
+        return ll::forwardError(lock.error());
+
     auto guard = acquireConnection(this->mPool);
     if (!guard.has_value())
         return ll::forwardError(guard.error());
@@ -1210,6 +1285,10 @@ ll::Expected<std::vector<BlockId>> BlockStore::queryText(
 }
 
 ll::Expected<void> BlockStore::exec(std::string_view sql) {
+    auto lock = WriteLockGuard::acquire(*this->mPool);
+    if (!lock.has_value())
+        return ll::forwardError(lock.error());
+
     auto guard = acquireConnection(this->mPool);
     if (!guard.has_value())
         return ll::forwardError(guard.error());
@@ -1305,6 +1384,10 @@ ll::Expected<void> BlockStore::withQuery(
 }
 
 ll::Expected<void> BlockStore::link(BlockId src, BlockId dst, std::int32_t kind) {
+    auto lock = WriteLockGuard::acquire(*this->mPool);
+    if (!lock.has_value())
+        return ll::forwardError(lock.error());
+
     auto guard = acquireConnection(this->mPool);
     if (!guard.has_value())
         return ll::forwardError(guard.error());
@@ -1333,6 +1416,10 @@ ll::Expected<void> BlockStore::implLink(SQLiteConnection& conn, BlockId src, Blo
 }
 
 ll::Expected<void> BlockStore::unlink(BlockId src, BlockId dst, std::int32_t kind) {
+    auto lock = WriteLockGuard::acquire(*this->mPool);
+    if (!lock.has_value())
+        return ll::forwardError(lock.error());
+
     auto guard = acquireConnection(this->mPool);
     if (!guard.has_value())
         return ll::forwardError(guard.error());
@@ -1413,6 +1500,35 @@ ll::Expected<std::vector<BlockId>> BlockStore::backlinks(BlockId dst, std::int32
 }
 
 ll::Expected<std::int32_t> BlockStore::intern(std::string_view name) {
+    {
+        auto guard = acquireConnection(this->mPool);
+        if (!guard.has_value())
+            return ll::forwardError(guard.error());
+
+        auto lookup = guard->statements().get("getDictId");
+        if (!lookup)
+            return prepareError("getDictId");
+
+        lookup->reset();
+        lookup->bind(1, std::string(name));
+
+        int rc = lookup->tryExecuteStep();
+        if (rc == SQLITE_ROW) {
+            auto id = lookup->getColumn(0).getInt();
+            lookup->reset();
+            return id;
+        }
+
+        if (rc != SQLITE_DONE)
+            return sqlError(*guard);
+
+        lookup->reset();
+    }
+
+    auto lock = WriteLockGuard::acquire(*this->mPool);
+    if (!lock.has_value())
+        return ll::forwardError(lock.error());
+
     auto guard = acquireConnection(this->mPool);
     if (!guard.has_value())
         return ll::forwardError(guard.error());
@@ -1493,6 +1609,14 @@ bool BlockStore::mayCache() const noexcept {
     return !mPool->activeTransaction();
 }
 
+void BlockStore::invalidate(BlockId id) {
+    mBlockCache.erase(id);
+}
+
+void BlockStore::invalidateName(BlockId parent, std::string_view name) {
+    mNameCache.erase(nameKey(parent, name));
+}
+
 void BlockStore::invalidateAll() {
     mBlockCache.clear();
     mNameCache.clear();
@@ -1523,6 +1647,10 @@ ll::Expected<std::optional<std::string>> BlockStore::metaGet(std::string_view ke
 }
 
 ll::Expected<void> BlockStore::metaSet(std::string_view key, std::string_view value) {
+    auto lock = WriteLockGuard::acquire(*this->mPool);
+    if (!lock.has_value())
+        return ll::forwardError(lock.error());
+
     auto guard = acquireConnection(this->mPool);
     if (!guard.has_value())
         return ll::forwardError(guard.error());
@@ -1543,6 +1671,10 @@ ll::Expected<void> BlockStore::metaSet(std::string_view key, std::string_view va
 }
 
 ll::Expected<void> BlockStore::metaDel(std::string_view key) {
+    auto lock = WriteLockGuard::acquire(*this->mPool);
+    if (!lock.has_value())
+        return ll::forwardError(lock.error());
+
     auto guard = acquireConnection(this->mPool);
     if (!guard.has_value())
         return ll::forwardError(guard.error());
