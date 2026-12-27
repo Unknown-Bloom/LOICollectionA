@@ -191,12 +191,20 @@ struct C_Xxx {
 
 ### 声明一张表
 
-所有表的列集中声明在 `src/LOICollectionA/include/server/Plugins/TableSchema.h`，列名只能增删，不能拼写错：
+所有表的列集中声明在 `src/LOICollectionA/include/server/Plugins/types/<模块>/<模块>Schema.h`（行为事件表位于 `include/server/Plugins/behaviorevent/BehaviorEventSchema.h`），列名只能增删，不能拼写错：
 
 ```cpp
 namespace LOICollection::server::Plugins {
     enum class XxxCol { id, name, time };
     using XxxTable = TypedTable<XxxCol, 1>;   // 第二个参数是 schema 版本号
+}
+
+namespace LOICollection::data {
+    template <>
+    struct TypedColumn<LOICollection::server::Plugins::XxxCol> {
+        // 列数必须与枚举一致；整型→INTEGER，浮点→REAL，Blob→BLOB，其余→TEXT
+        using Types = std::tuple<std::string, std::string, long long>;
+    };
 }
 ```
 
@@ -204,6 +212,8 @@ namespace LOICollection::server::Plugins {
 
 - **新增列只能追加在枚举末尾**，否则会与已落盘的数据错位。
 - 结构变更时递增版本号，`open` 会写入 `schema:<表名>` 元信息；版本号、类型名或列数与存量数据不一致时返回 `BlockError::SchemaMismatch`。
+- 二进制数据（如 NBT）声明为 `Blob`（`std::vector<std::byte>`），直接落 `BLOB` 列，不要转成字符串；不需要筛选的大字段列通过 `TypedIndexPolicy` 关闭索引。
+- 只需追加、按 id 批量读取的日志/事件表，在第三个模板参数指定 `TypedRowMode::Identity`（无 `rowKey`，使用 `append` / `appendMany` / `readByIds`）。
 
 ### BlockRepository
 
@@ -225,7 +235,7 @@ this->mImpl->db = std::move(db.value());
 
 ### TypedTable（推荐）
 
-`get` / `set` 是模板方法，单元格支持 `string`、整型、浮点与 `bool`；列参数既可以是枚举值也可以是字符串字面量（字面量在**编译期**解析成枚举，拼错即报错）：
+`get` / `set` 是模板方法，单元格支持 `string`、整型、浮点、`bool` 与 `Blob`；列参数既可以是枚举值也可以是字符串字面量（字面量在**编译期**解析成枚举，拼错即报错）：
 
 | 方法 | 说明 |
 | --- | --- |
@@ -237,7 +247,10 @@ this->mImpl->db = std::move(db.value());
 | `find(FindMode, conds)` | 按条件查询匹配的 key 列表（`FindMode::And` / `FindMode::Or`） |
 | `findFirst(FindMode, conds)` | 同上，只取第一个 |
 | `findValues<T>(col, FindMode, conds)` | 投影出某列的值列表 |
+| `range(col, low, high)` / `rangeRows(col, low, high)` / `getRows(...)` | 按列范围查询 / 条件查询整行 |
 | `tx()` | 开启批写事务，见下文 |
+
+`TypedRowMode::Identity` 表另外提供 `append` / `appendMany` / `readByIds` / `findIds` / `rangeIds` / `controlRows` / `adoptRecords` / `count`。完整 API 与行模式说明见 [SQLite 层使用教程](./sqlite.md)。
 
 ```cpp
 // 写入
@@ -260,7 +273,7 @@ auto ids = this->mImpl->xxx->find(FindMode::Or, {
 ```
 
 > [!TIP]
-> 需要原子地改动多行时，用 `tx()` 取 `Batch`：`auto batch = table.tx()`，然后 `batch->set/get/has/del`，最后 `commit()` 或 `rollback()`。
+> 需要原子地改动多行时，用 `tx()` 取 `Batch`：`auto batch = table.tx()`，然后 `batch->set/get/has/del`，最后 `commit()` 或 `rollback()`。只追加的记录表用 `appendMany()` 一次写入一批，避免逐条提交与逐条准备 SQL；提交后缓存只定向失效本批涉及的行，不再清空整库缓存。
 
 > [!WARNING]
 > 字符串列名只能写成**字面量**（`"time"`）；运行期得到的 `std::string` 请使用 `parseColumn()`。

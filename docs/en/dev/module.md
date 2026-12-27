@@ -191,12 +191,20 @@ A module persists through `BlockRepository` (the block-storage facade, see [Arch
 
 ### Declaring a table
 
-Every table's columns are declared centrally in `src/LOICollectionA/include/server/Plugins/TableSchema.h`; columns can only be added or removed there, never misspelled at a call site:
+Every table's columns are declared centrally in `src/LOICollectionA/include/server/Plugins/types/<module>/<Module>Schema.h` (the behaviour event table lives in `include/server/Plugins/behaviorevent/BehaviorEventSchema.h`); columns can only be added or removed there, never misspelled at a call site:
 
 ```cpp
 namespace LOICollection::server::Plugins {
     enum class XxxCol { id, name, time };
     using XxxTable = TypedTable<XxxCol, 1>;   // the second parameter is the schema version
+}
+
+namespace LOICollection::data {
+    template <>
+    struct TypedColumn<LOICollection::server::Plugins::XxxCol> {
+        // Must match the enum size; integral→INTEGER, floating→REAL, Blob→BLOB, else→TEXT
+        using Types = std::tuple<std::string, std::string, long long>;
+    };
 }
 ```
 
@@ -204,6 +212,8 @@ namespace LOICollection::server::Plugins {
 
 - **Append new columns at the end of the enum.** Inserting one in the middle shifts every stored column.
 - Bump the version when the layout changes. `open` records a `schema:<table>` fingerprint; a mismatch in version, type name or column count returns `BlockError::SchemaMismatch`.
+- Declare binary data (such as NBT) as `Blob` (`std::vector<std::byte>`), which lands in a `BLOB` column directly—do not encode it as a string; disable indexing for large payload columns that are never filtered via `TypedIndexPolicy`.
+- For append-only log/event tables read by id, pass `TypedRowMode::Identity` as the third template parameter (no `rowKey`; uses `append` / `appendMany` / `readByIds`).
 
 ### BlockRepository
 
@@ -225,7 +235,7 @@ this->mImpl->db = std::move(db.value());
 
 ### TypedTable (Recommended)
 
-`get` / `set` are templates; a cell holds a `string`, an integral, a floating point value or a `bool`. The column argument accepts either an enumerator or a string literal — literals are resolved to enumerators at **compile time**, so a typo fails the build:
+`get` / `set` are templates; a cell holds a `string`, an integral, a floating point value, a `bool` or a `Blob`. The column argument accepts either an enumerator or a string literal — literals are resolved to enumerators at **compile time**, so a typo fails the build:
 
 | Method | Description |
 | --- | --- |
@@ -237,7 +247,10 @@ this->mImpl->db = std::move(db.value());
 | `find(FindMode, conds)` | Query matching keys (`FindMode::And` / `FindMode::Or`) |
 | `findFirst(FindMode, conds)` | Same, returning only the first key |
 | `findValues<T>(col, FindMode, conds)` | Project one column into a list of values |
+| `range(col, low, high)` / `rangeRows(col, low, high)` / `getRows(...)` | Range query / conditional whole-row query |
 | `tx()` | Start a batched write transaction, see below |
+
+`TypedRowMode::Identity` tables additionally provide `append` / `appendMany` / `readByIds` / `findIds` / `rangeIds` / `controlRows` / `adoptRecords` / `count`. See the [SQLite Layer Tutorial](./sqlite.md) for the full API and row-mode details.
 
 ```cpp
 // Write
@@ -260,7 +273,7 @@ auto ids = this->mImpl->xxx->find(FindMode::Or, {
 ```
 
 > [!TIP]
-> To mutate several rows atomically, take a `Batch` from `tx()`: `auto batch = table.tx()`, then `batch->set/get/has/del`, and finally `commit()` or `rollback()`.
+> To mutate several rows atomically, take a `Batch` from `tx()`: `auto batch = table.tx()`, then `batch->set/get/has/del`, and finally `commit()` or `rollback()`. For append-only record tables, write a batch with `appendMany()` at once to avoid per-row commits and statement preparation; after commit only the cache entries touched by the batch are evicted, not the whole database cache.
 
 > [!WARNING]
 > String columns only work as **literals** (`"time"`). For a `std::string` obtained at runtime, use `parseColumn()`.

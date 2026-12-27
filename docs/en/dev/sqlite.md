@@ -1,7 +1,7 @@
 # SQLite Layer Tutorial
 
 > [!NOTE]
-> This article is based on the LOICollectionA 1.18.0 data layer (`src/LOICollectionA/data/sqlite/`). Later versions may differ. The examples follow the project's existing block-storage (BlockStore) and typed-table (TypedTable) conventions and can be dropped straight into module development.
+> This article is based on the LOICollectionA 1.18.1 data layer (`src/LOICollectionA/data/sqlite/`). Later versions may differ. The examples follow the project's existing block-storage (BlockStore) and typed-table (TypedTable) conventions and can be dropped straight into module development. Since 1.18.1 `TypedTable` supports both named rows (Named) and auto-id rows (Identity), and adds a `Blob` column type for storing binary data directly.
 
 The data layer is the foundation of all persistence in LOICollectionA. It adds a **block-storage abstraction** on top of SQLite, then lifts column names to **compile time** with templates, so business code reads and writes in a type-safe way—without hand-writing SQL or worrying about schema drift.
 
@@ -18,7 +18,7 @@ LOICollectionA's answer:
 
 - A **block model** that splits data into addressable "blocks", decoupling schema from business data.
 - `TypedTable<E, Version>` turns "columns" into an enum; column names are resolved at **compile time**, so a typo is a compile error.
-- Cells are uniformly encoded/decoded (`CellCodec`); `string` / integer / floating / `bool` map automatically to SQLite affinity.
+- Cells are uniformly encoded/decoded (`CellCodec` / `Payload`); `string` / integer / floating / `bool` map automatically to SQLite affinity, and binary data goes straight to `BLOB` via `Blob`;
 - Everything returns `ll::Expected<T>`, composed with `and_then` / `transform` / `or_else`; no exceptions.
 
 ## 2. Layered structure
@@ -36,11 +36,11 @@ ConnectionPool               # SQLite connection pool (WAL mode)
 
 | Layer | Location | Responsibility |
 | --- | --- | --- |
-| `ConnectionPool` | `data/sqlite/connection/` | SQLite connection management: `journal_mode=WAL` + `synchronous=NORMAL` + `temp_store=MEMORY` + `cache_size=8096` + `busy_timeout=5000`; connections open with `SQLITE_DBCONFIG_DEFENSIVE` and `trusted_schema` off, and read-only connections still get the common pragmas (but not WAL) |
-| `BlockStore` | `data/sqlite/block/` | Splits data into addressable "blocks", reads/writes by key; five system tables: `dict` / `block` / `prop` / `link` / `meta` |
-| `WriteBatch` | same | Flushes a batch of changes atomically in one `commit()`; `rollback()` on failure |
+| `ConnectionPool` | `data/sqlite/connection/` | SQLite connection management: `journal_mode=WAL` + `synchronous=NORMAL` + `temp_store=MEMORY` + `busy_timeout=5000` + `page_size=8192` + `cache_size=-65536` (64 MiB) + `mmap_size=268435456` (256 MiB) + `wal_autocheckpoint=2000`; connections open with `SQLITE_DBCONFIG_DEFENSIVE` and `trusted_schema` off, and read-only connections still get the common pragmas (but not WAL) |
+| `BlockStore` | `data/sqlite/block/` | Splits data into addressable "blocks", reads/writes by key; five system tables: `dict` / `block` / `prop` / `link` / `meta`; every single-row write path shares one pool-level write lock with `WriteBatch` |
+| `WriteBatch` | same | Flushes a batch of changes atomically in one `commit()`; `rollback()` on failure; tracks dirty blocks/names and invalidates cache entries selectively |
 | `BlockRepository` | same | Public surface is only: `open` / `fromStore` / `store()` / `metaGet\|Set\|Del` / `exec` |
-| `TypedTable` | same | Lifts columns to compile time; `open` writes `version + type name + column count + index mask` to `schema:<table>` and returns `SchemaMismatch` on disagreement |
+| `TypedTable` | same | Lifts columns to compile time; supports `Named` / `Identity` row modes and `Blob` columns; `open` writes `version + type name + column count + index mask` to `schema:<table>` and returns `SchemaMismatch` on disagreement |
 
 Business code **should only touch `TypedTable`** (rare cases touch `BlockRepository` directly).
 
@@ -59,7 +59,7 @@ Business code **should only touch `TypedTable`** (rare cases touch `BlockReposit
 Each logical "row" of a `TypedTable` is a child block named by its `rowKey` (usually a player uuid or name). A cell may live in `block.payload` or be mirrored into the **side table** `col_<rootId>` for SQL queries. The side table is maintained automatically—you never deal with it directly.
 
 > [!TIP]
-> `block.payload` is the block's raw value (any JSON-ish cell set); the side table is an extra mirror it builds for queryable columns. Reads of indexed columns hit the side table; reads of non-indexed columns fall back to payload—the switch is automatic.
+> `block.payload` is the block's binary cell collection (`PayloadWriter`-encoded, indexed by `PropKey`, with field types Null / Int / Double / Text / Blob); the side table is an extra mirror it builds for queryable columns. Reads of indexed columns hit the side table; reads of non-indexed columns fall back to payload—the switch is automatic.
 
 ### 3.2 Columns are an enum
 
@@ -84,7 +84,11 @@ A column's physical affinity is derived from `TypedColumn<E>::Types` (a `std::tu
 | Integral (`int` / `long long` / …) | `INTEGER` |
 | Floating (`double` / `float`) | `REAL` |
 | `bool` | `INTEGER` (`1` / `0`) |
+| `Blob` (`std::vector<std::byte>`) | `BLOB` |
 | Everything else (`std::string`, custom types via `CellCodec`) | `TEXT` |
+
+> [!TIP]
+> Use `Blob` for binary data (e.g. NBT, compressed byte streams) so it lands in a `BLOB` column directly—do not encode it as a string or Base64 into `TEXT`. `Blob` columns are mirrored into the side table as well; whether they get an index is controlled by `TypedIndexPolicy`, and binary columns usually should not be indexed.
 
 ```cpp
 enum class XxxCol { id, name, time };
@@ -109,13 +113,37 @@ namespace LOICollection::data {
 
 The version number is your manual upgrade knob: when the structure changes, bump it; `open` safely rebuilds the mirror instead of reading corrupt data.
 
+### 3.5 Row modes: Named and Identity
+
+The third template parameter of `TypedTable` selects the row mode and defaults to `TypedRowMode::Named`:
+
+| Mode | Row identity | Use case | Main entry points |
+| --- | --- | --- | --- |
+| `Named` | `rowKey` string (player uuid, name, etc.) | One current state per key | `get` / `set` / `del` / `find` / `tx` |
+| `Identity` | Auto-increment `BlockId` | Append-only logs and event streams read by id | `append` / `appendMany` / `readByIds` |
+
+`Identity` mode has no `rowKey` and does not expose the named-row `get` / `set` / `del` APIs. Its surface:
+
+| Method | Description |
+| --- | --- |
+| `append(Row)` | Append one record, returning its `BlockId` |
+| `appendMany(span<const Row>)` | Append in bulk, returning a list of `BlockId` (fixed-shape multi-row `INSERT`, see section 11) |
+| `readByIds(span<const BlockId>)` | Read records in bulk as `Record{id, Row}` |
+| `findIds(mode, conds, limit=0)` | Query matching record ids |
+| `rangeIds(col, low, high, limit=0)` | Query record ids by column range |
+| `controlRows(ids, lifecycle)` | Change record state in bulk (e.g. soft delete) |
+| `adoptRecords(ids, span<const Row>)` | Overwrite existing records with new row contents |
+| `count()` | Total number of records |
+
+`Row` shares the same enums, affinities and `Blob` columns as named rows; only addressing differs. The `BehaviorEvent` event log is `TypedTable<BehaviorEventCol, 1, TypedRowMode::Identity>`.
+
 ## 4. Layered API reference
 
 ### 4.1 ConnectionPool (internal)
 
-Not used directly by business code. Each database is opened in `WAL` mode with `busy_timeout=5s` so concurrent writes wait instead of failing immediately. Database files live at `plugins/LOICollectionA/data/*.db`.
+Not used directly by business code. Each database is opened in `WAL` mode with the default pragmas `page_size=8192`, `cache_size=-65536`, `mmap_size=268435456`, `wal_autocheckpoint=2000`, `synchronous=NORMAL`, `temp_store=MEMORY` and `busy_timeout=5000`; `busy_timeout=5s` makes concurrent writes wait instead of failing immediately. Database files live at `plugins/LOICollectionA/data/*.db`.
 
-Prepared statements are cached per connection by name (up to 1024 entries): a name is never silently taken over by different SQL—when the SQL doesn't match, `ensure()` returns null and the caller reports a prepare failure. When adding dynamic SQL internally, give each distinct SQL text its own name.
+Prepared statements are cached per connection by name (up to 1024 entries): a name is never silently taken over by different SQL—when the SQL doesn't match, `ensure()` returns null and the caller reports a prepare failure. When adding dynamic SQL internally, give each distinct SQL text its own name. To avoid filling the cache, bulk and query paths use **fixed-shape** SQL (a fixed number of placeholders) rather than generating new SQL per batch size.
 
 ### 4.2 BlockRepository (facade)
 
@@ -168,12 +196,16 @@ if (!ok) { tx.rollback(); /* ... */ }
 | Method | Description |
 | --- | --- |
 | `begin(store)` | Begin a transaction, return `unique_ptr<WriteBatch>` |
-| `exec(sql)` / `execCells(key, sql, params)` | Run SQL (with / without parameters) |
+| `exec(sql)` / `execCells(key, sql, params)` | Run SQL (with / without parameters); may touch arbitrary blocks, so commit invalidates the whole cache |
+| `execCellsUntracked(key, sql, params)` | Write rows outside the block/name caches (e.g. a `TypedTable` side table) without invalidating the block cache |
 | `upsertRow(parent, name, payload={})` | Write a row, return `BlockId` |
-| `append(parent, kind, name, payload)` | Append a child block, return `BlockId` |
+| `append(parent, kind, name, payload)` / `appendMany(...)` | Append a child block / append child blocks in bulk, returning `BlockId`(s) |
+| `appendRecordRows(parent, count)` | Pre-allocate record rows for an `Identity` table, returning a list of `BlockId` |
+| `setPayload(id, payload)` | Overwrite a block's payload |
 | `setProp(id, key, ...)` | Set a node attribute (three overloads: int / double / text) |
 | `control(id, lifecycle)` | Change node state (e.g. `Deleted` soft delete) |
-| `commit()` / `rollback()` | Commit (returns `Expected<bool>`) / rollback; either one finishes the batch |
+| `intern(name)` / `link(src, dst, kind)` / `unlink(src, dst, kind)` | Dictionary interning and block links |
+| `commit()` / `rollback()` | Commit (returns `Expected<bool>`) / rollback; either finishes the batch and evicts the cache entries touched by this batch |
 
 > [!WARNING]
 > `WriteBatch` is **non-copyable and non-movable**. It owns a `StorageTransaction` and may only be used as a `unique_ptr` within a scope. Business code usually does not create it directly—`TypedTable::tx()` already wraps it in a `Batch`.
@@ -206,9 +238,13 @@ XxxTable t = std::move(table.value());
 | `find(FindMode, conds)` | Query matching rowKeys (`FindMode::And` / `FindMode::Or`) |
 | `findFirst(FindMode, conds)` | Same, but take only the first |
 | `findValues<T>(col, FindMode, conds)` | Project a single column's values |
+| `range(col, low, high)` / `rangeRows(col, low, high)` | Query rowKeys / whole rows by column range |
+| `getRows(FindMode, conds)` | Conditional query returning whole rows at once |
 | `tx()` | Begin a batched write transaction, return `Batch` |
 | `parseColumn(s)` | Resolve a runtime string to an enum column (static) |
 | `clearTypedTable(repo, name)` | Clear all rows of a table (free function) |
+
+`Identity` mode also provides `append` / `appendMany` / `readByIds` / `findIds` / `rangeIds` / `controlRows` / `adoptRecords` / `count`; see section 3.5. Besides `string`, integral, floating and `bool`, cells also accept `Blob` (`std::vector<std::byte>`), mapping to SQLite `BLOB`.
 
 ### 4.5 TimeFold (time-window aggregation)
 
@@ -254,6 +290,18 @@ namespace LOICollection::data {
 namespace LOICollection::server::Plugins {
     // The second template parameter is the schema version; bump it on structural change
     using XxxTable = TypedTable<XxxCol, 1>;
+    // Append-only record table without rowKey (logs / event streams): add the third template parameter
+    // using XxxLogTable = TypedTable<XxxCol, 1, LOICollection::data::TypedRowMode::Identity>;
+}
+```
+
+For a binary column, write the type as `Blob` (the alias is provided by `#include "LOICollectionA/data/sqlite/block/TypedTable.h"`):
+
+```cpp
+namespace LOICollection::data {
+    template <> struct TypedColumn<XxxCol> {
+        using Types = std::tuple<std::string, std::string, long long, Blob>;
+    };
 }
 ```
 
@@ -347,7 +395,7 @@ if (!ok) {
 
 Databases open in `WAL` mode: `busy_timeout=5s` makes writes **wait** under lock contention instead of failing immediately; readers and writers don't block each other (reads are not blocked by writes). Normal read/write needs no locking—just call as usual.
 
-On top of that, the connection pool adds a second layer of write serialization at the pool level (`tryAcquireWrite`, 5s timeout by default): **only one writer exists for the whole database at any moment**. When several threads call `WriteBatch::begin()` at once, only one takes the write lock and the others wait up to 5s, rather than each grabbing a connection and racing for the write lock until one of them drops with `SQLITE_BUSY` (`database is locked`). Read connections (`acquire()`) use a separate lock and stay concurrent. In short: `WAL + busy_timeout` copes with a single connection's writes being blocked by another connection, while write serialization prevents multiple write transactions from occupying separate connections and mutually excluding each other—together, concurrent writes no longer lose transactions.
+On top of that, the connection pool provides **unified write serialization** (`tryAcquireWrite`, 5s timeout by default): **only one writer exists for the whole database at any moment**. This is not limited to `WriteBatch::begin()`: every single-row write path on `BlockStore` (`createBlock` / `upsertRow` / `setPayload` / `control` / `setProp` / `link` / `unlink` / `metaSet` / `metaDel` / `exec`) takes the same write lock first. When several threads write at once, only one gets the lock and the rest wait up to 5s; a timeout returns `BlockError: timed out waiting for the database write lock`, rather than each grabbing a connection and racing for the SQLite write lock until one drops with `SQLITE_BUSY`. Writes inside a transaction reuse the write lock and connection the thread already holds, never requesting them twice. Read connections (`acquire()`) use a separate lock and stay concurrent. In short: `WAL + busy_timeout` copes with a single connection's writes being blocked by another connection, while the unified write lock prevents multiple write paths from occupying separate connections and mutually excluding each other—together, concurrent writes no longer lose transactions.
 
 ### 9.2 DDL, autocommit, and which connection a transaction owns
 
@@ -381,9 +429,9 @@ repo->exec("DROP TABLE IF EXISTS t");   // second connection → hits the write 
 >
 > `repo->exec("VACUUM;")` (reclaiming space in `unregistry`) must be called while no transaction is open on that repository.
 
-### 9.3 Prefer tx() over per-cell writes
+### 9.3 Prefer tx() and bulk APIs
 
-Each `set` carries its own transaction commit. When changing many columns/rows at once, merge them into one commit with `tx()`—it guarantees atomicity and cuts I/O significantly.
+Each `set` carries its own transaction commit. When changing many columns/rows at once, merge them into one commit with `tx()`—it guarantees atomicity and cuts I/O significantly. For append-only data such as logs and events, `Identity` mode should use `appendMany()` directly: inside one transaction it runs a fixed-shape multi-row `INSERT` (with `RETURNING id` on SQLite ≥ 3.35, falling back to row-by-row on older versions), saving a large amount of statement preparation and commit overhead compared with calling `append()` in a loop. On the read side use `readByIds()` / `forEachRecordByIds()`; the underlying `IN` query is chunked with a fixed 500 placeholders (short tails repeat the last id), so it never prepares a new statement for each caller-supplied id count.
 
 ### 9.4 Nested transactions (SAVEPOINT)
 
@@ -414,7 +462,7 @@ Key points:
 - `mayCache()` is `false` while the **current thread holds an active transaction**. So a read inside a transaction goes through the transaction's own connection (it sees the transaction's own uncommitted writes) but does **not** back-fill the process cache.
 - After the transaction **commits**, the thread no longer holds a transaction, and subsequent reads populate the cache normally (the data is now a persisted snapshot).
 - After the transaction **rolls back**, the uncommitted writes were **never in the cache** to begin with, so no ghost rows can linger.
-- Write paths likewise only touch committed state: after a `WriteBatch` `commit()` / `rollback()` succeeds, and after `exec()` succeeds, both `mBlockCache` and `mNameCache` are cleared. A committed batch—or a table you changed through `exec`—therefore leaves no stale entries, and later reads refill the current values.
+- Write paths likewise only touch committed state: a `WriteBatch` records the block ids and `(parent, name)` mappings changed by the batch, and after `commit()` or `rollback()` succeeds it **selectively evicts** only those entries (`BlockStore::invalidate(id)` / `invalidateName(parent, name)`), while untouched cache entries keep hitting. Only raw SQL such as `exec()` / `execCells()`—where the affected range cannot be inferred—invalidates the whole `mBlockCache` / `mNameCache`; `execCellsUntracked()` is for rows outside the block cache (such as side tables) and therefore leaves the block cache intact.
 
 > [!IMPORTANT]
 > The cost: the thread holding a write transaction gets no cache acceleration for the duration of that transaction (every read goes straight to the database). This trades a little performance for the guarantee that the process cache never contains uncommitted data. If your code reads the same row repeatedly inside a transaction, move that read out of the transaction, or accept the miss.
@@ -440,11 +488,14 @@ The data layer uses no exceptions (build option `set_exceptions("none")`); every
 
 ## 11. Performance and best practices
 
-- **Batch writes with `tx()`**: avoid one transaction commit per row/column; each successful commit clears the process cache, so a commit-per-row loop throws the cache away on every write—most visible when writes far outnumber reads.
+- **Batch writes with `tx()` / `appendMany()`**: avoid one transaction commit per row/column; bulk APIs use fixed-shape multi-row SQL and fixed-chunk `IN` queries, so they do not repeatedly prepare new statements as the batch size varies.
+- **Commit performs selective cache invalidation**: `WriteBatch` evicts only the blocks and name mappings changed by the batch; untouched entries keep hitting. Only raw `exec()` / `execCells()` invalidate everything. Do not call `invalidateAll()` liberally "to be safe".
 - **Declare numeric fields as `long long` / `double`**: they become `INTEGER`/`REAL`, smaller, comparable, and indexable—unlike `TEXT`.
-- **Keep queried columns indexable**: all columns are indexed by default; columns used only in `find` get indexed and cached automatically—no manual work.
+- **Declare binary fields as `Blob`**: they land in `BLOB` directly, avoiding Base64/hex expansion and extra encoding work. Enable indexes only for columns that need filtering (`TypedIndexPolicy`); do not index large payload columns. BehaviorEvent already stores block/entity restoration data as `BinaryNBT` in the `block` / `entity` columns and deserializes it directly during rollback instead of going through SNBT text.
+- **Keep queried columns indexable**: `TypedIndexPolicy` indexes every column by default; columns used only in `find` get indexed and cached automatically—no manual work.
 - **Use a stable rowKey** (player uuid / xuid); don't use a mutable name as the primary key.
-- **Don't `list()` + `get` in a hot path**: to filter by condition, use `find` / `findValues` and let SQL do the work on the side table.
+- **Don't `list()` + `get` in a hot path**: to filter by condition, use `find` / `findValues` / `getRows` and let SQL do the work on the side table; to fetch a batch of records by id, use `readByIds()`.
+- **The connection pool already ships tuned pragmas**: `page_size=8192`, `cache_size=-65536` (64 MiB), `mmap_size=268435456` (256 MiB), `wal_autocheckpoint=2000`. Do not override them in business code. Startup integrity checking uses the lighter `PRAGMA quick_check`; indexes are partial indexes matching specific `type` values, and `dict` / `block` no longer use `AUTOINCREMENT`.
 - **Vacuum periodically**: under WAL, space isn't reclaimed automatically; `repo->exec("VACUUM;")` once in `unregistry` suffices (it cannot run inside a transaction, so no transaction may be open on that repository).
 
 ## 12. Common error codes
@@ -471,6 +522,8 @@ Besides the `BlockError` codes above, some validation failures come back as plai
 | `block payload exceeds the maximum size` | The payload exceeds SQLite's per-column limit (`INT_MAX` bytes); the block write is rejected |
 | `write batch already finished` | `commit` / `rollback` called twice on one `WriteBatch`, or writing after it finished |
 | `savepoint is no longer owned by an open transaction` | The nested batch's outer transaction has ended (see 9.4) |
+| `timed out waiting for the database write lock` | Failed to acquire the unified pool-level write lock within 5s (see 9.1), usually because a write transaction on the same database is held too long or concurrency is too high |
+| `database quick_check failed: corrupt WAL or schema; remove the data directory to rebuild` | Startup `PRAGMA quick_check` did not pass |
 
 ## 13. Complete example (a module)
 

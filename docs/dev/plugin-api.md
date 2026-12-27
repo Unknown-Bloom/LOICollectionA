@@ -218,7 +218,7 @@ if (!result && result.error().code() == WalletPlugin::makeErrorCode(WalletPlugin
 
 头文件：`LOICollectionA/include/server/Plugins/behaviorevent/BehaviorEventPlugin.h` 与 `.../BehaviorEventLog.h`
 
-`BehaviorEventPlugin` 负责采集与查询，`BehaviorEventLog` 是与块存储直接打交道的**数据访问层**。
+`BehaviorEventPlugin` 负责采集与查询，`BehaviorEventLog` 是基于强类型表（`TypedRowMode::Identity`）的**数据访问层**。事件日志不再把方块/实体恢复数据存为 SNBT 文本，而是把 `BinaryNBT` 直接写入表的 `block` / `entity` 两个 `Blob` 列；旧版本写入的文本字段仍可读取，并在回溯时自动回退到 SNBT 解析。
 
 ### BehaviorEventPlugin
 
@@ -231,10 +231,18 @@ if (!result && result.error().code() == WalletPlugin::makeErrorCode(WalletPlugin
 | `getEvents(conditions, filter = {}, limit = -1)` | 按条件与自定义过滤器查询 |
 | `getEventsByPosition(dimension, filter(x,y,z), limit = -1)` | 按坐标范围查询 |
 | `filter(const std::vector<std::string>& ids)` | 过滤出仍存在的事件 id，并按事件顺序返回 |
-| `write(const BehaviorEventPlugin::Event&)` | 写入一个事件，返回其 id |
-| `back(const std::vector<std::string>& ids)` | 批量回溯指定事件（按事件顺序归并最终状态，按子区块分批写入区块并发包，批间让出 tick；事件数超过 `SingleBacktrackingQuantity` 时拒绝） |
+| `write(const BehaviorEventPlugin::Event&)` | 写入一个事件，返回其 id；恢复数据来自事件上的 `binaryFields`（`event_operable` / `event_operable_entity` 的二进制 NBT） |
+| `back(const std::vector<std::string>& ids)` | 批量回溯指定事件（按事件顺序归并最终状态，按子区块分批写入区块并发包，批间让出 tick；事件数超过 `SingleBacktrackingQuantity` 时拒绝；优先反序列化二进制 NBT，日志输出微秒级耗时，格式为 `{:.3f}ms`） |
 | `clean(int hours)` | 清理早于指定小时数的事件 |
 | `setExecutor(const ll::coro::Executor&)` | 设置异步执行器 |
+
+`BehaviorEventPlugin::Event` 的恢复相关字段：
+
+```cpp
+std::vector<std::pair<std::string, std::string>> extendedFields; // 普通文本扩展字段
+// 预序列化的二进制 NBT（键为 "event_operable" / "event_operable_entity"）
+std::vector<std::pair<std::string, std::vector<std::byte>>> binaryFields;
+```
 
 ### BehaviorEventLog 数据访问 API
 
@@ -256,23 +264,38 @@ struct OrderedRow {
 struct PreparedEvent {
     std::string name;      // 事件名，如 "onPlayerChat"
     std::string type;      // 事件类型
-    std::int64_t timestamp = 0;
+    std::optional<std::int64_t> timestamp; // 缺省时由写入路径填充当前时间
     std::int64_t order = 0; // 严格递增事件顺序号，0 表示未设置（读取时按时间戳与 id 回退排序）
     std::int64_t actor = 0;
     std::int64_t posX = 0;
     std::int64_t posY = 0;
     std::int64_t posZ = 0;
     std::int64_t dimension = 0;
-    std::vector<std::pair<std::string, std::string>> fields; // 自定义字段
+    std::vector<std::pair<std::string, std::string>> fields;               // 自定义文本字段
+    std::vector<std::pair<std::string, std::vector<std::byte>>> binaryFields; // 二进制 NBT 字段
+};
+
+// 回溯/回填直接消费的结构化记录，避免字符串 map 与 SNBT 解析
+struct Record {
+    BlockId id = 0;
+    std::int64_t order = 0;
+    std::int64_t timestamp = 0;
+    int posX = 0, posY = 0, posZ = 0;
+    int dimension = 0;
+    std::optional<std::string> blockSnbt;
+    std::optional<std::string> entitySnbt;
+    std::optional<std::vector<std::byte>> blockNbt;
+    std::optional<std::vector<std::byte>> entityNbt;
 };
 ```
 
 | 方法 | 说明 |
 | --- | --- |
 | `append(const PreparedEvent&)` | 写入单个事件，返回 `BlockId` |
-| `appendMany(std::span<const PreparedEvent>)` | 批量写入，返回 `BlockId` 列表 |
-| `read(BlockId)` / `read(std::span<const BlockId>)` | 读取单个 / 批量事件为 `Row` / `Rows` |
+| `appendMany(std::span<const PreparedEvent>)` | 批量写入，返回 `BlockId` 列表（单事务、固定形状多行 `INSERT`） |
+| `read(BlockId)` / `read(std::span<const BlockId>)` | 读取单个 / 批量事件为 `Row` / `Rows`（二进制字段转回 SNBT 文本，保持旧接口兼容） |
 | `readOrdered(std::span<const BlockId>)` | 批量读取并按事件顺序（`event_order`，旧数据回退 `timestamp + id`）升序返回 `OrderedRow` |
+| `readRecords(std::span<const BlockId>)` | 批量读取结构化 `Record`：优先返回 `blockNbt` / `entityNbt` 原始字节，旧文本记录回退到 `blockSnbt` / `entitySnbt`；按 `order, timestamp, id` 排序 |
 | `all(size_t limit = 0)` | 全部事件 id（`0` 表示不限） |
 | `count()` | 事件总数 |
 | `byTimeRange(from, to, limit = 0)` | 按时间区间查询 |

@@ -163,11 +163,11 @@ ConnectionPool               # SQLite connection pool (WAL mode)
 
 | Level | Location | Responsibility |
 | --- | --- | --- |
-| `ConnectionPool` | `data/sqlite/connection/` | SQLite connection management: `WAL` + `synchronous=NORMAL` + `busy_timeout=5s` |
-| `BlockStore` | `data/sqlite/block/` | Splits data into addressable blocks with incremental key-based access over five system tables: `dict` / `block` / `prop` / `link` / `meta` |
-| `WriteBatch` | same | Flushes a batch of changes atomically in one `commit()`, `rollback()` on failure |
+| `ConnectionPool` | `data/sqlite/connection/` | SQLite connection management: `WAL` + `synchronous=NORMAL` + `busy_timeout=5s` + `page_size=8192` + `cache_size=-65536` (64 MiB) + `mmap_size=268435456` (256 MiB) + `wal_autocheckpoint=2000` |
+| `BlockStore` | `data/sqlite/block/` | Splits data into addressable blocks with incremental key-based access over five system tables: `dict` / `block` / `prop` / `link` / `meta`; single-row writes share one pool-level write lock with transactions |
+| `WriteBatch` | same | Flushes a batch of changes atomically in one `commit()`, `rollback()` on failure; selectively evicts only the cache entries touched by the batch after commit/rollback |
 | `BlockRepository` | same | Public surface is only: `open` / `fromStore` / `store()` / `metaGet\|Set\|Del` / `exec` |
-| `TypedTable` | same | Lifts columns to compile time (declared as an `enum class`); `open` writes `version + type name + column count + index mask` to `schema:<table>` and returns `SchemaMismatch` on disagreement |
+| `TypedTable` | same | Lifts columns to compile time (declared as an `enum class`); supports `Named` / `Identity` row modes and `Blob` binary columns; `open` writes `version + type name + column count + index mask` to `schema:<table>` and returns `SchemaMismatch` on disagreement |
 
 Every method returns `ll::Expected<T>` so errors compose via `and_then` / `transform` / `or_else`; no exceptions are used. See the "Data Layer" section of the [Module Development Guide](./module.md) for usage, and the complete [SQLite Layer Tutorial](./sqlite.md).
 
@@ -175,7 +175,7 @@ Every method returns `ll::Expected<T>` so errors compose via `and_then` / `trans
 > The full data-layer API, schema definition, conditional queries, transactions, and error-code reference are in the [SQLite Layer Tutorial](./sqlite.md).
 
 > [!WARNING]
-> Data-layer constraint: **a few statements such as `VACUUM` cannot run inside a transaction** and must go through `BlockRepository::exec()` (autocommit), while `CREATE` / `DROP TABLE` / `CREATE INDEX` are transactional in SQLite and are safe to place in the same `WriteBatch` as your DML. **Never call `repo->exec()` while a transaction is open**—it takes a second connection and collides with the write lock your transaction holds. Reads inside a transaction reuse the transaction's own connection and never request another one. See section 9 of the tutorial.
+> Data-layer constraint: **a few statements such as `VACUUM` cannot run inside a transaction** and must go through `BlockRepository::exec()` (autocommit), while `CREATE` / `DROP TABLE` / `CREATE INDEX` are transactional in SQLite and are safe to place in the same `WriteBatch` as your DML. **Never call `repo->exec()` while a transaction is open**—it takes a second connection and collides with the write lock your transaction holds. Reads inside a transaction reuse the transaction's own connection and never request another one. In addition, all single-row write paths (`createBlock` / `upsertRow` / `setProp` / `link` / `exec`, etc.) share one pool-level write lock with `WriteBatch`: only one writer exists per database at a time, and waiting 5s times out with `timed out waiting for the database write lock`. See section 9 of the tutorial.
 
 ### Database Files
 
@@ -188,7 +188,7 @@ Every method returns `ll::Expected<T>` so errors compose via `and_then` / `trans
 | `data/market.db` | Market | market / store / wanted / auction / quotes |
 | `data/statistics.db` | Statistics | player statistics |
 | `data/tpa.db` | Tpa | teleport requests |
-| `data/behaviorevent.db` | BehaviorEvent | behavior event logs |
+| `data/behaviorevent.db` | BehaviorEvent | behavior event logs (`Identity`-mode typed table; block and entity restoration data is stored as binary NBT in the `block` / `entity` `Blob` columns, while legacy text rows remain readable) |
 
 `Config`, `Notice` (`notice.json`) and `Cdk` (`cdk.json`) do not use block storage; they still use `JsonStorage` and can be edited directly.
 

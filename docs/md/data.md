@@ -332,7 +332,7 @@
 | `market.db` | Market（市场、商店、求购、拍卖、报价） |
 | `statistics.db` | Statistics（玩家统计） |
 | `tpa.db` | Tpa（传送请求） |
-| `behaviorevent.db` | BehaviorEvent（行为事件日志） |
+| `behaviorevent.db` | BehaviorEvent（行为事件日志；恢复数据以二进制 NBT 存储） |
 
 > [!WARNING]
 > 1.17.0 把数据层换成了块存储，插件**不会**在启动时重放旧数据。需要保留旧数据时，请手动运行 `scripts/migrate/migrate_block.py`；升级前请先备份 `plugins/LOICollectionA/data` 目录，完整步骤见 [数据迁移](../course/migrate.md)。

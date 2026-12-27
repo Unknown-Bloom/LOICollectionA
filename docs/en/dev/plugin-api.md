@@ -218,7 +218,7 @@ Header: `LOICollectionA/include/server/Plugins/market/MarketPlugin.h`
 
 Headers: `LOICollectionA/include/server/Plugins/behaviorevent/BehaviorEventPlugin.h` and `.../BehaviorEventLog.h`
 
-`BehaviorEventPlugin` handles collection and querying, while `BehaviorEventLog` is the **data-access layer** that talks to block storage directly.
+`BehaviorEventPlugin` handles collection and querying, while `BehaviorEventLog` is the **data-access layer** built on a typed table (`TypedRowMode::Identity`). The event log no longer stores block/entity restoration data as SNBT text: it writes `BinaryNBT` directly into the table's `block` / `entity` `Blob` columns. Text written by older versions remains readable and automatically falls back to SNBT parsing during rollback.
 
 ### BehaviorEventPlugin
 
@@ -231,10 +231,18 @@ Headers: `LOICollectionA/include/server/Plugins/behaviorevent/BehaviorEventPlugi
 | `getEvents(conditions, filter = {}, limit = -1)` | Queries by conditions and a custom filter |
 | `getEventsByPosition(dimension, filter(x,y,z), limit = -1)` | Queries by coordinate range |
 | `filter(const std::vector<std::string>& ids)` | Narrows to event ids that still exist, ordered by event order |
-| `write(const BehaviorEventPlugin::Event&)` | Writes an event and returns its id |
-| `back(const std::vector<std::string>& ids)` | Rolls back the given events in bulk (merges final state in event order, restores blocks and sends one packet per affected subchunk in subchunk-aligned batches, yielding a tick between batches; rejects requests above `SingleBacktrackingQuantity`) |
+| `write(const BehaviorEventPlugin::Event&)` | Writes an event and returns its id; restoration data comes from the event's `binaryFields` (binary NBT under `event_operable` / `event_operable_entity`) |
+| `back(const std::vector<std::string>& ids)` | Rolls back the given events in bulk (merges final state in event order, restores blocks and sends one packet per affected subchunk in subchunk-aligned batches, yielding a tick between batches; rejects requests above `SingleBacktrackingQuantity`; deserializes binary NBT first and logs timings at microsecond precision formatted as `{:.3f}ms`) |
 | `clean(int hours)` | Cleans up events older than the given number of hours |
 | `setExecutor(const ll::coro::Executor&)` | Sets the asynchronous executor |
+
+Restoration-related fields of `BehaviorEventPlugin::Event`:
+
+```cpp
+std::vector<std::pair<std::string, std::string>> extendedFields; // plain text extension fields
+// Pre-serialized binary NBT (keys "event_operable" / "event_operable_entity")
+std::vector<std::pair<std::string, std::vector<std::byte>>> binaryFields;
+```
 
 ### BehaviorEventLog data-access API
 
@@ -256,23 +264,38 @@ struct OrderedRow {
 struct PreparedEvent {
     std::string name;      // event name, e.g. "onPlayerChat"
     std::string type;      // event type
-    std::int64_t timestamp = 0;
+    std::optional<std::int64_t> timestamp; // filled with the current time by the write path when absent
     std::int64_t order = 0; // strictly increasing event order, 0 means unset (reads fall back to timestamp + id)
     std::int64_t actor = 0;
     std::int64_t posX = 0;
     std::int64_t posY = 0;
     std::int64_t posZ = 0;
     std::int64_t dimension = 0;
-    std::vector<std::pair<std::string, std::string>> fields; // custom fields
+    std::vector<std::pair<std::string, std::string>> fields;               // custom text fields
+    std::vector<std::pair<std::string, std::vector<std::byte>>> binaryFields; // binary NBT fields
+};
+
+// Structured record consumed directly by rollback, avoiding string maps and SNBT parsing
+struct Record {
+    BlockId id = 0;
+    std::int64_t order = 0;
+    std::int64_t timestamp = 0;
+    int posX = 0, posY = 0, posZ = 0;
+    int dimension = 0;
+    std::optional<std::string> blockSnbt;
+    std::optional<std::string> entitySnbt;
+    std::optional<std::vector<std::byte>> blockNbt;
+    std::optional<std::vector<std::byte>> entityNbt;
 };
 ```
 
 | Method | Description |
 | --- | --- |
 | `append(const PreparedEvent&)` | Writes one event, returning a `BlockId` |
-| `appendMany(std::span<const PreparedEvent>)` | Writes in bulk, returning a list of `BlockId` |
-| `read(BlockId)` / `read(std::span<const BlockId>)` | Reads one / many events as `Row` / `Rows` |
+| `appendMany(std::span<const PreparedEvent>)` | Writes in bulk, returning a list of `BlockId` (single transaction, fixed-shape multi-row `INSERT`) |
+| `read(BlockId)` / `read(std::span<const BlockId>)` | Reads one / many events as `Row` / `Rows` (binary fields converted back to SNBT text for compatibility with the old API) |
 | `readOrdered(std::span<const BlockId>)` | Reads in bulk and returns `OrderedRow` sorted ascending by event order (`event_order`, falling back to `timestamp + id` for legacy rows) |
+| `readRecords(std::span<const BlockId>)` | Reads bulk structured `Record`s: returns raw `blockNbt` / `entityNbt` bytes first, falling back to `blockSnbt` / `entitySnbt` for legacy text rows; sorted by `order, timestamp, id` |
 | `all(size_t limit = 0)` | Every event id (`0` means unlimited) |
 | `count()` | Total number of events |
 | `byTimeRange(from, to, limit = 0)` | Queries by time range |

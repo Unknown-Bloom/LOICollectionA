@@ -73,6 +73,8 @@ LOICollectionA 采用微内核架构：所有功能都由模块（Module）提�
 
 `BehaviorEvent` 在 `ServerConfig.Plugins.BehaviorEvent.Events` 下为每个事件提供三个开关：`ModuleEnabled`（是否启用该事件）、`RecordDatabase`（是否写入数据库）与 `OutputConsole`（是否输出到控制台）。可记录的事件包括玩家连接、断开、聊天、获得经验、攻击、权限变更、破坏方块、放置方块、死亡、捡起物品、重生、使用物品、容器交互，以及方块爆炸，共 14 项，默认全部启用。
 
+事件写入 `behaviorevent.db` 的强类型记录表；方块与实体的恢复数据以**二进制 NBT** 存入 `block` / `entity` 列，批量写入在单个事务内完成，回溯时直接反序列化二进制数据，并仍兼容旧版本写入的文本记录。回溯命令与参数见 [命令列表](./command.md#behaviorevent)。
+
 ## 服务端便携工具
 
 便携工具是更底层的 Hook 与行为改造，配置在 `ServerConfig.ProtableTool` 下：

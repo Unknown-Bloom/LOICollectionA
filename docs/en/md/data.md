@@ -331,7 +331,7 @@ Since 1.17.0 module data is stored through exactly two carriers:
 | `market.db` | Market (market, store, wanted, auction, quotes) |
 | `statistics.db` | Statistics (player statistics) |
 | `tpa.db` | Tpa (teleport requests) |
-| `behaviorevent.db` | BehaviorEvent (behavior event logs) |
+| `behaviorevent.db` | BehaviorEvent (behavior event logs; restoration data is stored as binary NBT) |
 
 > [!WARNING]
 > 1.17.0 moves the data layer to block storage, and the plugin does **not** replay old data at start-up. To keep it, run `scripts/migrate/migrate_block.py` by hand; back up `plugins/LOICollectionA/data` first and follow [Data Migration](../course/migrate.md) for the full procedure.

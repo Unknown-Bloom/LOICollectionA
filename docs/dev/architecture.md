@@ -164,16 +164,16 @@ ConnectionPool               # SQLite 连接池（WAL 模式）
 
 | 层 | 位置 | 职责 |
 | --- | --- | --- |
-| `ConnectionPool` | `data/sqlite/connection/` | SQLite 连接管理：`WAL` + `synchronous=NORMAL` + `busy_timeout=5s` |
-| `BlockStore` | `data/sqlite/block/` | 把数据拆成可寻址的"块"，按 key 增量读写，五张系统表：`dict` / `block` / `prop` / `link` / `meta` |
-| `WriteBatch` | 同上 | 一批修改在一次 `commit()` 中原子落盘，失败 `rollback()` |
+| `ConnectionPool` | `data/sqlite/connection/` | SQLite 连接管理：`WAL` + `synchronous=NORMAL` + `busy_timeout=5s` + `page_size=8192` + `cache_size=-65536`（64 MiB）+ `mmap_size=268435456`（256 MiB）+ `wal_autocheckpoint=2000` |
+| `BlockStore` | `data/sqlite/block/` | 把数据拆成可寻址的"块"，按 key 增量读写，五张系统表：`dict` / `block` / `prop` / `link` / `meta`；单条写与事务共用同一把池级写锁 |
+| `WriteBatch` | 同上 | 一批修改在一次 `commit()` 中原子落盘，失败 `rollback()`；提交/回滚后只定向失效本批改动的缓存项 |
 | `BlockRepository` | 同上 | 对外只剩：`open` / `fromStore` / `store()` / `metaGet\|Set\|Del` / `exec` |
-| `TypedTable` | 同上 | 把列名提升到编译期（列由 `enum class` 定义）；`open` 时把 `版本 + 类型名 + 列数 + 索引掩码` 写入 `schema:<表名>`，不一致返回 `SchemaMismatch` |
+| `TypedTable` | 同上 | 把列名提升到编译期（列由 `enum class` 定义）；支持 `Named` / `Identity` 两种行模式与 `Blob` 二进制列；`open` 时把 `版本 + 类型名 + 列数 + 索引掩码` 写入 `schema:<表名>`，不一致返回 `SchemaMismatch` |
 
 所有方法统一返回 `ll::Expected<T>`，用 `and_then` / `transform` / `or_else` 链式处理，不使用异常。用法详见 [模块开发指南](./module.md) 的"数据层"章节，以及完整的 [SQLite 层使用教程](./sqlite.md)。
 
 > [!WARNING]
-> 数据层约束：**`VACUUM` 等少数语句不能在事务内执行**，必须走 `BlockRepository::exec()`（自动提交）；而 `CREATE` / `DROP TABLE` / `CREATE INDEX` 等 DDL 在 SQLite 中是事务性的，可以安全地与 DML 放在同一个 `WriteBatch` 里。**事务开着时不要调用 `repo->exec()`**——它会另取一条连接，撞上本事务持有的写锁。事务内的读取会复用事务自己的连接，不会向池子再申请。详见教程第 9 节。
+> 数据层约束：**`VACUUM` 等少数语句不能在事务内执行**，必须走 `BlockRepository::exec()`（自动提交）；而 `CREATE` / `DROP TABLE` / `CREATE INDEX` 等 DDL 在 SQLite 中是事务性的，可以安全地与 DML 放在同一个 `WriteBatch` 里。**事务开着时不要调用 `repo->exec()`**——它会另取一条连接，撞上本事务持有的写锁。事务内的读取会复用事务自己的连接，不会向池子再申请。另外，所有单条写路径（`createBlock` / `upsertRow` / `setProp` / `link` / `exec` 等）与 `WriteBatch` 共用同一把池级写锁，全库同一时刻只有一个写者，超时 5 秒返回 `timed out waiting for the database write lock`。详见教程第 9 节。
 
 ### 数据库文件
 
@@ -186,7 +186,7 @@ ConnectionPool               # SQLite 连接池（WAL 模式）
 | `data/market.db` | Market | 市场 / 商店 / 求购 / 拍卖 / 报价 |
 | `data/statistics.db` | Statistics | 玩家统计 |
 | `data/tpa.db` | Tpa | 传送请求 |
-| `data/behaviorevent.db` | BehaviorEvent | 行为事件日志 |
+| `data/behaviorevent.db` | BehaviorEvent | 行为事件日志（`Identity` 模式强类型表；方块与实体恢复数据以二进制 NBT 存在 `block` / `entity` 的 `Blob` 列，旧文本记录仍可读取） |
 
 `Config`、`Notice`（`notice.json`）与 `Cdk`（`cdk.json`）不走块存储，仍使用 `JsonStorage`，可直接编辑。
 

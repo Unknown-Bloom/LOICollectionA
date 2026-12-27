@@ -73,6 +73,8 @@ For every field and its meaning see [Data Files](./data.md#configuration-file).
 
 Under `ServerConfig.Plugins.BehaviorEvent.Events`, `BehaviorEvent` gives every event three switches: `ModuleEnabled` (whether the event is recorded at all), `RecordDatabase` (whether it is written to the database), and `OutputConsole` (whether it is printed to the console). The recordable events are player connect, disconnect, chat, experience gain, attack, permission change, block destroy, block place, death, item pickup, respawn, item use, container interaction, and block explode — 14 in total, all enabled by default.
 
+Events are written to the typed record table in `behaviorevent.db`; block and entity restoration data is stored as **binary NBT** in the `block` / `entity` columns, bulk writes happen in a single transaction, and rollback deserializes the binary data directly while remaining compatible with text rows written by older versions. See the [Command List](./command.md#behaviorevent) for rollback commands and arguments.
+
 ## Server portable tools
 
 Portable tools are lower-level hooks and behaviour changes, configured under `ServerConfig.ProtableTool`:
