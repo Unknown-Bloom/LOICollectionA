@@ -151,10 +151,8 @@ TEST(BehaviorEventRollbackTest, EntityOnlyWinsWhenNoOlderBlockFieldExists) {
 namespace {
     BehaviorEventRestoreTarget makeTarget(int dimension, int x, int y, int z, std::int64_t id) {
         return BehaviorEventRestoreTarget{
-            BehaviorEventPosition{ dimension, x, y, z },
-            std::nullopt,
-            std::nullopt,
-            std::vector<std::int64_t>{ id }
+            .position = BehaviorEventPosition{ dimension, x, y, z },
+            .ids = std::vector<std::int64_t>{ id }
         };
     }
 }

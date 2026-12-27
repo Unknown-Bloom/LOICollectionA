@@ -119,7 +119,7 @@ namespace LOICollection::server::Plugins {
 
                 auto [found, inserted] = index.emplace(position, targets.size());
                 if (inserted)
-                    targets.emplace_back(BehaviorEventRestoreTarget{ position, std::nullopt, std::nullopt, {} });
+                    targets.emplace_back(BehaviorEventRestoreTarget{ .position = position });
 
                 auto& target = targets[found->second];
                 if (record.block) {
