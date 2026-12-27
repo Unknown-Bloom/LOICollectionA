@@ -31,11 +31,29 @@ void PayloadWriter::write(LOICollection::PropKey key, std::string_view value) {
         mData.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
 }
 
+void PayloadWriter::write(LOICollection::PropKey key, std::span<const std::byte> value) {
+    Bytes::append<std::int32_t>(mData, key);
+    mData.push_back(static_cast<std::byte>(PayloadType::Blob));
+    auto size = value.size() > static_cast<size_t>(std::numeric_limits<std::int32_t>::max())
+        ? static_cast<size_t>(std::numeric_limits<std::int32_t>::max())
+        : value.size();
+    Bytes::append<std::int32_t>(mData, static_cast<std::int32_t>(size));
+    mData.insert(mData.end(), value.begin(), value.begin() + static_cast<std::ptrdiff_t>(size));
+}
+
 void PayloadWriter::write(PayloadField const& field) {
     switch (field.type) {
         case PayloadType::Int: this->write(field.key, field.intValue); break;
         case PayloadType::Double: this->write(field.key, field.realValue); break;
         case PayloadType::Text: this->write(field.key, field.textValue); break;
+        case PayloadType::Blob: {
+            Bytes::append<std::int32_t>(mData, field.key);
+            mData.push_back(static_cast<std::byte>(PayloadType::Blob));
+            Bytes::append<std::int32_t>(mData, static_cast<std::int32_t>(field.textValue.size()));
+            auto bytes = std::as_bytes(std::span(field.textValue.data(), field.textValue.size()));
+            mData.insert(mData.end(), bytes.begin(), bytes.end());
+            break;
+        }
         default: break;
     }
 }
@@ -77,7 +95,8 @@ std::optional<PayloadField> PayloadReader::readField(std::string_view::const_ite
             field.realValue = *v;
             break;
         }
-        case PayloadType::Text: {
+        case PayloadType::Text:
+        case PayloadType::Blob: {
             auto len = Bytes::read<std::int32_t>(it, mData.end());
             if (!len || *len < 0)
                 return std::nullopt;

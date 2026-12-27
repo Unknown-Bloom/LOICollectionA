@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <span>
 
 #include "LOICollectionA/base/Macro.h"
 
@@ -17,7 +18,8 @@ enum class PayloadType : std::uint8_t {
     Null = 0,
     Int = 1,
     Double = 2,
-    Text = 3
+    Text = 3,
+    Blob = 4
 };
 
 struct PayloadField {
@@ -38,6 +40,7 @@ public:
     LOICOLLECTION_A_API void write(LOICollection::PropKey key, std::int64_t value);
     LOICOLLECTION_A_API void write(LOICollection::PropKey key, double value);
     LOICOLLECTION_A_API void write(LOICollection::PropKey key, std::string_view value);
+    LOICOLLECTION_A_API void write(LOICollection::PropKey key, std::span<const std::byte> value);
     LOICOLLECTION_A_API void write(PayloadField const& field);
 
     LOICOLLECTION_A_NDAPI std::vector<std::byte> data() const;
@@ -69,6 +72,17 @@ public:
             } else {
                 break;
             }
+        }
+    }
+
+    template <typename F>
+    void forEachView(F&& f) const {
+        auto it = mData.begin();
+        for (;;) {
+            if (auto ok = readField(it); ok)
+                std::forward<F>(f)(*ok);
+            else
+                break;
         }
     }
 

@@ -11,6 +11,8 @@
 #include "LOICollectionA/data/sqlite/connection/PreparedStatements.h"
 #include "LOICollectionA/data/sqlite/connection/StorageTransaction.h"
 
+#include "LOICollectionA/utils/core/SystemUtils.h"
+
 #include "LOICollectionA/data/sqlite/block/WriteBatch.h"
 
 std::string WriteBatch::nextSavepoint() {
@@ -81,6 +83,48 @@ ll::Expected<BlockId> WriteBatch::append(
         return ll::makeStringError(res.error().message());
 
     return id;
+}
+
+ll::Expected<std::vector<BlockId>> WriteBatch::appendRecordRows(
+    BlockId parent, std::size_t count) {
+    if (mFinished)
+        return ll::makeStringError("write batch already finished");
+
+    std::vector<BlockId> ids;
+    if (count == 0)
+        return ids;
+
+    auto& conn = *mTxn->connection();
+    auto stmt = conn.statements().ensure(
+        "insertRecordRow",
+        "INSERT INTO block(parent,name,kind,state,created,updated) VALUES(?,?,?,?,?,?)"
+    );
+    if (!stmt)
+        return ll::makeStringError("prepare statement 'insertRecordRow' failed");
+
+    ids.reserve(count);
+    const std::int64_t ts = SystemUtils::getEpochMilliseconds();
+
+    for (std::size_t i = 0; i < count; ++i) {
+        stmt->reset();
+        stmt->bind(1, static_cast<std::int64_t>(parent));
+        stmt->bind(2, std::string());
+        stmt->bind(3, kTypedRecordKind);
+        stmt->bind(4, static_cast<std::int64_t>(BlockLifecycle::Active));
+        stmt->bind(5, ts);
+        stmt->bind(6, ts);
+
+        int rc = stmt->tryExecuteStep();
+        if (rc != SQLITE_DONE) {
+            stmt->reset();
+            return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+        }
+
+        ids.emplace_back(static_cast<BlockId>(conn.database().getLastInsertRowid()));
+    }
+
+    stmt->reset();
+    return ids;
 }
 
 ll::Expected<std::vector<BlockId>> WriteBatch::appendMany(
@@ -187,8 +231,12 @@ ll::Expected<void> WriteBatch::execCells(
             stmt->bind(idx++, static_cast<std::int64_t>(p.intValue));
         else if (p.type == PayloadType::Double)
             stmt->bind(idx++, static_cast<double>(p.realValue));
-        else
+        else if (p.type == PayloadType::Blob)
+            stmt->bind(idx++, p.textValue.data(), static_cast<int>(p.textValue.size()));
+        else if (p.type == PayloadType::Text)
             stmt->bind(idx++, p.textValue);
+        else
+            stmt->bind(idx++);
     }
 
     int rc = stmt->tryExecuteStep();

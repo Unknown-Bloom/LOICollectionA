@@ -16,12 +16,12 @@
 #include "LOICollectionA/base/Macro.h"
 #include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sqlite/block/BlockStore.h"
-
-class WriteBatch;
+#include "LOICollectionA/include/server/Plugins/behaviorevent/BehaviorEventSchema.h"
 
 namespace LOICollection::server::Plugins {
     class BehaviorEventLog {
     public:
+        using Table = data::TypedTable<BehaviorEventCol, 1, data::TypedRowMode::Identity>;
         using Row = std::unordered_map<std::string, std::string>;
         using Rows = std::unordered_map<std::string, Row>;
 
@@ -80,10 +80,10 @@ namespace LOICollection::server::Plugins {
         LOICOLLECTION_A_NDAPI BlockId root() const noexcept { return mRoot; }
 
     private:
-        struct Encoded {
-            std::int32_t kind = 0;
-            std::optional<std::int32_t> type;
-            std::string payload;
+        struct Decoded {
+            Row row;
+            std::int64_t order = 0;
+            std::int64_t timestamp = 0;
         };
 
         explicit BehaviorEventLog(observer<BlockStore> store);
@@ -91,30 +91,17 @@ namespace LOICollection::server::Plugins {
         [[nodiscard]] ll::Expected<std::int32_t> intern(std::string_view name);
         [[nodiscard]] ll::Expected<std::string> unintern(std::int32_t id);
 
-        [[nodiscard]] ll::Expected<Encoded> encode(PreparedEvent const& event);
-        [[nodiscard]] ll::Expected<BlockId> writeEvent(
-            WriteBatch& batch, PreparedEvent const& event, Encoded const& encoded
-        );
-        
-        [[nodiscard]] ll::Expected<Row> decode(BlockRecord const& record);
+        [[nodiscard]] ll::Expected<Table::Row> encode(PreparedEvent const& event);
+        [[nodiscard]] ll::Expected<Decoded> decode(Table::Row const& row);
 
         observer<BlockStore> mStore = nullptr;
-
+        std::unique_ptr<Table> mTable;
         BlockId mRoot = 0;
 
         std::mutex mDictMutex;
         std::unordered_map<std::string, std::int32_t> mDictIds;
         std::unordered_map<std::int32_t, std::string> mDictNames;
         std::unordered_set<std::int32_t> mMissingIds;
-
-        PropKey mKeyTimestamp = 0;
-        PropKey mKeyOrder = 0;
-        PropKey mKeyType = 0;
-        PropKey mKeyActor = 0;
-        PropKey mKeyDim = 0;
-        PropKey mKeyPosX = 0;
-        PropKey mKeyPosY = 0;
-        PropKey mKeyPosZ = 0;
     };
 
     inline std::string readBehaviorEventLogFieldOf(BehaviorEventLog::Row const& row, std::string_view key) {

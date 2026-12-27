@@ -63,8 +63,12 @@ namespace LOICollection::data::detail {
                 stmt->bind(idx++, static_cast<std::int64_t>(p.intValue));
             else if (p.type == PayloadType::Double)
                 stmt->bind(idx++, static_cast<double>(p.realValue));
-            else
+            else if (p.type == PayloadType::Blob)
+                stmt->bind(idx++, p.textValue.data(), static_cast<int>(p.textValue.size()));
+            else if (p.type == PayloadType::Text)
                 stmt->bind(idx++, p.textValue);
+            else
+                stmt->bind(idx++);
         }
 
         int rc = stmt->tryExecuteStep();
@@ -1276,8 +1280,12 @@ ll::Expected<void> BlockStore::withQuery(
             stmt->bind(idx++, static_cast<std::int64_t>(p.intValue));
         else if (p.type == PayloadType::Double)
             stmt->bind(idx++, static_cast<double>(p.realValue));
-        else
+        else if (p.type == PayloadType::Blob)
+            stmt->bind(idx++, p.textValue.data(), static_cast<int>(p.textValue.size()));
+        else if (p.type == PayloadType::Text)
             stmt->bind(idx++, p.textValue);
+        else
+            stmt->bind(idx++);
     }
 
     int rc = 0;

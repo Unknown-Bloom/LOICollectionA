@@ -26,6 +26,7 @@ class SQLiteConnection;
 using BlockId = std::int64_t;
 
 inline constexpr std::int32_t kTypedRowKind = 1000000000;
+inline constexpr std::int32_t kTypedRecordKind = 1000000001;
 
 enum class BlockLifecycle : std::uint32_t {
     None = 0,

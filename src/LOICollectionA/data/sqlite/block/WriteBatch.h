@@ -30,6 +30,10 @@ public:
         BlockId parent, std::int32_t kind, std::string_view name, std::string_view payload = {}
     );
 
+    LOICOLLECTION_A_NDAPI ll::Expected<std::vector<BlockId>> appendRecordRows(
+        BlockId parent, std::size_t count
+    );
+
     LOICOLLECTION_A_NDAPI ll::Expected<std::vector<BlockId>> appendMany(
         BlockId parent,
         std::int32_t kind,
