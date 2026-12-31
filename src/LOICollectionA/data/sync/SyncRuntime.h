@@ -24,7 +24,7 @@ namespace LOICollection::data::sync {
 
     struct TableEntry {
         TableSchema schema;
-        std::optional<detail::TypedTableCore> core;
+        std::optional<LOICollection::data::detail::TypedTableCore> core;
         bool timeFold = false;
         bool baseline = false;
     };
@@ -54,8 +54,8 @@ namespace LOICollection::data::sync {
 
         LOICOLLECTION_A_API void mountDataset(std::string_view dataset, BlockStore& store);
         LOICOLLECTION_A_API void registerTypedTable(
-        BlockStore& store, LOICollection::data::detail::TypedTableCore const& core
-    );
+            BlockStore& store, LOICollection::data::detail::TypedTableCore const& core
+        );
         LOICOLLECTION_A_API void registerTimeFold(BlockStore& store, std::string_view name);
         LOICOLLECTION_A_API void claimPlayer(std::string const& xuid, std::string const& localUuid);
 
@@ -64,7 +64,7 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_NDAPI std::optional<TableSchema> findTableSchema(
             std::string_view dataset, std::string_view table
         ) const;
-        LOICOLLECTION_A_NDAPI std::optional<detail::TypedTableCore> findTableCore(
+        LOICOLLECTION_A_NDAPI std::optional<LOICollection::data::detail::TypedTableCore> findTableCore(
             std::string_view dataset, std::string_view table
         ) const;
         LOICOLLECTION_A_NDAPI std::vector<std::pair<std::string, TableSchema>> tableList(

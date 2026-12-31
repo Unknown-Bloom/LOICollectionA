@@ -38,16 +38,16 @@ namespace LOICollection::data {
     };
 }
 
-using namespace LOICollection::data;
-using namespace LOICollection::data::sync;
-using Table = TypedTable<sync_test_model::Col, 1>;
-using Col = sync_test_model::Col;
-using LOICollection::utils::ChaCha20;
-using LOICollection::utils::Hmac;
-using LOICollection::utils::Sha256;
-
 namespace sync_test_support {
-    std::string hex(std::string_view bytes) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using Table = TypedTable<sync_test_model::Col, 1>;
+    using Col = sync_test_model::Col;
+    using LOICollection::utils::ChaCha20;
+    using LOICollection::utils::Hmac;
+    using LOICollection::utils::Sha256;
+
+    inline std::string hex(std::string_view bytes) {
         static char const* digits = "0123456789abcdef";
         std::string out;
         out.reserve(bytes.size() * 2);
@@ -112,9 +112,11 @@ namespace sync_test_support {
     };
 }
 
-using sync_test_support::hex;
-
 TEST(SyncCryptoTest, HashHmacAndChaChaVectors) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
     auto digest = Sha256::compute("abc");
     EXPECT_EQ(Sha256::toHex(digest), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 
@@ -146,6 +148,10 @@ TEST(SyncCryptoTest, HashHmacAndChaChaVectors) {
 }
 
 TEST(SyncProtocolTest, ChangeSetAndMessageRoundTrip) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
     ChangeSet changeSet;
     changeSet.origin = 7;
     changeSet.seq = 42;
@@ -203,6 +209,10 @@ TEST(SyncProtocolTest, ChangeSetAndMessageRoundTrip) {
 }
 
 TEST(SyncProtocolTest, SecureSessionRejectsTamperAndReplay) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
     std::string sessionKey = "session-key-0123456789abcdef012345";
     SecureSession initiator(sessionKey, true);
     SecureSession responder(sessionKey, false);
@@ -229,6 +239,10 @@ TEST(SyncProtocolTest, SecureSessionRejectsTamperAndReplay) {
 }
 
 TEST(SyncStorageTest, CaptureMergesNestedTransactionsAndRollsBack) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
     sync_test_support::Env env("capture", 1);
     ASSERT_TRUE(env.repo != nullptr) << env.error;
     auto& store = env.repo->store();
@@ -309,6 +323,10 @@ TEST(SyncStorageTest, CaptureMergesNestedTransactionsAndRollsBack) {
 }
 
 TEST(SyncStorageTest, ConvergesRemoteWritesThenClaimsPlayer) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
     std::vector<ChangeSet> changes;
     {
         sync_test_support::Env env("converge", 1, 2);
@@ -414,6 +432,10 @@ TEST(SyncStorageTest, ConvergesRemoteWritesThenClaimsPlayer) {
 }
 
 TEST(SyncStorageTest, TimeFoldCapturesAndAppliesAbsoluteValues) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
     sync_test_support::Env env("timefold", 1);
     ASSERT_TRUE(env.repo != nullptr) << env.error;
     auto& store = env.repo->store();
