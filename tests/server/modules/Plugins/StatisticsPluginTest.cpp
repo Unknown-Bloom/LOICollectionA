@@ -105,3 +105,83 @@ TEST_F(StatisticsPluginTest, RankingListRanksGloballyNotByInsertionOrder) {
     EXPECT_EQ(ranking.value()[0].first, sp2.getPlayer()->getUuid().asString());
     EXPECT_EQ(ranking.value()[0].second, 90);
 }
+
+TEST_F(StatisticsPluginTest, ExtendedStatisticsRoundTrip) {
+    auto sp = ll::service::getLevel()->getPlayer("test_player");
+    EXPECT_TRUE(sp);
+
+    const std::vector<std::pair<StatisticType, int>> samples{
+        { StatisticType::walkDistance, 1250 },
+        { StatisticType::sprintDistance, 320 },
+        { StatisticType::sneakDistance, 45 },
+        { StatisticType::swimDistance, 180 },
+        { StatisticType::flyDistance, 640 },
+        { StatisticType::fallDistance, 90 },
+        { StatisticType::jump, 12 },
+        { StatisticType::sneakTime, 30 },
+        { StatisticType::sprintTime, 60 },
+        { StatisticType::flyTime, 15 },
+        { StatisticType::playerKills, 4 },
+        { StatisticType::damageDealt, 128 },
+        { StatisticType::damageTaken, 64 },
+        { StatisticType::attacks, 9 },
+        { StatisticType::itemUsed, 7 },
+        { StatisticType::itemPickedUp, 21 },
+        { StatisticType::blockInteract, 33 },
+        { StatisticType::chestOpened, 5 },
+        { StatisticType::furnaceUsed, 2 },
+        { StatisticType::enchantingTableUsed, 1 },
+        { StatisticType::xpGained, 210 },
+        { StatisticType::chatMessages, 8 },
+        { StatisticType::commandsExecuted, 3 }
+    };
+
+    for (const auto& [type, value] : samples) {
+        EXPECT_TRUE(StatisticsPlugin::getShared()->addStatistic(*sp, type, value).has_value());
+    }
+
+    for (const auto& [type, value] : samples) {
+        auto stat = StatisticsPlugin::getShared()->getStatistic(*sp, type);
+        ASSERT_TRUE(stat.has_value());
+        EXPECT_EQ(stat.value(), value);
+    }
+}
+
+TEST_F(StatisticsPluginTest, StatisticNamesMapToSchemaColumns) {
+    auto plugin = StatisticsPlugin::getShared();
+
+    auto kills = plugin->getStatisticName(StatisticType::kills);
+    ASSERT_TRUE(kills.has_value());
+    EXPECT_EQ(kills.value(), "kill");
+
+    auto deaths = plugin->getStatisticName(StatisticType::deaths);
+    ASSERT_TRUE(deaths.has_value());
+    EXPECT_EQ(deaths.value(), "death");
+
+    auto join = plugin->getStatisticName(StatisticType::join);
+    ASSERT_TRUE(join.has_value());
+    EXPECT_EQ(join.value(), "joins");
+
+    auto walk = plugin->getStatisticName(StatisticType::walkDistance);
+    ASSERT_TRUE(walk.has_value());
+    EXPECT_EQ(walk.value(), "walkDistance");
+
+    auto commands = plugin->getStatisticName(StatisticType::commandsExecuted);
+    ASSERT_TRUE(commands.has_value());
+    EXPECT_EQ(commands.value(), "commandsExecuted");
+}
+
+TEST_F(StatisticsPluginTest, RankTieBreaksByKey) {
+    std::vector<std::pair<std::string, int>> data{
+        { "c", 10 },
+        { "a", 10 },
+        { "b", 10 }
+    };
+
+    auto ranked = StatisticsPlugin::rank(data, -1);
+
+    ASSERT_EQ(ranked.size(), 3u);
+    EXPECT_EQ(ranked[0].first, "a");
+    EXPECT_EQ(ranked[1].first, "b");
+    EXPECT_EQ(ranked[2].first, "c");
+}

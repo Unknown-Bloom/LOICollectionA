@@ -33,7 +33,7 @@ Modules fall into three groups, and their configuration paths differ:
 | Notice | Create announcements and notifications with priorities | `ServerConfig.Plugins.Notice` | Disabled |
 | Market | A player-to-player marketplace: listings, player stores, reviews, market quotes, wanted orders, and auctions | `ServerConfig.Plugins.Market.ModuleEnabled` | Disabled |
 | BehaviorEvent | Records player and world behaviour events to a database, with backtracking and automatic cleanup | `ServerConfig.Plugins.BehaviorEvent.ModuleEnabled` | Disabled |
-| Statistics | Tracks online time, kills, deaths, blocks placed/destroyed, respawns, and joins | `ServerConfig.Plugins.Statistics.ModuleEnabled` | Disabled |
+| Statistics | Tracks online time, kills, deaths, block placement/destruction/interaction, movement distance, combat damage, item use/pickup, experience/chat/commands and more | `ServerConfig.Plugins.Statistics.ModuleEnabled` | Disabled |
 
 > [!WARNING]
 > The `Mute`, `Cdk` and `Notice` entries are **booleans**, not objects, so you write `"Mute": false` / `"Cdk": false` / `"Notice": false` directly — there is no nested `ModuleEnabled` field.
@@ -74,6 +74,22 @@ For every field and its meaning see [Data Files](./data.md#configuration-file).
 Under `ServerConfig.Plugins.BehaviorEvent.Events`, `BehaviorEvent` gives every event three switches: `ModuleEnabled` (whether the event is recorded at all), `RecordDatabase` (whether it is written to the database), and `OutputConsole` (whether it is printed to the console). The recordable events are player connect, disconnect, chat, experience gain, attack, permission change, block destroy, block place, death, item pickup, respawn, item use, container interaction, and block explode — 14 in total, all enabled by default.
 
 Events are written to the typed record table in `behaviorevent.db`; block and entity restoration data is stored as **binary NBT** in the `block` / `entity` columns, bulk writes happen in a single transaction, and rollback deserializes the binary data directly while remaining compatible with text rows written by older versions. See the [Command List](./command.md#behaviorevent) for rollback commands and arguments.
+
+### Statistics columns
+
+`Statistics` stores data in `statistics.db` as one row per player with multiple integer columns:
+
+| Category | Columns | Unit / Meaning |
+| --- | --- | --- |
+| Basic | `onlinetime`, `kill`, `death`, `place`, `destroy`, `respawn`, `joins` | seconds / count |
+| Movement | `walkDistance`, `sprintDistance`, `sneakDistance`, `swimDistance`, `flyDistance`, `fallDistance` | centimeters |
+| Movement | `jump`, `sneakTime`, `sprintTime`, `flyTime` | count / ticks |
+| Combat | `playerKills`, `damageDealt`, `damageTaken`, `attacks` | count / damage points |
+| Items | `itemUsed`, `itemPickedUp` | count / item count |
+| Interaction | `blockInteract`, `chestOpened`, `barrelOpened`, `enderChestOpened`, `shulkerBoxOpened`, `craftingTableUsed`, `furnaceUsed`, `blastFurnaceUsed`, `smokerUsed`, `enchantingTableUsed`, `anvilUsed`, `beaconUsed`, `brewingStandUsed`, `lecternUsed`, `loomUsed`, `smithingTableUsed`, `stonecutterUsed`, `cartographyTableUsed`, `grindstoneUsed`, `composterUsed`, `campfireUsed`, `bedUsed`, `cakeEaten` | count |
+| Progress | `xpGained`, `chatMessages`, `commandsExecuted` | experience points / count |
+
+The original seven columns keep their names and order, and existing databases are upgraded in place with the new columns added automatically.
 
 ## Server portable tools
 

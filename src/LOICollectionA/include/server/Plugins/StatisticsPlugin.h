@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <ll/api/Expected.h>
@@ -33,7 +34,7 @@ namespace LOICollection::server::Plugins {
 
     struct StatisticsPluginErrorCategory : std::error_category {
         [[nodiscard]] const char* name() const noexcept override {
-            return "BehaviorEventPluginError";
+            return "StatisticsPluginError";
         }
 
         [[nodiscard]] std::string message(int ev) const override {
@@ -96,7 +97,16 @@ namespace LOICollection::server::Plugins {
     private:
         StatisticsPlugin();
 
-        void startWirteDatabaseTask();
+        bool isEnabled(StatisticType type);
+
+        void record(Player& player, StatisticType type, int value = 1);
+        void recordUuid(const std::string& uuid, StatisticType type, int value = 1);
+        void updateMovement(Player& player);
+        void flushDatabase();
+
+        ll::Expected<void> addStatisticUuid(const std::string& uuid, StatisticType type, int value);
+
+        void startWriteDatabaseTask();
 
         ll::Expected<void> registeryUI();
         

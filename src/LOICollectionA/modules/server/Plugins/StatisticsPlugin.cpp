@@ -1,12 +1,22 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
-#include <mutex>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ranges>
 #include <string>
-#include <filesystem>
+#include <string_view>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 #include <magic_enum/magic_enum.hpp>
@@ -17,18 +27,31 @@
 #include <ll/api/command/Command.h>
 #include <ll/api/command/CommandHandle.h>
 #include <ll/api/command/CommandRegistrar.h>
-#include <ll/api/base/Containers.h>
 
 #include <ll/api/thread/ThreadPoolExecutor.h>
 
 #include <ll/api/event/EventBus.h>
 #include <ll/api/event/ListenerBase.h>
+#include <ll/api/event/command/ExecuteCommandEvent.h>
+#include <ll/api/event/entity/ActorHurtEvent.h>
 #include <ll/api/event/entity/MobDieEvent.h>
+#include <ll/api/event/player/PlayerAddExperienceEvent.h>
+#include <ll/api/event/player/PlayerAttackEvent.h>
+#include <ll/api/event/player/PlayerChatEvent.h>
 #include <ll/api/event/player/PlayerConnectEvent.h>
-#include <ll/api/event/player/PlayerRespawnEvent.h>
-#include <ll/api/event/player/PlayerPlaceBlockEvent.h>
-#include <ll/api/event/player/PlayerDisconnectEvent.h>
 #include <ll/api/event/player/PlayerDestroyBlockEvent.h>
+#include <ll/api/event/player/PlayerDieEvent.h>
+#include <ll/api/event/player/PlayerDisconnectEvent.h>
+#include <ll/api/event/player/PlayerInteractBlockEvent.h>
+#include <ll/api/event/player/PlayerJumpEvent.h>
+#include <ll/api/event/player/PlayerPickUpItemEvent.h>
+#include <ll/api/event/player/PlayerPlaceBlockEvent.h>
+#include <ll/api/event/player/PlayerRespawnEvent.h>
+#include <ll/api/event/player/PlayerUseItemEvent.h>
+#include <ll/api/event/world/ServerLevelTickEvent.h>
+
+#include <mc/deps/core/math/Vec3.h>
+#include <mc/legacy/ActorUniqueID.h>
 
 #include <mc/server/commands/CommandOrigin.h>
 #include <mc/server/commands/CommandOutput.h>
@@ -37,7 +60,12 @@
 #include <mc/server/commands/CommandOutputMessageType.h>
 
 #include <mc/world/level/Level.h>
+#include <mc/world/level/block/Block.h>
+#include <mc/world/actor/Actor.h>
+#include <mc/world/actor/ActorDamageSource.h>
+#include <mc/world/actor/item/ItemActor.h>
 #include <mc/world/actor/player/Player.h>
+#include <mc/world/item/ItemStack.h>
 
 #include "LOICollectionA/include/server/Plugins/LanguagePlugin.h"
 
@@ -64,18 +92,158 @@
 using I18nUtilsTools::tr;
 
 namespace LOICollection::server::Plugins::detail {
-    StatisticsCol toStatisticsColumn(StatisticType type) {
-        switch (type) {
-            case StatisticType::onlinetime: return StatisticsCol::onlinetime;
-            case StatisticType::kills: return StatisticsCol::kill;
-            case StatisticType::deaths: return StatisticsCol::death;
-            case StatisticType::place: return StatisticsCol::place;
-            case StatisticType::destroy: return StatisticsCol::destroy;
-            case StatisticType::respawn: return StatisticsCol::respawn;
-            case StatisticType::join: return StatisticsCol::joins;
+    struct StatisticDescriptor {
+        StatisticsCol column;
+        bool Config::C_Statistics::C_DatabaseInfo::* toggle;
+    };
+
+    inline constexpr auto kStatistics = std::to_array<StatisticDescriptor>({
+        { StatisticsCol::onlinetime, &Config::C_Statistics::C_DatabaseInfo::OnlineTime },
+        { StatisticsCol::kill, &Config::C_Statistics::C_DatabaseInfo::Kill },
+        { StatisticsCol::death, &Config::C_Statistics::C_DatabaseInfo::Death },
+        { StatisticsCol::place, &Config::C_Statistics::C_DatabaseInfo::Place },
+        { StatisticsCol::destroy, &Config::C_Statistics::C_DatabaseInfo::Destroy },
+        { StatisticsCol::respawn, &Config::C_Statistics::C_DatabaseInfo::Respawn },
+        { StatisticsCol::joins, &Config::C_Statistics::C_DatabaseInfo::Join },
+        { StatisticsCol::walkDistance, &Config::C_Statistics::C_DatabaseInfo::Movement },
+        { StatisticsCol::sprintDistance, &Config::C_Statistics::C_DatabaseInfo::Movement },
+        { StatisticsCol::sneakDistance, &Config::C_Statistics::C_DatabaseInfo::Movement },
+        { StatisticsCol::swimDistance, &Config::C_Statistics::C_DatabaseInfo::Movement },
+        { StatisticsCol::flyDistance, &Config::C_Statistics::C_DatabaseInfo::Movement },
+        { StatisticsCol::fallDistance, &Config::C_Statistics::C_DatabaseInfo::Movement },
+        { StatisticsCol::jump, &Config::C_Statistics::C_DatabaseInfo::Movement },
+        { StatisticsCol::sneakTime, &Config::C_Statistics::C_DatabaseInfo::Movement },
+        { StatisticsCol::sprintTime, &Config::C_Statistics::C_DatabaseInfo::Movement },
+        { StatisticsCol::flyTime, &Config::C_Statistics::C_DatabaseInfo::Movement },
+        { StatisticsCol::playerKills, &Config::C_Statistics::C_DatabaseInfo::Combat },
+        { StatisticsCol::damageDealt, &Config::C_Statistics::C_DatabaseInfo::Combat },
+        { StatisticsCol::damageTaken, &Config::C_Statistics::C_DatabaseInfo::Combat },
+        { StatisticsCol::attacks, &Config::C_Statistics::C_DatabaseInfo::Combat },
+        { StatisticsCol::itemUsed, &Config::C_Statistics::C_DatabaseInfo::Item },
+        { StatisticsCol::itemPickedUp, &Config::C_Statistics::C_DatabaseInfo::Item },
+        { StatisticsCol::blockInteract, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::chestOpened, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::barrelOpened, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::enderChestOpened, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::shulkerBoxOpened, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::craftingTableUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::furnaceUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::blastFurnaceUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::smokerUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::enchantingTableUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::anvilUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::beaconUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::brewingStandUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::lecternUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::loomUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::smithingTableUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::stonecutterUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::cartographyTableUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::grindstoneUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::composterUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::campfireUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::bedUsed, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::cakeEaten, &Config::C_Statistics::C_DatabaseInfo::Interaction },
+        { StatisticsCol::xpGained, &Config::C_Statistics::C_DatabaseInfo::Progress },
+        { StatisticsCol::chatMessages, &Config::C_Statistics::C_DatabaseInfo::Progress },
+        { StatisticsCol::commandsExecuted, &Config::C_Statistics::C_DatabaseInfo::Progress }
+    });
+
+    static_assert(kStatistics.size() == magic_enum::enum_count<StatisticType>());
+    static_assert(kStatistics.size() == magic_enum::enum_count<StatisticsCol>());
+
+    struct MovementState {
+        double x = 0.0;
+        double y = 0.0;
+        double z = 0.0;
+        int dimension = 0;
+        bool initialized = false;
+    };
+
+    struct CachedValue {
+        int value = 0;
+        bool dirty = false;
+    };
+
+    inline const StatisticDescriptor& descriptorOf(StatisticType type) noexcept {
+        auto index = static_cast<std::size_t>(type);
+        return index < kStatistics.size() ? kStatistics[index] : kStatistics.front();
+    }
+
+    inline StatisticsCol toStatisticsColumn(StatisticType type) noexcept {
+        return descriptorOf(type).column;
+    }
+
+    inline int saturatingAdd(int left, int right) noexcept {
+        auto sum = static_cast<std::int64_t>(left) + right;
+        if (sum > std::numeric_limits<int>::max())
+            return std::numeric_limits<int>::max();
+        if (sum < std::numeric_limits<int>::min())
+            return std::numeric_limits<int>::min();
+        return static_cast<int>(sum);
+    }
+
+    inline Player* resolveAttackingPlayer(ActorDamageSource const& source, Actor const* victim) {
+        if (!source.isEntitySource())
+            return nullptr;
+
+        auto level = ll::service::getLevel();
+        if (!level)
+            return nullptr;
+
+        auto id = source.isChildEntitySource() ? source.getEntityUniqueID() : source.getDamagingEntityUniqueID();
+        Actor* attacker = level->fetchEntity(id, false);
+        if (!attacker || !attacker->isPlayer() || attacker == victim)
+            return nullptr;
+
+        return static_cast<Player*>(attacker);
+    }
+
+    inline std::optional<StatisticType> classifyInteraction(std::string_view name) {
+        static constexpr std::array<std::pair<std::string_view, StatisticType>, 26> kBlocks{ {
+            { "minecraft:chest", StatisticType::chestOpened },
+            { "minecraft:trapped_chest", StatisticType::chestOpened },
+            { "minecraft:barrel", StatisticType::barrelOpened },
+            { "minecraft:ender_chest", StatisticType::enderChestOpened },
+            { "minecraft:crafting_table", StatisticType::craftingTableUsed },
+            { "minecraft:furnace", StatisticType::furnaceUsed },
+            { "minecraft:lit_furnace", StatisticType::furnaceUsed },
+            { "minecraft:blast_furnace", StatisticType::blastFurnaceUsed },
+            { "minecraft:lit_blast_furnace", StatisticType::blastFurnaceUsed },
+            { "minecraft:smoker", StatisticType::smokerUsed },
+            { "minecraft:lit_smoker", StatisticType::smokerUsed },
+            { "minecraft:enchanting_table", StatisticType::enchantingTableUsed },
+            { "minecraft:anvil", StatisticType::anvilUsed },
+            { "minecraft:chipped_anvil", StatisticType::anvilUsed },
+            { "minecraft:damaged_anvil", StatisticType::anvilUsed },
+            { "minecraft:beacon", StatisticType::beaconUsed },
+            { "minecraft:brewing_stand", StatisticType::brewingStandUsed },
+            { "minecraft:lectern", StatisticType::lecternUsed },
+            { "minecraft:loom", StatisticType::loomUsed },
+            { "minecraft:smithing_table", StatisticType::smithingTableUsed },
+            { "minecraft:stonecutter", StatisticType::stonecutterUsed },
+            { "minecraft:stonecutter_block", StatisticType::stonecutterUsed },
+            { "minecraft:cartography_table", StatisticType::cartographyTableUsed },
+            { "minecraft:grindstone", StatisticType::grindstoneUsed },
+            { "minecraft:composter", StatisticType::composterUsed },
+            { "minecraft:cake", StatisticType::cakeEaten }
+        } };
+
+        for (auto const& [block, type] : kBlocks) {
+            if (name == block)
+                return type;
         }
 
-        return StatisticsCol::onlinetime;
+        if (name.find("shulker_box") != std::string_view::npos)
+            return StatisticType::shulkerBoxOpened;
+
+        if (name == "minecraft:campfire" || name == "minecraft:soul_campfire")
+            return StatisticType::campfireUsed;
+
+        if (name == "minecraft:bed" || name.find("_bed") != std::string_view::npos)
+            return StatisticType::bedUsed;
+
+        return std::nullopt;
     }
 }
 
@@ -87,10 +255,12 @@ namespace LOICollection::server::Plugins {
     };
 
     struct StatisticsPlugin::Impl {
-        std::unordered_map<std::string, std::string> mOnilneTime;
+        std::unordered_map<std::string, std::int64_t> mOnlineTime;
+        std::unordered_map<std::string, MovementState> mMovement;
 
         std::mutex mCacheMutex;
-        std::unordered_map<std::string, std::unordered_map<std::string, int>> mCache;
+        std::mutex mFlushMutex;
+        std::unordered_map<std::string, std::unordered_map<StatisticsCol, CachedValue>> mCache;
 
         std::atomic<bool> mRegistered{ false };
 
@@ -136,70 +306,162 @@ namespace LOICollection::server::Plugins {
         return this->mImpl->logger;
     }
 
-    void StatisticsPlugin::startWirteDatabaseTask() {
-        this->mImpl->mTimerManager->loopSchedule("WirteDatabaseTask", std::chrono::minutes(this->mImpl->options.RefreshIntervalInMinutes), [this]() -> void {
+    bool StatisticsPlugin::isEnabled(StatisticType type) {
+        return this->mImpl->options.DatabaseInfo.*(descriptorOf(type).toggle);
+    }
+
+    void StatisticsPlugin::recordUuid(const std::string& uuid, StatisticType type, int value) {
+        if (value == 0 || !this->isEnabled(type))
+            return;
+
+        this->addStatisticUuid(uuid, type, value).or_else(modules::defaultErrorHandler<StatisticsPlugin>);
+    }
+
+    void StatisticsPlugin::record(Player& player, StatisticType type, int value) {
+        if (value == 0 || player.isSimulatedPlayer())
+            return;
+
+        this->recordUuid(player.getUuid().asString(), type, value);
+    }
+
+    void StatisticsPlugin::flushDatabase() {
+        if (!this->isValid())
+            return;
+
+        std::lock_guard flushLock(this->mImpl->mFlushMutex);
+
+        std::unordered_map<std::string, std::unordered_map<StatisticsCol, int>> snapshot;
+        {
+            std::lock_guard lock(this->mImpl->mCacheMutex);
+            for (auto const& [uuid, columns] : this->mImpl->mCache) {
+                for (auto const& [column, entry] : columns) {
+                    if (entry.dirty)
+                        snapshot[uuid].emplace(column, entry.value);
+                }
+            }
+        }
+
+        if (snapshot.empty())
+            return;
+
+        auto transaction = this->mImpl->statistics->tx();
+        if (!transaction.has_value()) {
+            modules::defaultErrorHandler<StatisticsPlugin>(transaction.error());
+            return;
+        }
+
+        auto& batch = transaction.value();
+        for (auto const& [uuid, columns] : snapshot) {
+            for (auto const& [column, value] : columns) {
+                auto result = batch.set(uuid, column, value);
+                if (!result.has_value()) {
+                    auto rollbacked = batch.rollback();
+                    if (!rollbacked.has_value())
+                        modules::defaultErrorHandler<StatisticsPlugin>(rollbacked.error());
+
+                    modules::defaultErrorHandler<StatisticsPlugin>(result.error());
+                    return;
+                }
+            }
+        }
+
+        auto committed = batch.commit();
+        if (!committed.has_value()) {
+            modules::defaultErrorHandler<StatisticsPlugin>(committed.error());
+            return;
+        }
+
+        std::lock_guard lock(this->mImpl->mCacheMutex);
+        for (auto const& [uuid, columns] : snapshot) {
+            auto it = this->mImpl->mCache.find(uuid);
+            if (it == this->mImpl->mCache.end())
+                continue;
+
+            for (auto const& [column, value] : columns) {
+                auto columnIt = it->second.find(column);
+                if (columnIt != it->second.end() && columnIt->second.value == value)
+                    it->second.erase(columnIt);
+            }
+
+            if (it->second.empty())
+                this->mImpl->mCache.erase(it);
+        }
+    }
+
+    void StatisticsPlugin::updateMovement(Player& player) {
+        if (!this->isEnabled(StatisticType::walkDistance))
+            return;
+
+        std::string uuid = player.getUuid().asString();
+
+        auto const& position = player.getPosition();
+        int dimension = static_cast<int>(player.getDimensionId());
+
+        auto& state = this->mImpl->mMovement[uuid];
+        if (!state.initialized || state.dimension != dimension) {
+            state.x = position.x;
+            state.y = position.y;
+            state.z = position.z;
+            state.dimension = dimension;
+            state.initialized = true;
+            return;
+        }
+
+        double dx = position.x - state.x;
+        double dy = position.y - state.y;
+        double dz = position.z - state.z;
+
+        state.x = position.x;
+        state.y = position.y;
+        state.z = position.z;
+
+        double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (distance > 64.0)
+            return;
+
+        bool flying = player.isFlying();
+        bool swimming = player.isInWater() || player.isSwimming();
+        bool sneaking = player.isSneaking();
+        bool sprinting = player.isSprinting();
+
+        double moved = (flying || swimming) ? distance : std::sqrt(dx * dx + dz * dz);
+        if (moved > 0.0) {
+            int cm = static_cast<int>(std::lround(moved * 100.0));
+            if (cm > 0) {
+                if (flying)
+                    this->recordUuid(uuid, StatisticType::flyDistance, cm);
+                else if (swimming)
+                    this->recordUuid(uuid, StatisticType::swimDistance, cm);
+                else if (sneaking)
+                    this->recordUuid(uuid, StatisticType::sneakDistance, cm);
+                else if (sprinting)
+                    this->recordUuid(uuid, StatisticType::sprintDistance, cm);
+                else
+                    this->recordUuid(uuid, StatisticType::walkDistance, cm);
+            }
+        }
+
+        if (!player.isOnGround() && dy < 0.0) {
+            int cm = static_cast<int>(std::lround(-dy * 100.0));
+            if (cm > 0)
+                this->recordUuid(uuid, StatisticType::fallDistance, cm);
+        }
+
+        if (flying)
+            this->recordUuid(uuid, StatisticType::flyTime, 1);
+        if (sneaking)
+            this->recordUuid(uuid, StatisticType::sneakTime, 1);
+        if (sprinting)
+            this->recordUuid(uuid, StatisticType::sprintTime, 1);
+    }
+
+    void StatisticsPlugin::startWriteDatabaseTask() {
+        auto interval = std::max(1, this->mImpl->options.RefreshIntervalInMinutes);
+        this->mImpl->mTimerManager->loopSchedule("WriteDatabaseTask", std::chrono::minutes(interval), [this]() -> void {
             if (!this->mImpl->WriteDatabaseTaskRunning.load(std::memory_order_acquire))
                 return;
-            
-            std::unordered_map<std::string, std::unordered_map<std::string, int>> snapshot;
-            {
-                std::lock_guard lock(this->mImpl->mCacheMutex);
-                if (this->mImpl->mCache.empty())
-                    return;
 
-                snapshot = this->mImpl->mCache;
-            }
-
-            auto transaction = this->mImpl->statistics->tx();
-            if (!transaction.has_value()) {
-                modules::defaultErrorHandler<StatisticsPlugin>(transaction.error());
-
-                return;
-            }
-
-            auto& batch = transaction.value();
-
-            for (const auto& it : snapshot) {
-                for (const auto& it2 : it.second) {
-                    auto column = magic_enum::enum_cast<StatisticsCol>(it2.first);
-                    if (!column.has_value())
-                        continue;
-
-                    auto result = batch.set(it.first, *column, it2.second);
-                    if (!result.has_value()) {
-                        auto rollbacked = batch.rollback();
-                        if (!rollbacked.has_value())
-                            modules::defaultErrorHandler<StatisticsPlugin>(rollbacked.error());
-
-                        modules::defaultErrorHandler<StatisticsPlugin>(result.error());
-
-                        return;
-                    }
-                }
-            }
-
-            auto committed = batch.commit();
-            if (!committed.has_value()) {
-                modules::defaultErrorHandler<StatisticsPlugin>(committed.error());
-
-                return;
-            }
-
-            std::lock_guard lock(this->mImpl->mCacheMutex);
-            for (const auto& [uuid, columns] : snapshot) {
-                auto it = this->mImpl->mCache.find(uuid);
-                if (it == this->mImpl->mCache.end())
-                    continue;
-
-                for (const auto& [table, value] : columns) {
-                    auto column = it->second.find(table);
-                    if (column != it->second.end() && column->second == value)
-                        it->second.erase(column);
-                }
-
-                if (it->second.empty())
-                    this->mImpl->mCache.erase(it);
-            }
+            this->flushDatabase();
         });
     }
 
@@ -259,8 +521,8 @@ namespace LOICollection::server::Plugins {
                 form::GUIManager::getInstance().registerValue("statistics.names", [this](Player&) -> ll::Expected<frontend::ArrayRef> {
                     auto values = std::make_shared<frontend::ArrayValue>();
 
-                    for (auto type : magic_enum::enum_entries<StatisticType>()) {
-                        auto name = this->getStatisticName(type.first);
+                    for (auto type : magic_enum::enum_values<StatisticType>()) {
+                        auto name = this->getStatisticName(type);
                         if (!name.has_value())
                             return ll::Unexpected(name.error());
 
@@ -324,73 +586,142 @@ namespace LOICollection::server::Plugins {
     void StatisticsPlugin::listenEvent() {
         this->mImpl->WriteDatabaseTaskRunning.store(true, std::memory_order_release);
 
-        this->startWirteDatabaseTask();
+        this->startWriteDatabaseTask();
 
         ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
-        this->mImpl->mListeners.emplace("PlayerConnect", eventBus.emplaceListener<ll::event::PlayerConnectEvent>([this, option = this->mImpl->options.DatabaseInfo](ll::event::PlayerConnectEvent& event) mutable -> void {
+
+        this->mImpl->mListeners.emplace("PlayerConnect", eventBus.emplaceListener<ll::event::PlayerConnectEvent>([this](ll::event::PlayerConnectEvent& event) -> void {
             if (event.self().isSimulatedPlayer())
                 return;
-            
-            if (option.OnlineTime)
-                this->mImpl->mOnilneTime.emplace(event.self().getUuid().asString(), SystemUtils::getNowTime());
-            
-            if (option.Join)
-                this->addStatistic(event.self(), StatisticType::join, 1).or_else(modules::defaultErrorHandler<StatisticsPlugin>);
+
+            std::string uuid = event.self().getUuid().asString();
+            this->mImpl->mOnlineTime[uuid] = SystemUtils::getEpochSeconds();
+            this->recordUuid(uuid, StatisticType::join, 1);
         }));
 
-        this->mImpl->mListeners.emplace("PlayerDisconnect", eventBus.emplaceListener<ll::event::PlayerDisconnectEvent>([this, option = this->mImpl->options.DatabaseInfo](ll::event::PlayerDisconnectEvent& event) mutable -> void {
+        this->mImpl->mListeners.emplace("PlayerDisconnect", eventBus.emplaceListener<ll::event::PlayerDisconnectEvent>([this](ll::event::PlayerDisconnectEvent& event) -> void {
             if (event.self().isSimulatedPlayer())
                 return;
-            
-            std::string mUuid = event.self().getUuid().asString();
-            
-            if (option.OnlineTime) {
-                int mOnlineTime = SystemUtils::toInt(
-                    SystemUtils::getTimeSpan(SystemUtils::getNowTime(), this->mImpl->mOnilneTime[mUuid], "0")
-                );
 
-                this->addStatistic(event.self(), StatisticType::onlinetime, mOnlineTime).or_else(modules::defaultErrorHandler<StatisticsPlugin>);
+            std::string uuid = event.self().getUuid().asString();
+            if (auto it = this->mImpl->mOnlineTime.find(uuid); it != this->mImpl->mOnlineTime.end()) {
+                auto elapsed = SystemUtils::getEpochSeconds() - it->second;
+                int seconds = static_cast<int>(std::clamp<std::int64_t>(elapsed, 0, std::numeric_limits<int>::max()));
+                this->recordUuid(uuid, StatisticType::onlinetime, seconds);
+                this->mImpl->mOnlineTime.erase(it);
+            }
 
-                this->mImpl->mOnilneTime.erase(mUuid);
+            this->mImpl->mMovement.erase(uuid);
+
+            std::lock_guard lock(this->mImpl->mCacheMutex);
+            if (auto it = this->mImpl->mCache.find(uuid); it != this->mImpl->mCache.end()) {
+                bool dirty = std::ranges::any_of(it->second, [](auto const& entry) -> bool {
+                    return entry.second.dirty;
+                });
+                if (!dirty)
+                    this->mImpl->mCache.erase(it);
             }
         }));
 
-        this->mImpl->mListeners.emplace("MobDie", eventBus.emplaceListener<ll::event::MobDieEvent>([this, option = this->mImpl->options.DatabaseInfo](ll::event::MobDieEvent& event) mutable -> void {
-            if (option.Kill) {
-                Actor* mSource = ll::service::getLevel()->fetchEntity(
-                    event.source().isChildEntitySource() ? event.source().getEntityUniqueID() : event.source().getDamagingEntityUniqueID(), false
-                );
+        this->mImpl->mListeners.emplace("PlayerDie", eventBus.emplaceListener<ll::event::PlayerDieEvent>([this](ll::event::PlayerDieEvent& event) -> void {
+            Player& player = event.self();
+            this->record(player, StatisticType::deaths, 1);
 
-                if (mSource && mSource->isPlayer() && event.self().isPlayer())
-                    this->addStatistic(*static_cast<Player*>(mSource), StatisticType::kills, 1).or_else(modules::defaultErrorHandler<StatisticsPlugin>);
+            if (auto* attacker = resolveAttackingPlayer(event.source(), &player))
+                this->record(*attacker, StatisticType::playerKills, 1);
+        }));
+
+        this->mImpl->mListeners.emplace("MobDie", eventBus.emplaceListener<ll::event::MobDieEvent>([this](ll::event::MobDieEvent& event) -> void {
+            if (event.self().isPlayer())
+                return;
+
+            if (auto* attacker = resolveAttackingPlayer(event.source(), &event.self()))
+                this->record(*attacker, StatisticType::kills, 1);
+        }));
+
+        this->mImpl->mListeners.emplace("PlayerPlacedBlock", eventBus.emplaceListener<ll::event::PlayerPlacedBlockEvent>([this](ll::event::PlayerPlacedBlockEvent& event) -> void {
+            this->record(event.self(), StatisticType::place, 1);
+        }));
+
+        this->mImpl->mListeners.emplace("PlayerDestroyBlock", eventBus.emplaceListener<ll::event::PlayerDestroyBlockEvent>([this](ll::event::PlayerDestroyBlockEvent& event) -> void {
+            this->record(event.self(), StatisticType::destroy, 1);
+        }));
+
+        this->mImpl->mListeners.emplace("PlayerRespawn", eventBus.emplaceListener<ll::event::PlayerRespawnEvent>([this](ll::event::PlayerRespawnEvent& event) -> void {
+            this->record(event.self(), StatisticType::respawn, 1);
+        }));
+
+        this->mImpl->mListeners.emplace("PlayerJump", eventBus.emplaceListener<ll::event::PlayerJumpEvent>([this](ll::event::PlayerJumpEvent& event) -> void {
+            this->record(event.self(), StatisticType::jump, 1);
+        }));
+
+        this->mImpl->mListeners.emplace("PlayerAttack", eventBus.emplaceListener<ll::event::PlayerAttackEvent>([this](ll::event::PlayerAttackEvent& event) -> void {
+            this->record(event.self(), StatisticType::attacks, 1);
+        }));
+
+        this->mImpl->mListeners.emplace("ActorHurt", eventBus.emplaceListener<ll::event::ActorHurtEvent>([this](ll::event::ActorHurtEvent& event) -> void {
+            int damage = static_cast<int>(std::lround(event.damage()));
+            if (damage <= 0)
+                return;
+
+            Actor& victim = event.self();
+            if (victim.isPlayer())
+                this->record(static_cast<Player&>(victim), StatisticType::damageTaken, damage);
+
+            if (auto* attacker = resolveAttackingPlayer(event.source(), &victim))
+                this->record(*attacker, StatisticType::damageDealt, damage);
+        }));
+
+        this->mImpl->mListeners.emplace("PlayerChat", eventBus.emplaceListener<ll::event::PlayerChatEvent>([this](ll::event::PlayerChatEvent& event) -> void {
+            this->record(event.self(), StatisticType::chatMessages, 1);
+        }));
+
+        this->mImpl->mListeners.emplace("PlayerAddExperience", eventBus.emplaceListener<ll::event::PlayerAddExperienceEvent>([this](ll::event::PlayerAddExperienceEvent& event) -> void {
+            if (int experience = event.experience(); experience > 0)
+                this->record(event.self(), StatisticType::xpGained, experience);
+        }));
+
+        this->mImpl->mListeners.emplace("PlayerUseItem", eventBus.emplaceListener<ll::event::PlayerUseItemEvent>([this](ll::event::PlayerUseItemEvent& event) -> void {
+            if (!event.item().isNull())
+                this->record(event.self(), StatisticType::itemUsed, 1);
+        }));
+
+        this->mImpl->mListeners.emplace("PlayerPickUpItem", eventBus.emplaceListener<ll::event::PlayerPickUpItemEvent>([this](ll::event::PlayerPickUpItemEvent& event) -> void {
+            int count = event.orgCount();
+            if (count <= 0)
+                count = 1;
+
+            this->record(event.self(), StatisticType::itemPickedUp, count);
+        }));
+
+        this->mImpl->mListeners.emplace("PlayerInteractBlock", eventBus.emplaceListener<ll::event::PlayerInteractBlockEvent>([this](ll::event::PlayerInteractBlockEvent& event) -> void {
+            if (auto block = event.block(); block && !block->isAir()) {
+                this->record(event.self(), StatisticType::blockInteract, 1);
+
+                if (auto type = classifyInteraction(std::string_view(block->getTypeName())))
+                    this->record(event.self(), *type, 1);
             }
-
-            if (event.self().isPlayer() && option.Death)
-                this->addStatistic(static_cast<Player&>(event.self()), StatisticType::deaths, 1).or_else(modules::defaultErrorHandler<StatisticsPlugin>);
         }));
 
-        this->mImpl->mListeners.emplace("PlayerPlaceBlock", eventBus.emplaceListener<ll::event::PlayerPlacedBlockEvent>([this, option = this->mImpl->options.DatabaseInfo](ll::event::PlayerPlacedBlockEvent& event) mutable -> void {
-            if (event.self().isSimulatedPlayer())
+        this->mImpl->mListeners.emplace("ExecutingCommand", eventBus.emplaceListener<ll::event::ExecutingCommandEvent>([this](ll::event::ExecutingCommandEvent& event) -> void {
+            auto const& context = event.commandContext();
+            if (context.mOrigin == nullptr)
                 return;
-            
-            if (option.Place)
-                this->addStatistic(event.self(), StatisticType::place, 1).or_else(modules::defaultErrorHandler<StatisticsPlugin>);
+
+            Actor* entity = context.mOrigin->getEntity();
+            if (entity == nullptr || !entity->isType(ActorType::Player))
+                return;
+
+            this->record(static_cast<Player&>(*entity), StatisticType::commandsExecuted, 1);
         }));
 
-        this->mImpl->mListeners.emplace("PlayerDestroyBlock", eventBus.emplaceListener<ll::event::PlayerDestroyBlockEvent>([this, option = this->mImpl->options.DatabaseInfo](ll::event::PlayerDestroyBlockEvent& event) mutable -> void {
-            if (event.self().isSimulatedPlayer())
-                return;
-            
-            if (option.Destroy)
-                this->addStatistic(event.self(), StatisticType::destroy, 1).or_else(modules::defaultErrorHandler<StatisticsPlugin>);
-        }));
+        this->mImpl->mListeners.emplace("ServerLevelTick", eventBus.emplaceListener<ll::event::ServerLevelTickEvent>([this](ll::event::ServerLevelTickEvent& event) -> void {
+            event.level().forEachPlayer([this](Player& player) -> bool {
+                if (!player.isSimulatedPlayer())
+                    this->updateMovement(player);
 
-        this->mImpl->mListeners.emplace("PlayerRespawn", eventBus.emplaceListener<ll::event::PlayerRespawnEvent>([this, option = this->mImpl->options.DatabaseInfo](ll::event::PlayerRespawnEvent& event) mutable -> void {
-            if (event.self().isSimulatedPlayer())
-                return;
-            
-            if (option.Respawn)
-                this->addStatistic(event.self(), StatisticType::respawn, 1).or_else(modules::defaultErrorHandler<StatisticsPlugin>);
+                return true;
+            });
         }));
     }
 
@@ -404,6 +735,8 @@ namespace LOICollection::server::Plugins {
         this->mImpl->WriteDatabaseTaskRunning.store(false, std::memory_order_release);
 
         this->mImpl->mTimerManager->cancelAll();
+        this->mImpl->mOnlineTime.clear();
+        this->mImpl->mMovement.clear();
     }
 
     ll::Expected<void> StatisticsPlugin::setExecutor(const ll::coro::Executor& executor) {
@@ -419,17 +752,7 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(StatisticsPluginErrorCode::Invalid));
 
-        switch (type) {
-            case StatisticType::onlinetime: return "onlinetime";
-            case StatisticType::kills: return "kill";
-            case StatisticType::deaths: return "death";
-            case StatisticType::place: return "place";
-            case StatisticType::destroy: return "destroy";
-            case StatisticType::respawn: return "respawn";
-            case StatisticType::join: return "joins";
-        }
-
-        return "Unknown";
+        return std::string(magic_enum::enum_name(toStatisticsColumn(type)));
     }
 
     ll::Expected<std::string> StatisticsPlugin::getPlayerInfo(const std::string& uuid) {
@@ -444,7 +767,7 @@ namespace LOICollection::server::Plugins {
         int limit
     ) {
         std::ranges::sort(data, [](const auto& a, const auto& b) {
-            return a.second > b.second;
+            return a.second != b.second ? a.second > b.second : a.first < b.first;
         });
 
         if (limit > 0 && static_cast<int>(data.size()) > limit)
@@ -467,88 +790,79 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(StatisticsPluginErrorCode::Invalid));
 
-        return this->getStatisticName(type)
-            .and_then([this, type, limit](const std::string& table) -> ll::Expected<std::vector<std::pair<std::string, int>>> {
-                if (table.empty())
-                    return std::vector<std::pair<std::string, int>>{};
+        StatisticsCol column = toStatisticsColumn(type);
+        std::string columnName(magic_enum::enum_name(column));
 
-                std::unordered_map<std::string, int> cached;
-                {
-                    std::lock_guard lock(this->mImpl->mCacheMutex);
-                    for (const auto& [uuid, columns] : this->mImpl->mCache) {
-                        auto it = columns.find(table);
-                        if (it != columns.end())
-                            cached.emplace(uuid, it->second);
-                    }
-                }
+        std::unordered_map<std::string, int> cached;
+        {
+            std::lock_guard lock(this->mImpl->mCacheMutex);
+            for (auto const& [uuid, columns] : this->mImpl->mCache) {
+                if (auto it = columns.find(column); it != columns.end())
+                    cached.emplace(uuid, it->second.value);
+            }
+        }
 
-                auto rows = this->mImpl->statistics->getRows();
-                if (!rows.has_value())
-                    return ll::Unexpected(rows.error());
+        auto rows = this->mImpl->statistics->getRows();
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
 
-                std::vector<std::string> keys;
-                std::unordered_map<std::string, int> stored;
-                keys.reserve(rows->size() + cached.size());
-                stored.reserve(rows->size());
+        std::vector<std::string> keys;
+        std::unordered_map<std::string, int> stored;
+        std::unordered_set<std::string> seen;
+        keys.reserve(rows->size() + cached.size());
+        stored.reserve(rows->size());
+        seen.reserve(rows->size() + cached.size());
 
-                for (const auto& [uuid, row] : *rows) {
-                    auto it = row.find(table);
-                    stored.emplace(uuid, it == row.end() ? 0 : SystemUtils::toInt(it->second, 0));
-                    keys.push_back(uuid);
-                }
+        for (auto const& [uuid, row] : *rows) {
+            auto it = row.find(columnName);
+            stored.emplace(uuid, it == row.end() ? 0 : SystemUtils::toInt(it->second, 0));
+            if (seen.emplace(uuid).second)
+                keys.push_back(uuid);
+        }
 
-                for (const auto& entry : cached) {
-                    if (std::find(keys.begin(), keys.end(), entry.first) == keys.end())
-                        keys.push_back(entry.first);
-                }
+        for (auto const& entry : cached) {
+            if (seen.emplace(entry.first).second)
+                keys.push_back(entry.first);
+        }
 
-                if (limit > 0 && keys.size() > static_cast<std::size_t>(limit))
-                    keys.resize(static_cast<std::size_t>(limit));
+        if (limit > 0 && keys.size() > static_cast<std::size_t>(limit))
+            keys.resize(static_cast<std::size_t>(limit));
 
-                std::vector<std::pair<std::string, int>> out;
-                out.reserve(keys.size());
-                for (const auto& key : keys) {
-                    auto it = cached.find(key);
-                    if (it != cached.end()) {
-                        out.emplace_back(key, it->second);
-                        continue;
-                    }
+        std::vector<std::pair<std::string, int>> out;
+        out.reserve(keys.size());
+        for (auto const& key : keys) {
+            if (auto it = cached.find(key); it != cached.end()) {
+                out.emplace_back(key, it->second);
+                continue;
+            }
 
-                    auto storedIt = stored.find(key);
-                    out.emplace_back(key, storedIt == stored.end() ? 0 : storedIt->second);
-                }
+            auto storedIt = stored.find(key);
+            out.emplace_back(key, storedIt == stored.end() ? 0 : storedIt->second);
+        }
 
-                return out;
-            });
+        return out;
     }
 
     ll::Expected<int> StatisticsPlugin::getStatistic(const std::string& uuid, StatisticType type) {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(StatisticsPluginErrorCode::Invalid));
 
-        return this->getStatisticName(type)
-            .and_then([this, type, uuid](const std::string& table) -> ll::Expected<int> {
-                if (table.empty())
-                    return 0;
+        StatisticsCol column = toStatisticsColumn(type);
+        {
+            std::lock_guard lock(this->mImpl->mCacheMutex);
+            if (auto it = this->mImpl->mCache.find(uuid); it != this->mImpl->mCache.end()) {
+                if (auto columnIt = it->second.find(column); columnIt != it->second.end())
+                    return columnIt->second.value;
+            }
+        }
 
-                {
-                    std::lock_guard lock(this->mImpl->mCacheMutex);
-                    auto it = this->mImpl->mCache.find(uuid);
-                    if (it != this->mImpl->mCache.end()) {
-                        auto column = it->second.find(table);
-                        if (column != it->second.end())
-                            return column->second;
-                    }
-                }
+        return this->mImpl->statistics->get<int>(uuid, column, 0)
+            .transform([this, &uuid, column](int result) -> int {
+                std::lock_guard lock(this->mImpl->mCacheMutex);
+                auto& columns = this->mImpl->mCache[uuid];
+                auto it = columns.try_emplace(column, CachedValue{ result, false }).first;
 
-                return this->mImpl->statistics->get<int>(uuid, toStatisticsColumn(type), 0)
-                    .transform([this, uuid, table](int result) -> int {
-                        std::lock_guard lock(this->mImpl->mCacheMutex);
-                        auto& columns = this->mImpl->mCache[uuid];
-                        auto it = columns.try_emplace(table, result).first;
-
-                        return it->second;
-                    });
+                return it->second.value;
             });
     }
 
@@ -559,39 +873,46 @@ namespace LOICollection::server::Plugins {
         return this->getStatistic(player.getUuid().asString(), type);
     }
 
+    ll::Expected<void> StatisticsPlugin::addStatisticUuid(const std::string& uuid, StatisticType type, int value) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(StatisticsPluginErrorCode::Invalid));
+
+        if (value == 0)
+            return {};
+
+        StatisticsCol column = toStatisticsColumn(type);
+        {
+            std::lock_guard lock(this->mImpl->mCacheMutex);
+            if (auto it = this->mImpl->mCache.find(uuid); it != this->mImpl->mCache.end()) {
+                if (auto columnIt = it->second.find(column); columnIt != it->second.end()) {
+                    columnIt->second.value = saturatingAdd(columnIt->second.value, value);
+                    columnIt->second.dirty = true;
+                    return {};
+                }
+            }
+        }
+
+        return this->mImpl->statistics->get<int>(uuid, column, 0)
+            .transform([this, &uuid, column, value](int result) -> void {
+                std::lock_guard lock(this->mImpl->mCacheMutex);
+                auto& columns = this->mImpl->mCache[uuid];
+                auto [it, inserted] = columns.try_emplace(column, CachedValue{ saturatingAdd(result, value), true });
+                if (!inserted) {
+                    it->second.value = saturatingAdd(it->second.value, value);
+                    it->second.dirty = true;
+                }
+            });
+    }
+
     ll::Expected<void> StatisticsPlugin::addStatistic(Player& player, StatisticType type, int value) {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(StatisticsPluginErrorCode::Invalid));
 
-        std::string uuid = player.getUuid().asString();
-        
-        return this->getStatisticName(type)
-            .and_then([this, type, value, uuid](const std::string& table) -> ll::Expected<void> {
-                if (table.empty())
-                    return {};
-
-                {
-                    std::lock_guard lock(this->mImpl->mCacheMutex);
-                    auto& columns = this->mImpl->mCache[uuid];
-                    if (auto it = columns.find(table); it != columns.end()) {
-                        it->second += value;
-                        return {};
-                    }
-                }
-
-                return this->mImpl->statistics->get<int>(uuid, toStatisticsColumn(type), 0)
-                    .transform([this, value, uuid, table](int result) -> void {
-                        std::lock_guard lock(this->mImpl->mCacheMutex);
-                        auto& columns = this->mImpl->mCache[uuid];
-                        auto [it, inserted] = columns.try_emplace(table, result + value);
-                        if (!inserted)
-                            it->second += value;
-                    });
-            });
+        return this->addStatisticUuid(player.getUuid().asString(), type, value);
     }
 
     bool StatisticsPlugin::isValid() {
-        return this->getLogger() != nullptr && this->mImpl->statistics.has_value() && this->mImpl->language.has_value();
+        return this->mImpl->logger != nullptr && this->mImpl->statistics.has_value() && this->mImpl->language.has_value();
     }
 
     int StatisticsPlugin::getRankingPlayerCount() {
@@ -628,15 +949,21 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->options.ModuleEnabled)
             return false;
 
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
+            this->unlistenEvent();
+            this->flushDatabase();
+        }
+
         this->mImpl->db.reset();
         this->mImpl->db2.reset();
         this->mImpl->statistics.reset();
         this->mImpl->language.reset();
         this->mImpl->logger.reset();
         this->mImpl->options = {};
-
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
-            this->unlistenEvent();
+        {
+            std::lock_guard lock(this->mImpl->mCacheMutex);
+            this->mImpl->mCache.clear();
+        }
 
         return true;
     }
@@ -670,6 +997,7 @@ namespace LOICollection::server::Plugins {
             return false;
 
         this->unlistenEvent();
+        this->flushDatabase();
 
         return this->getDatabase()->exec("VACUUM;")
             .transform([this]() -> bool {

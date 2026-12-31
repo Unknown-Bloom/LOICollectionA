@@ -247,7 +247,12 @@ When you upgrade the plugin version, newly added configuration items are automat
                     "Place": true, // Whether to enable block place statistics
                     "Destroy": true, // Whether to enable block destroy statistics
                     "Respawn": true, // Whether to enable respawn statistics
-                    "Join": true // Whether to enable join server statistics
+                    "Join": true, // Whether to enable join server statistics
+                    "Movement": true, // Whether to enable movement and state statistics (distance, jumps, sneak/sprint/fly time)
+                    "Combat": true, // Whether to enable combat statistics (player kills, damage, attacks)
+                    "Item": true, // Whether to enable item statistics (use, pickup)
+                    "Interaction": true, // Whether to enable block interaction statistics
+                    "Progress": true // Whether to enable progress statistics (experience, chat, commands)
                 }
             }
         },

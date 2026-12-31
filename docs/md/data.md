@@ -247,7 +247,12 @@
                     "Place": true, // 是否启用放置方块统计
                     "Destroy": true, // 是否启用破坏方块统计
                     "Respawn": true, // 是否启用重生统计
-                    "Join": true // 是否启用加入服务器统计
+                    "Join": true, // 是否启用加入服务器统计
+                    "Movement": true, // 是否启用移动与状态统计（距离、跳跃、潜行/疾跑/飞行时间）
+                    "Combat": true, // 是否启用战斗统计（玩家击杀、伤害、攻击）
+                    "Item": true, // 是否启用物品统计（使用、拾取）
+                    "Interaction": true, // 是否启用方块交互统计
+                    "Progress": true // 是否启用进度统计（经验、聊天、命令）
                 }
             }
         },

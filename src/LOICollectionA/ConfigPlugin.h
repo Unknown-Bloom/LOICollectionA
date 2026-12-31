@@ -259,6 +259,11 @@ namespace Config {
             bool Destroy = true;
             bool Respawn = true;
             bool Join = true;
+            bool Movement = true;
+            bool Combat = true;
+            bool Item = true;
+            bool Interaction = true;
+            bool Progress = true;
         } DatabaseInfo;
     };
 
