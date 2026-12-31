@@ -151,7 +151,7 @@ namespace LOICollection::server::Plugins::detail {
     });
 
     static_assert(kStatistics.size() == magic_enum::enum_count<StatisticType>());
-    static_assert(kStatistics.size() == magic_enum::enum_count<StatisticsCol>());
+    static_assert(kStatistics.size() + 1 == magic_enum::enum_count<StatisticsCol>());
 
     struct MovementState {
         double x = 0.0;
