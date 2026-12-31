@@ -2,6 +2,9 @@
 
 #include <memory>
 #include <string>
+#include <thread>
+#include <vector>
+#include <atomic>
 
 #include "LOICollectionA/base/ServiceContainer.h"
 
@@ -89,4 +92,49 @@ TEST(ServiceContainerTest, ClearAll) {
     container.clear();
     
     EXPECT_FALSE(container.isRegistered<ITestSvc>());
+}
+
+TEST(ServiceContainerTest, ConcurrentReadersAndWriters) {
+    ServiceContainer container;
+    container.registerInstance<ITestSvc>(std::make_shared<TestSvcImpl>(1), "shared");
+
+    std::atomic<bool> start{ false };
+    std::atomic<int> failures{ 0 };
+    std::vector<std::thread> workers;
+
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&container, &start, &failures]() {
+            while (!start.load(std::memory_order_acquire)) {}
+
+            for (int i = 0; i < 3000; ++i) {
+                auto service = container.getService<ITestSvc>("shared");
+                if (!service || service->value() != 1)
+                    failures.fetch_add(1, std::memory_order_relaxed);
+
+                if (!container.isRegistered<ITestSvc>("shared"))
+                    failures.fetch_add(1, std::memory_order_relaxed);
+
+                auto names = container.getServiceNames<ITestSvc>();
+                if (names.empty())
+                    failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+
+    workers.emplace_back([&container, &start, &failures]() {
+        while (!start.load(std::memory_order_acquire)) {}
+
+        for (int i = 0; i < 1500; ++i) {
+            container.registerInstance<ITestSvc>(std::make_shared<TestSvcImpl>(1), "shared");
+            if (!container.isRegistered<ITestSvc>("shared"))
+                failures.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    start.store(true, std::memory_order_release);
+
+    for (auto& worker : workers)
+        worker.join();
+
+    EXPECT_EQ(failures.load(), 0);
 }

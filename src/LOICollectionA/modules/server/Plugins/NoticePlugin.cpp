@@ -88,8 +88,9 @@ namespace LOICollection::server::Plugins {
         LRUKCache<std::string, bool> CloseCache;
 
         std::atomic<bool> mRegistered{ false };
+        std::atomic<bool> mLoaded{ false };
 
-        bool ModuleEnabled = false;
+        std::atomic<bool> ModuleEnabled{ false };
 
         std::shared_ptr<JsonStorage> db;
         std::shared_ptr<BlockRepository> db2;
@@ -591,8 +592,8 @@ namespace LOICollection::server::Plugins {
 
         std::string uuid = player.getUuid().asString();
 
-        if (this->mImpl->CloseCache.contains(uuid))
-            return *this->mImpl->CloseCache.get(uuid).value();
+        if (auto cached = this->mImpl->CloseCache.get(uuid); cached.has_value())
+            return *cached.value();
 
         return this->mImpl->notice->get<bool>(uuid, "close", false)
             .transform([this, uuid](bool value) -> bool {
@@ -614,7 +615,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool NoticePlugin::isValid() {
-        return this->getLogger() != nullptr && this->getDatabase() != nullptr && this->mImpl->notice.has_value();
+        return this->mImpl->mLoaded.load(std::memory_order_acquire);
     }
 
     std::string NoticePlugin::getName() {
@@ -647,14 +648,17 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->ModuleEnabled)
             return false;
 
-        this->mImpl->db.reset();
-        this->mImpl->db2.reset();
-        this->mImpl->notice.reset();
-        this->mImpl->logger.reset();
-        this->mImpl->ModuleEnabled = false;
-
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
             this->unlistenEvent();
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
+        }
+
+        this->mImpl->mLoaded.store(false, std::memory_order_release);
+        this->mImpl->logger.reset();
+        this->mImpl->notice.reset();
+        this->mImpl->db2.reset();
+        this->mImpl->db.reset();
+        this->mImpl->ModuleEnabled = false;
 
         return true;
     }
@@ -666,6 +670,7 @@ namespace LOICollection::server::Plugins {
         return NoticeTable::open(*this->mImpl->db2, "Notice")
             .and_then([this](NoticeTable table) -> ll::Expected<void> {
                 this->mImpl->notice.emplace(std::move(table));
+                this->mImpl->mLoaded.store(true, std::memory_order_release);
 
                 return this->registeryUI();
             }).transform([this]() -> bool {

@@ -56,6 +56,7 @@ namespace LOICollection::server::Plugins {
         Throttle mThrottle;
 
         std::atomic<bool> mRegistered{ false };
+        std::atomic<bool> mLoaded{ false };
 
         Config::C_Pvp options;
 
@@ -245,8 +246,8 @@ namespace LOICollection::server::Plugins {
 
         std::string mObject = player.getUuid().asString();
 
-        if (this->mImpl->PvpCache.contains(mObject)) 
-            return *this->mImpl->PvpCache.get(mObject).value();
+        if (auto cached = this->mImpl->PvpCache.get(mObject); cached.has_value())
+            return *cached.value();
 
         return this->mImpl->pvp->get<bool>(mObject, "enable", false)
             .transform([this, mObject](bool result) -> bool {
@@ -256,7 +257,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool PvpPlugin::isValid() {
-        return this->getLogger() != nullptr && this->mImpl->pvp.has_value();
+        return this->mImpl->mLoaded.load(std::memory_order_acquire);
     }
 
     std::string PvpPlugin::getName() {
@@ -275,6 +276,7 @@ namespace LOICollection::server::Plugins {
         this->mImpl->logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
         this->mImpl->options = ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get().ServerConfig.Plugins.Pvp;
         this->mImpl->mGuiPath = (std::filesystem::path(ServiceProvider::getInstance().getService<std::string>("GuiPath")->data()) / "pvp.lcui").string();
+        this->mImpl->mLoaded.store(true, std::memory_order_release);
 
         return true;
     }
@@ -283,13 +285,16 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->options.ModuleEnabled)
             return false;
 
-        this->mImpl->db.reset();
-        this->mImpl->pvp.reset();
-        this->mImpl->logger.reset();
-        this->mImpl->options = {};
-
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
             this->unlistenEvent();
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
+        }
+
+        this->mImpl->mLoaded.store(false, std::memory_order_release);
+        this->mImpl->logger.reset();
+        this->mImpl->pvp.reset();
+        this->mImpl->db.reset();
+        this->mImpl->options = {};
 
         return true;
     }

@@ -6,6 +6,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <ranges>
 #include <string>
 #include <vector>
@@ -92,6 +93,7 @@
 #include "LOICollectionA/data/sqlite/connection/ConnectionPool.h"
 
 #include "LOICollectionA/base/Wrapper.h"
+#include "LOICollectionA/base/EventListeners.h"
 #include "LOICollectionA/base/ServiceProvider.h"
 
 #include "LOICollectionA/ConfigPlugin.h"
@@ -158,7 +160,10 @@ namespace LOICollection::server::Plugins {
         std::shared_ptr<BehaviorEventLog> log;
         std::shared_ptr<ll::io::Logger> logger;
 
-        std::unordered_map<std::string, ll::event::ListenerPtr> mListeners;
+        modules::EventListeners mListeners;
+
+        mutable std::mutex mFlushMutex;
+        mutable std::mutex mBacktrackMutex;
 
         ll::thread::ThreadPoolExecutor mExecutor{ "BehavorEventPlugin", std::max(static_cast<size_t>(std::thread::hardware_concurrency()) - 2, static_cast<size_t>(2)) };
 
@@ -166,6 +171,7 @@ namespace LOICollection::server::Plugins {
 
         std::atomic<bool> WriteDatabaseTaskRunning{ true };
         std::atomic<bool> CleanDatabaseTaskRunning{ true };
+        std::atomic<bool> mLoaded{ false };
 
         std::shared_ptr<std::atomic<bool>> mBacktrackToken{ std::make_shared<std::atomic<bool>>(true) };
 
@@ -202,12 +208,10 @@ namespace LOICollection::server::Plugins {
         std::function<void(ll::event::Event&, Event&)> process,
         std::function<std::string(std::string, ll::event::Event&)> formatter
     ) {
-        auto& eventBus = ll::event::EventBus::getInstance();
-
-        auto listener = eventBus.emplaceListener<T>([this, name, type, id, config, process, formatter](T& event) mutable -> void {
+        this->mImpl->mListeners.add<T>(name, [this, name, type, id, config, process, formatter](T& event) mutable -> void {
             if (!config(BehaviorEventConfig::ModuleEnabled))
                 return;
-            
+
             Vec3 mPosition{};
             int mDimension = 0;
 
@@ -218,7 +222,7 @@ namespace LOICollection::server::Plugins {
                     return;
 
                 mDimension = event.self().getDimensionId();
-                
+
                 if constexpr (requires(const T& t) { { t.pos() }; }) {
                     mPosition = event.pos();
                 } else {
@@ -248,16 +252,6 @@ namespace LOICollection::server::Plugins {
             if (config(BehaviorEventConfig::OutputConsole))
                 this->getLogger()->info(formatter(tr({}, id), event));
         }, ll::event::EventPriority::Highest);
-
-        if (auto existing = mImpl->mListeners.find(name); existing != mImpl->mListeners.end()) {
-            eventBus.removeListener(existing->second);
-
-            existing->second = listener;
-
-            return;
-        }
-
-        mImpl->mListeners.emplace(name, listener);
     }
 
     ll::Expected<std::vector<BlockId>> BehaviorEventPlugin::select(
@@ -318,6 +312,7 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return;
 
+        std::lock_guard flushLock(this->mImpl->mFlushMutex);
         Event mEvent{};
 
         std::vector<Event> mEvents;
@@ -662,7 +657,10 @@ namespace LOICollection::server::Plugins {
     void BehaviorEventPlugin::listenEvent() {
         this->mImpl->WriteDatabaseTaskRunning.store(true, std::memory_order_release);
         this->mImpl->CleanDatabaseTaskRunning.store(true, std::memory_order_release);
-        this->mImpl->mBacktrackToken = std::make_shared<std::atomic<bool>>(true);
+        {
+            std::lock_guard lock(this->mImpl->mBacktrackMutex);
+            this->mImpl->mBacktrackToken = std::make_shared<std::atomic<bool>>(true);
+        }
 
         this->startWriteDatabaseTask();
         this->startCleanDatabaseTask();
@@ -971,17 +969,16 @@ namespace LOICollection::server::Plugins {
     }
 
     void BehaviorEventPlugin::unlistenEvent() {
-        ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
-        for (auto& listener : this->mImpl->mListeners)
-            eventBus.removeListener(listener.second);
-
         this->mImpl->mListeners.clear();
 
         this->mImpl->WriteDatabaseTaskRunning.store(false, std::memory_order_release);
         this->mImpl->CleanDatabaseTaskRunning.store(false, std::memory_order_release);
 
-        if (auto token = this->mImpl->mBacktrackToken)
-            token->store(false, std::memory_order_release);
+        {
+            std::lock_guard lock(this->mImpl->mBacktrackMutex);
+            if (auto token = this->mImpl->mBacktrackToken)
+                token->store(false, std::memory_order_release);
+        }
 
         this->mImpl->mTimerManager->cancelAndWaitAll();
     }
@@ -1187,7 +1184,11 @@ namespace LOICollection::server::Plugins {
 
         auto log = this->mImpl->log;
         auto logger = this->getLogger();
-        auto token = this->mImpl->mBacktrackToken;
+        std::shared_ptr<std::atomic<bool>> token;
+        {
+            std::lock_guard lock(this->mImpl->mBacktrackMutex);
+            token = this->mImpl->mBacktrackToken;
+        }
 
         this->mImpl->mExecutor.execute([log = std::move(log), logger = std::move(logger), query = std::move(query), token = std::move(token)]() mutable {
             auto prepared = BehaviorEventBacktrack::prepare(*log, query, logger);
@@ -1247,7 +1248,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool BehaviorEventPlugin::isValid() {
-        return this->getLogger() != nullptr && this->getBehaviorEventLog() != nullptr;
+        return this->mImpl->mLoaded.load(std::memory_order_acquire);
     }
 
     std::string BehaviorEventPlugin::getName() {
@@ -1284,6 +1285,7 @@ namespace LOICollection::server::Plugins {
 
         this->mImpl->logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
         this->mImpl->options = ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get().ServerConfig.Plugins.BehaviorEvent;
+        this->mImpl->mLoaded.store(true, std::memory_order_release);
 
         return true;
     }
@@ -1294,17 +1296,22 @@ namespace LOICollection::server::Plugins {
 
         if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
             this->unlistenEvent();
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
         } else {
             this->mImpl->WriteDatabaseTaskRunning.store(false, std::memory_order_release);
             this->mImpl->CleanDatabaseTaskRunning.store(false, std::memory_order_release);
-            if (auto token = this->mImpl->mBacktrackToken)
-                token->store(false, std::memory_order_release);
+            {
+                std::lock_guard lock(this->mImpl->mBacktrackMutex);
+                if (auto token = this->mImpl->mBacktrackToken)
+                    token->store(false, std::memory_order_release);
+            }
             this->mImpl->mTimerManager->cancelAndWaitAll();
         }
 
         if (this->mImpl->log)
             this->flushEvents();
 
+        this->mImpl->mLoaded.store(false, std::memory_order_release);
         this->mImpl->log.reset();
         this->mImpl->store.reset();
         this->mImpl->pool.reset();

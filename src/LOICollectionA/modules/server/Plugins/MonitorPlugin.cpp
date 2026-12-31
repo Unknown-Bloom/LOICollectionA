@@ -1,4 +1,5 @@
 #include <atomic>
+#include <mutex>
 #include <memory>
 #include <ranges>
 #include <string>
@@ -60,6 +61,7 @@
 #include "LOICollectionA/utils/mc-server/ScoreboardUtils.h"
 
 #include "LOICollectionA/base/Wrapper.h"
+#include "LOICollectionA/base/EventListeners.h"
 #include "LOICollectionA/base/ServiceProvider.h"
 
 #include "LOICollectionA/ConfigPlugin.h"
@@ -71,24 +73,24 @@ using I18nUtilsTools::tr;
 namespace LOICollection::server::Plugins {
     struct MonitorPlugin::Impl {
         std::vector<std::string> mInterceptTextObjectPacket;
+        mutable std::mutex mInterceptMutex;
 
         std::atomic<bool> mRegistered{ false };
+        std::atomic<bool> mValid{ false };
 
         Config::C_Monitor options;
 
         std::shared_ptr<ll::io::Logger> logger;
 
-        std::unordered_map<std::string, ll::event::ListenerPtr> mListeners;
+        modules::EventListeners mListeners;
+
+        std::mutex mTaskMutex;
+        std::shared_ptr<std::atomic<bool>> mTaskToken{ std::make_shared<std::atomic<bool>>(false) };
 
         ll::coro::ConditionVariable NameTaskSleep;
         ll::coro::ConditionVariable BelowNameTaskSleep;
         ll::coro::ConditionVariable DynamicMotdTaskSleep;
         ll::coro::ConditionVariable SiebarTaskSleep;
-
-        std::atomic<bool> NameTaskRunning{ true };
-        std::atomic<bool> BelowNameTaskRunning{ true };
-        std::atomic<bool> DynamicMotdTaskRunning{ true };
-        std::atomic<bool> SiebarTaskRunning{ true };
     };
 
     MonitorPlugin::MonitorPlugin() : mImpl(std::make_unique<Impl>()) {};
@@ -109,24 +111,34 @@ namespace LOICollection::server::Plugins {
     }
 
     void MonitorPlugin::listenEvent() {
-        this->mImpl->NameTaskRunning.store(true, std::memory_order_release);
-        this->mImpl->BelowNameTaskRunning.store(true, std::memory_order_release);
-        this->mImpl->DynamicMotdTaskRunning.store(true, std::memory_order_release);
-        this->mImpl->SiebarTaskRunning.store(true, std::memory_order_release);
+        std::shared_ptr<std::atomic<bool>> token;
+        {
+            std::lock_guard lock(this->mImpl->mTaskMutex);
+            if (this->mImpl->mTaskToken)
+                this->mImpl->mTaskToken->store(false, std::memory_order_release);
+
+            token = std::make_shared<std::atomic<bool>>(true);
+            this->mImpl->mTaskToken = token;
+        }
+
+        this->mImpl->NameTaskSleep.notifyAll();
+        this->mImpl->BelowNameTaskSleep.notifyAll();
+        this->mImpl->DynamicMotdTaskSleep.notifyAll();
+        this->mImpl->SiebarTaskSleep.notifyAll();
 
         if (this->mImpl->options.BelowName.ModuleEnabled) {
             std::shared_ptr<std::string> mName = std::make_shared<std::string>();
 
-            ll::coro::keepThis([this, option = this->mImpl->options.BelowName, mName]() -> ll::coro::CoroTask<> {
+            ll::coro::keepThis([this, option = this->mImpl->options.BelowName, mName, token]() -> ll::coro::CoroTask<> {
                 size_t index = 0;
                 size_t maxIndex = option.Pages.size() - 1;
 
-                while (this->mImpl->NameTaskRunning.load(std::memory_order_acquire)) {
-                    co_await this->mImpl->NameTaskSleep.waitFor(ll::chrono::ticks(option.RefreshDisplayInterval), [this]() -> bool {
-                        return !this->mImpl->NameTaskRunning.load(std::memory_order_acquire);
+                while (token->load(std::memory_order_acquire)) {
+                    co_await this->mImpl->NameTaskSleep.waitFor(ll::chrono::ticks(option.RefreshDisplayInterval), [token]() -> bool {
+                        return !token->load(std::memory_order_acquire);
                     });
 
-                    if (!this->mImpl->NameTaskRunning.load(std::memory_order_acquire))
+                    if (!token->load(std::memory_order_acquire))
                         break;
 
                     std::string result;
@@ -138,13 +150,13 @@ namespace LOICollection::server::Plugins {
                 }
             }).launch(ll::thread::ServerThreadExecutor::getDefault());
 
-            ll::coro::keepThis([this, option = this->mImpl->options.BelowName, mName]() -> ll::coro::CoroTask<> {
-                while (this->mImpl->BelowNameTaskRunning.load(std::memory_order_acquire)) {
-                    co_await this->mImpl->BelowNameTaskSleep.waitFor(ll::chrono::ticks(option.RefreshInterval), [this]() -> bool {
-                        return !this->mImpl->BelowNameTaskRunning.load(std::memory_order_acquire);
+            ll::coro::keepThis([this, option = this->mImpl->options.BelowName, mName, token]() -> ll::coro::CoroTask<> {
+                while (token->load(std::memory_order_acquire)) {
+                    co_await this->mImpl->BelowNameTaskSleep.waitFor(ll::chrono::ticks(option.RefreshInterval), [token]() -> bool {
+                        return !token->load(std::memory_order_acquire);
                     });
 
-                    if (!this->mImpl->BelowNameTaskRunning.load(std::memory_order_acquire))
+                    if (!token->load(std::memory_order_acquire))
                         break;
 
                     ll::service::getLevel()->forEachPlayer([mName](Player& mTarget) -> bool {
@@ -167,16 +179,16 @@ namespace LOICollection::server::Plugins {
         }
 
         if (this->mImpl->options.DynamicMotd.ModuleEnabled) {
-            ll::coro::keepThis([this, option = this->mImpl->options.DynamicMotd]() -> ll::coro::CoroTask<> {
+            ll::coro::keepThis([this, option = this->mImpl->options.DynamicMotd, token]() -> ll::coro::CoroTask<> {
                 size_t index = 0;
                 size_t maxIndex = option.Pages.size() - 1;
 
-                while (this->mImpl->DynamicMotdTaskRunning.load(std::memory_order_acquire)) {
-                    co_await this->mImpl->DynamicMotdTaskSleep.waitFor(ll::chrono::ticks(option.RefreshInterval), [this]() -> bool {
-                        return !this->mImpl->DynamicMotdTaskRunning.load(std::memory_order_acquire);
+                while (token->load(std::memory_order_acquire)) {
+                    co_await this->mImpl->DynamicMotdTaskSleep.waitFor(ll::chrono::ticks(option.RefreshInterval), [token]() -> bool {
+                        return !token->load(std::memory_order_acquire);
                     });
 
-                    if (!this->mImpl->DynamicMotdTaskRunning.load(std::memory_order_acquire))
+                    if (!token->load(std::memory_order_acquire))
                         break;
 
                     ll::setServerMotd(LOICollectionAPI::CallbackUtils::getInstance().translate(option.Pages[index]));
@@ -187,18 +199,18 @@ namespace LOICollection::server::Plugins {
         }
 
         if (this->mImpl->options.Sidebar.ModuleEnabled) {
-            ll::coro::keepThis([this, option = this->mImpl->options.Sidebar]() -> ll::coro::CoroTask<> {
+            ll::coro::keepThis([this, option = this->mImpl->options.Sidebar, token]() -> ll::coro::CoroTask<> {
                 size_t mTitleIndex = 0;
                 size_t mPageIndex = 0;
                 size_t mTitleMaxIndex = option.Titles.size() - 1;
                 size_t mPageMaxIndex = option.Pages.size() - 1;
 
-                while (this->mImpl->SiebarTaskRunning.load(std::memory_order_acquire)) {
-                    co_await this->mImpl->SiebarTaskSleep.waitFor(ll::chrono::ticks(option.RefreshInterval), [this]() -> bool {
-                        return !this->mImpl->SiebarTaskRunning.load(std::memory_order_acquire);
+                while (token->load(std::memory_order_acquire)) {
+                    co_await this->mImpl->SiebarTaskSleep.waitFor(ll::chrono::ticks(option.RefreshInterval), [token]() -> bool {
+                        return !token->load(std::memory_order_acquire);
                     });
 
-                    if (!this->mImpl->SiebarTaskRunning.load(std::memory_order_acquire))
+                    if (!token->load(std::memory_order_acquire))
                         break;
 
                     ll::service::getLevel()->forEachPlayer([this, option, mTitleIndex, mPageIndex](Player& mTarget) -> bool {
@@ -225,8 +237,7 @@ namespace LOICollection::server::Plugins {
             }).launch(ll::thread::ServerThreadExecutor::getDefault());
         }
 
-        ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
-        this->mImpl->mListeners.emplace("PlayerConnect", eventBus.emplaceListener<ll::event::PlayerConnectEvent>([this, option = this->mImpl->options.ServerToast](ll::event::PlayerConnectEvent& event) mutable -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerConnectEvent>("PlayerConnect", [this, option = this->mImpl->options.ServerToast](ll::event::PlayerConnectEvent& event) mutable -> void {
             if (event.self().isSimulatedPlayer() || !option.ModuleEnabled)
                 return;
 
@@ -244,10 +255,11 @@ namespace LOICollection::server::Plugins {
                 });
             }
 
+            std::lock_guard lock(this->mImpl->mInterceptMutex);
             this->mImpl->mInterceptTextObjectPacket.push_back(event.self().getUuid().asString());
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("PlayerDisconnect", eventBus.emplaceListener<ll::event::PlayerDisconnectEvent>([this, option = this->mImpl->options.ServerToast](ll::event::PlayerDisconnectEvent& event) mutable -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerDisconnectEvent>("PlayerDisconnect", [this, option = this->mImpl->options.ServerToast](ll::event::PlayerDisconnectEvent& event) mutable -> void {
             if (event.self().isSimulatedPlayer() || !option.ModuleEnabled)
                 return;
 
@@ -265,10 +277,11 @@ namespace LOICollection::server::Plugins {
                 });
             }
 
-            this->mImpl->mInterceptTextObjectPacket.erase(std::remove(this->mImpl->mInterceptTextObjectPacket.begin(), this->mImpl->mInterceptTextObjectPacket.end(), event.self().getUuid().asString()), this->mImpl->mInterceptTextObjectPacket.end());
-        }));
+            std::lock_guard lock(this->mImpl->mInterceptMutex);
+            std::erase(this->mImpl->mInterceptTextObjectPacket, event.self().getUuid().asString());
+        });
 
-        this->mImpl->mListeners.emplace("PlayerScoreChanged", eventBus.emplaceListener<LOICollection::server::Events::PlayerScoreChangedEvent>([option = this->mImpl->options.ChangeScore](LOICollection::server::Events::PlayerScoreChangedEvent& event) -> void {
+        this->mImpl->mListeners.add<LOICollection::server::Events::PlayerScoreChangedEvent>("PlayerScoreChanged", [option = this->mImpl->options.ChangeScore](LOICollection::server::Events::PlayerScoreChangedEvent& event) -> void {
             using LOICollection::server::Events::ScoreChangedType;
 
             if (event.self().isSimulatedPlayer() || !option.ModuleEnabled || !event.getScore())
@@ -296,9 +309,9 @@ namespace LOICollection::server::Plugins {
                     })
                     .or_else(modules::defaultErrorHandler<MonitorPlugin>);
             }
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("ExecutingCommand", eventBus.emplaceListener<ll::event::ExecutingCommandEvent>([option = this->mImpl->options.DisableCommand](ll::event::ExecutingCommandEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::ExecutingCommandEvent>("ExecutingCommand", [option = this->mImpl->options.DisableCommand](ll::event::ExecutingCommandEvent& event) -> void {
             std::string mCommand = event.commandContext().mCommand.substr(1);
 
             if (!option.ModuleEnabled || event.commandContext().mOrigin == nullptr || mCommand.empty())
@@ -326,9 +339,9 @@ namespace LOICollection::server::Plugins {
                     })
                     .or_else(modules::defaultErrorHandler<MonitorPlugin>);
             }
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("NetworkPacketEvent", eventBus.emplaceListener<LOICollection::server::Events::NetworkPacketBeforeEvent>([option = this->mImpl->options.DisableCommand](LOICollection::server::Events::NetworkPacketBeforeEvent& event) -> void {
+        this->mImpl->mListeners.add<LOICollection::server::Events::NetworkPacketBeforeEvent>("NetworkPacketEvent", [option = this->mImpl->options.DisableCommand](LOICollection::server::Events::NetworkPacketBeforeEvent& event) -> void {
             if (!option.ModuleEnabled || event.getPacket().getId() != MinecraftPacketIds::AvailableCommands)
                 return;
 
@@ -338,10 +351,10 @@ namespace LOICollection::server::Plugins {
             std::erase_if(packet.mCommands.get(), [mObjectCommands](AvailableCommandsPacket::CommandData& item) -> bool {
                 return std::find(mObjectCommands.begin(), mObjectCommands.end(), item.name.get()) != mObjectCommands.end();
             });
-        }));
+        });
 
         std::vector<std::string> mTextPacketType{"multiplayer.player.joined", "multiplayer.player.joined.renamed", "multiplayer.player.left"};
-        this->mImpl->mListeners.emplace("NetworkBroadcastPacketEvent", eventBus.emplaceListener<LOICollection::server::Events::NetworkBroadcastPacketEvent>([this, mTextPacketType, option = this->mImpl->options.ServerToast](LOICollection::server::Events::NetworkBroadcastPacketEvent& event) -> void {
+        this->mImpl->mListeners.add<LOICollection::server::Events::NetworkBroadcastPacketEvent>("NetworkBroadcastPacketEvent", [this, mTextPacketType, option = this->mImpl->options.ServerToast](LOICollection::server::Events::NetworkBroadcastPacketEvent& event) -> void {
             if (!option.ModuleEnabled || event.getPacket().getId() != MinecraftPacketIds::Text)
                 return;
 
@@ -369,23 +382,21 @@ namespace LOICollection::server::Plugins {
             
             if (Player* player = ll::service::getLevel()->getPlayer(mAuthor); player) {
                 std::string mUuid = player->getUuid().asString();
+                std::lock_guard lock(this->mImpl->mInterceptMutex);
                 if (std::find(this->mImpl->mInterceptTextObjectPacket.begin(), this->mImpl->mInterceptTextObjectPacket.end(), mUuid) != this->mImpl->mInterceptTextObjectPacket.end())
                     event.cancel();
             }
-        }));
+        });
     }
 
     void MonitorPlugin::unlistenEvent() {
-        ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
-        for (auto& listener : this->mImpl->mListeners)
-            eventBus.removeListener(listener.second);
-
         this->mImpl->mListeners.clear();
 
-        this->mImpl->NameTaskRunning.store(false, std::memory_order_release);
-        this->mImpl->BelowNameTaskRunning.store(false, std::memory_order_release);
-        this->mImpl->DynamicMotdTaskRunning.store(false, std::memory_order_release);
-        this->mImpl->SiebarTaskRunning.store(false, std::memory_order_release);
+        {
+            std::lock_guard lock(this->mImpl->mTaskMutex);
+            if (this->mImpl->mTaskToken)
+                this->mImpl->mTaskToken->store(false, std::memory_order_release);
+        }
 
         this->mImpl->NameTaskSleep.notifyAll();
         this->mImpl->BelowNameTaskSleep.notifyAll();
@@ -442,7 +453,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool MonitorPlugin::isValid() {
-        return this->mImpl->options.ModuleEnabled;
+        return this->mImpl->mValid.load(std::memory_order_acquire);
     }
 
     std::string MonitorPlugin::getName() {
@@ -459,24 +470,29 @@ namespace LOICollection::server::Plugins {
 
         this->mImpl->logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
         this->mImpl->options = ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get().ServerConfig.Plugins.Monitor;
+        this->mImpl->mValid.store(true, std::memory_order_release);
 
         return true;
     }
 
     ll::Expected<bool> MonitorPlugin::unload() {
-        if (!this->mImpl->options.ModuleEnabled)
+        if (!this->mImpl->mValid.load(std::memory_order_acquire))
             return false;
 
-        this->mImpl->options = {};
-
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
             this->unlistenEvent();
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
+        }
+
+        this->mImpl->mValid.store(false, std::memory_order_release);
+        this->mImpl->options = {};
+        this->mImpl->logger.reset();
 
         return true;
     }
 
     ll::Expected<bool> MonitorPlugin::registry() {
-        if (!this->mImpl->options.ModuleEnabled)
+        if (!this->mImpl->mValid.load(std::memory_order_acquire))
             return false;
 
         this->listenEvent();
@@ -487,7 +503,7 @@ namespace LOICollection::server::Plugins {
     }
 
     ll::Expected<bool> MonitorPlugin::unregistry() {
-        if (!this->mImpl->options.ModuleEnabled)
+        if (!this->mImpl->mValid.load(std::memory_order_acquire))
             return false;
 
         this->unlistenEvent();

@@ -100,8 +100,7 @@ namespace LOICollection::server::Plugins {
     ll::Expected<void> LanguagePlugin::registeryUI() {
         return form::GUIManager::getInstance().load("language", this->mImpl->mGuiPath)
             .transform([this]() -> void {
-                auto data = I18nUtils::getInstance()->data
-                    | std::views::keys
+                auto data = I18nUtils::getInstance()->locales()
                     | std::views::enumerate
                     | std::views::transform([](auto&& t) {
                         auto [idx, k] = t;
@@ -149,7 +148,7 @@ namespace LOICollection::server::Plugins {
                 return;
 
             std::string langcode = event.self().getLocaleCode();
-            if (const auto& data = I18nUtils::getInstance()->data; data.find(langcode) == data.end())
+            if (!I18nUtils::getInstance()->has(langcode))
                 langcode = I18nUtils::getInstance()->defaultLocale;
 
             if (!this->mImpl->language->has(event.self().getUuid().asString())) {
@@ -160,13 +159,16 @@ namespace LOICollection::server::Plugins {
 
     void LanguagePlugin::unlistenEvent() {
         ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
-        eventBus.removeListener(this->mImpl->PlayerConnectEventListener);
+        if (this->mImpl->PlayerConnectEventListener)
+            eventBus.removeListener(this->mImpl->PlayerConnectEventListener);
+
+        this->mImpl->PlayerConnectEventListener = nullptr;
     }
 
     ll::Expected<std::string> LanguagePlugin::getLanguage(const std::string& uuid) {
-        if (this->mImpl->Cache.contains(uuid))
-            return *this->mImpl->Cache.get(uuid).value();
-        
+        if (auto cached = this->mImpl->Cache.get(uuid); cached.has_value())
+            return *cached.value();
+
         return this->mImpl->language->get<std::string>(uuid, "value", I18nUtils::getInstance()->defaultLocale)
             .transform([this, &uuid](std::string langcode) -> std::string {
                 this->mImpl->Cache.put(uuid, langcode);
@@ -209,12 +211,14 @@ namespace LOICollection::server::Plugins {
     }
 
     ll::Expected<bool> LanguagePlugin::unload() {
-        this->mImpl->db.reset();
-        this->mImpl->language.reset();
-        this->mImpl->logger.reset();
-
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
             this->unlistenEvent();
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
+        }
+
+        this->mImpl->logger.reset();
+        this->mImpl->language.reset();
+        this->mImpl->db.reset();
 
         return true;
     }

@@ -2,6 +2,7 @@
 #undef MessageBox
 
 #include <atomic>
+#include <mutex>
 #include <memory>
 #include <ranges>
 #include <string>
@@ -97,6 +98,7 @@ namespace LOICollection::server::Plugins {
     struct TpaPlugin::Impl {
         std::shared_ptr<TimerManager> mTimerManager;
 
+        mutable std::mutex mRequestMutex;
         ll::ConcurrentDenseMap<std::string, RequestEntry> mRequests;
         ll::ConcurrentDenseMap<std::string, PlayerRequestSetEntry> mActiveRequest;
         ll::ConcurrentDenseMap<std::pair<std::string, std::string>, std::string> mRequestPending;
@@ -105,6 +107,7 @@ namespace LOICollection::server::Plugins {
         LRUKCache<std::string, bool> InviteCache;
 
         std::atomic<bool> mRegistered{ false };
+        std::atomic<bool> mLoaded{ false };
 
         Config::C_Tpa options;
 
@@ -120,6 +123,20 @@ namespace LOICollection::server::Plugins {
 
         Impl() : mTimerManager(std::make_shared<TimerManager>(ll::thread::ServerThreadExecutor::getDefault())),
             BlacklistCache(100, 100), InviteCache(100, 100) {}
+
+        bool takeRequest(const std::string& id, RequestEntry& entry) {
+            std::lock_guard lock(this->mRequestMutex);
+            auto it = this->mRequests.find(id);
+            if (it == this->mRequests.end())
+                return false;
+
+            entry = it->second;
+            this->mActiveRequest[entry.source].sent.erase(id);
+            this->mActiveRequest[entry.target].received.erase(id);
+            this->mRequestPending.erase({ entry.source, entry.target });
+            this->mRequests.erase(id);
+            return true;
+        }
     };
 
     TpaPlugin::TpaPlugin() : mImpl(std::make_unique<Impl>()) {};
@@ -616,12 +633,18 @@ namespace LOICollection::server::Plugins {
                         return ll::makeStringError("tpa.invite.info: must take exactly one string parameter");
 
                     auto id = std::get<std::string>(args->elements[0]);
-                    auto it = this->mImpl->mRequests.find(id);
-                    if (it == this->mImpl->mRequests.end())
-                        return ll::makeStringError("tpa.invite.info: request not found");
+                    RequestEntry entry;
+                    {
+                        std::lock_guard lock(this->mImpl->mRequestMutex);
+                        auto it = this->mImpl->mRequests.find(id);
+                        if (it == this->mImpl->mRequests.end())
+                            return ll::makeStringError("tpa.invite.info: request not found");
 
-                    TpaType type = it->second.type;
-                    Player* origin = ll::service::getLevel()->getPlayer(mce::UUID::fromString(it->second.source));
+                        entry = it->second;
+                    }
+
+                    TpaType type = entry.type;
+                    Player* origin = ll::service::getLevel()->getPlayer(mce::UUID::fromString(entry.source));
                     if (!origin)
                         return ll::makeStringError("tpa.invite.info: request source is offline");
 
@@ -700,9 +723,17 @@ namespace LOICollection::server::Plugins {
 
     void TpaPlugin::unlistenEvent() {
         ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
-        eventBus.removeListener(this->mImpl->PlayerJoinEventListener);
+        if (this->mImpl->PlayerJoinEventListener)
+            eventBus.removeListener(this->mImpl->PlayerJoinEventListener);
+
+        this->mImpl->PlayerJoinEventListener = nullptr;
 
         this->mImpl->mTimerManager->cancelAndWaitAll();
+
+        std::lock_guard lock(this->mImpl->mRequestMutex);
+        this->mImpl->mRequests.clear();
+        this->mImpl->mActiveRequest.clear();
+        this->mImpl->mRequestPending.clear();
     }
 
     ll::Expected<void> TpaPlugin::setInvite(Player& player, bool invite) {
@@ -731,10 +762,9 @@ namespace LOICollection::server::Plugins {
             .transform([this, mObject, mTargetObject, mTismestamp, &player]() -> void {
                 this->getLogger()->info(fmt::runtime(LOICollectionAPI::CallbackUtils::getInstance().translate(tr({}, "tpa.log2"), player)), mTargetObject);
 
-                if (this->mImpl->BlacklistCache.contains(mObject))
-                    this->mImpl->BlacklistCache.update(mObject, [mTismestamp](std::shared_ptr<std::vector<std::string>> mList) -> void {
-                        mList->push_back(mTismestamp);
-                    });
+                this->mImpl->BlacklistCache.update(mObject, [mTismestamp](std::shared_ptr<std::vector<std::string>> mList) -> void {
+                    mList->push_back(mTismestamp);
+                });
             });
     }
 
@@ -774,11 +804,17 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::Invalid));
 
-        auto it = this->mImpl->mRequests.find(id);
-        if (it == this->mImpl->mRequests.end())
-            return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::RequestNotFound));
+        RequestEntry entry;
+        {
+            std::lock_guard lock(this->mImpl->mRequestMutex);
+            auto it = this->mImpl->mRequests.find(id);
+            if (it == this->mImpl->mRequests.end())
+                return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::RequestNotFound));
 
-        Player* origin = ll::service::getLevel()->getPlayer(mce::UUID::fromString(it->second.source));
+            entry = it->second;
+        }
+
+        Player* origin = ll::service::getLevel()->getPlayer(mce::UUID::fromString(entry.source));
         if (!origin) {
             auto language = LanguagePlugin::getShared()->getLanguage(player);
             if (!language.has_value())
@@ -801,32 +837,43 @@ namespace LOICollection::server::Plugins {
         if (!language.has_value())
             return ll::Unexpected(language.error());
 
+        RequestEntry claimed;
+        if (!this->mImpl->takeRequest(id, claimed))
+            return false;
+
         origin->sendMessage(fmt::format(fmt::runtime(tr(language.value(), "tpa.yes.tips")), player.getRealName(), id));
-    
-        auto& mover = (it->second.type == TpaType::tpa) ? *origin : player;
-        auto& dest  = (it->second.type == TpaType::tpa) ? player : *origin;
+
+        auto& mover = (entry.type == TpaType::tpa) ? *origin : player;
+        auto& dest  = (entry.type == TpaType::tpa) ? player : *origin;
 
         mover.teleport(dest.getPosition(), dest.getDimensionId());
-        
+
         this->getLogger()->info(fmt::format(fmt::runtime(tr({}, "tpa.log1")), dest.getRealName(), mover.getRealName()));
 
         this->mImpl->mTimerManager->cancel(id);
-        
-        return this->clearRequest(id)
-            .transform([]() -> bool {
-                return true;
-            });
+
+        return true;
     }
 
     ll::Expected<bool> TpaPlugin::rejectRequest(Player& player, const std::string& id) {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::Invalid));
 
-        auto it = this->mImpl->mRequests.find(id);
-        if (it == this->mImpl->mRequests.end())
+        RequestEntry entry;
+        {
+            std::lock_guard lock(this->mImpl->mRequestMutex);
+            auto it = this->mImpl->mRequests.find(id);
+            if (it == this->mImpl->mRequests.end())
+                return false;
+
+            entry = it->second;
+        }
+
+        RequestEntry claimed;
+        if (!this->mImpl->takeRequest(id, claimed))
             return false;
 
-        if (Player* origin = ll::service::getLevel()->getPlayer(mce::UUID::fromString(it->second.source)); origin) {
+        if (Player* origin = ll::service::getLevel()->getPlayer(mce::UUID::fromString(entry.source)); origin) {
             auto language = LanguagePlugin::getShared()->getLanguage(*origin);
             if (!language.has_value())
                 return ll::Unexpected(language.error());
@@ -835,33 +882,28 @@ namespace LOICollection::server::Plugins {
         }
 
         this->mImpl->mTimerManager->cancel(id);
-        
-        return this->clearRequest(id)
-            .transform([]() -> bool {
-                return true;
-            });
+
+        return true;
     }
 
     ll::Expected<bool> TpaPlugin::cancelRequest(const std::string& id) {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::Invalid));
 
-        auto it = this->mImpl->mRequests.find(id);
-        if (it == this->mImpl->mRequests.end())
+        RequestEntry entry;
+        if (!this->mImpl->takeRequest(id, entry))
             return false;
 
         this->mImpl->mTimerManager->cancel(id);
-        
-        return this->clearRequest(id)
-            .transform([]() -> bool {
-                return true;
-            });
+
+        return true;
     }
 
     ll::Expected<bool> TpaPlugin::hasRequest(const std::string& origin, const std::string& target) {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::Invalid));
 
+        std::lock_guard lock(this->mImpl->mRequestMutex);
         return this->mImpl->mRequestPending.contains({ origin, target });
     }
 
@@ -869,16 +911,9 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::Invalid));
 
-        auto it = this->mImpl->mRequests.find(id);
-        if (it == this->mImpl->mRequests.end())
+        RequestEntry entry;
+        if (!this->mImpl->takeRequest(id, entry))
             return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::RequestNotFound));
-
-        this->mImpl->mActiveRequest[it->second.source].sent.erase(id);
-        this->mImpl->mActiveRequest[it->second.target].received.erase(id);
-
-        this->mImpl->mRequestPending.erase({ it->second.source, it->second.target });
-
-        this->mImpl->mRequests.erase(id);
 
         return {};
     }
@@ -890,31 +925,21 @@ namespace LOICollection::server::Plugins {
         std::string originId = player.getUuid().asString();
         std::string targetId = target.getUuid().asString();
 
-        auto result = this->hasRequest(originId, targetId);
-        if (!result.has_value())
-            return ll::Unexpected(result.error());
-
-        if (result.value())
-            return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::RequestExists));
-
         RequestEntry mEntry{ id, originId, targetId, type };
+        {
+            std::lock_guard lock(this->mImpl->mRequestMutex);
+            if (this->mImpl->mRequestPending.contains({ originId, targetId }))
+                return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::RequestExists));
 
-        this->mImpl->mRequests[id] = std::move(mEntry);
-
-        this->mImpl->mActiveRequest[originId].sent.insert(id);
-        this->mImpl->mActiveRequest[targetId].received.insert(id);
-
-        this->mImpl->mRequestPending[{ originId, targetId }] = id;
+            this->mImpl->mRequests[id] = mEntry;
+            this->mImpl->mActiveRequest[originId].sent.insert(id);
+            this->mImpl->mActiveRequest[targetId].received.insert(id);
+            this->mImpl->mRequestPending[{ originId, targetId }] = id;
+        }
 
         this->mImpl->mTimerManager->schedule(id, std::chrono::seconds(this->mImpl->options.RequestTimeout), [this, id, originId, targetId, prepaid]() -> void {
-            auto result = this->hasRequest(originId, targetId);
-            if (!result.has_value()) {
-                modules::defaultErrorHandler<TpaPlugin>(result.error());
-
-                return;
-            }
-            
-            if (!result.value())
+            RequestEntry entry;
+            if (!this->mImpl->takeRequest(id, entry))
                 return;
 
             if (prepaid) {
@@ -929,7 +954,7 @@ namespace LOICollection::server::Plugins {
                     })
                     .or_else(modules::defaultErrorHandler<TpaPlugin>);
             }
-            
+
             if (Player* mPlayer = ll::service::getLevel()->getPlayer(mce::UUID::fromString(targetId)); mPlayer) {
                 LanguagePlugin::getShared()->getLanguage(*mPlayer)
                     .transform([&mPlayer, id](const std::string& language) -> void {
@@ -937,15 +962,6 @@ namespace LOICollection::server::Plugins {
                     })
                     .or_else(modules::defaultErrorHandler<TpaPlugin>);
             }
-        
-            this->clearRequest(id)
-                .or_else([](ll::Error e) -> ll::Expected<void> {
-                    if (e.isA<ll::ErrorCodeError>() && e.as<ll::ErrorCodeError>().ec == makeErrorCode(TpaPluginErrorCode::RequestNotFound))
-                        return {};
-
-                    return ll::Unexpected(e);
-                })
-                .or_else(modules::defaultErrorHandler<TpaPlugin>);
         });
 
         return LanguagePlugin::getShared()->getLanguage(player)
@@ -971,8 +987,8 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::Invalid));
 
         std::string uuid = player.getUuid().asString();
-        if (this->mImpl->BlacklistCache.contains(uuid))
-            return *this->mImpl->BlacklistCache.get(uuid).value();
+        if (auto cached = this->mImpl->BlacklistCache.get(uuid); cached.has_value())
+            return *cached.value();
 
         return this->mImpl->blacklist->find(FindMode::And, {
             { TpaBlacklistCol::author, uuid }
@@ -1014,10 +1030,8 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::Invalid));
 
         std::string mObject = player.getUuid().asString();
-        if (this->mImpl->BlacklistCache.contains(mObject)) {
-            auto mKeys = this->mImpl->BlacklistCache.get(mObject).value();
-            return std::find(mKeys->begin(), mKeys->end(), id) != mKeys->end();
-        }
+        if (auto mKeys = this->mImpl->BlacklistCache.get(mObject); mKeys.has_value())
+            return std::find(mKeys.value()->begin(), mKeys.value()->end(), id) != mKeys.value()->end();
 
         return this->mImpl->blacklist->has(id);
     }
@@ -1052,8 +1066,8 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::Invalid));
 
         std::string uuid = player.getUuid().asString();
-        if (this->mImpl->InviteCache.contains(uuid))
-            return *this->mImpl->InviteCache.get(uuid).value();
+        if (auto cached = this->mImpl->InviteCache.get(uuid); cached.has_value())
+            return *cached.value();
         
         return this->mImpl->tpa->get<bool>(uuid, TpaCol::invite, false)
             .transform([this, uuid](bool value) -> bool {
@@ -1064,7 +1078,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool TpaPlugin::isValid() {
-        return this->getLogger() != nullptr && this->mImpl->tpa.has_value() && this->mImpl->blacklist.has_value();
+        return this->mImpl->mLoaded.load(std::memory_order_acquire);
     }
 
     int TpaPlugin::getBlacklistUpload() {
@@ -1078,8 +1092,12 @@ namespace LOICollection::server::Plugins {
     int TpaPlugin::getRequestCount(Player& player) {
         std::string originId = player.getUuid().asString();
 
-        return static_cast<int>(this->mImpl->mActiveRequest[originId].sent.size()
-            + this->mImpl->mActiveRequest[originId].received.size());
+        std::lock_guard lock(this->mImpl->mRequestMutex);
+        auto it = this->mImpl->mActiveRequest.find(originId);
+        if (it == this->mImpl->mActiveRequest.end())
+            return 0;
+
+        return static_cast<int>(it->second.sent.size() + it->second.received.size());
     }
 
     std::string TpaPlugin::getName() {
@@ -1104,6 +1122,7 @@ namespace LOICollection::server::Plugins {
         this->mImpl->logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
         this->mImpl->options = ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get().ServerConfig.Plugins.Tpa;
         this->mImpl->mGuiPath = (std::filesystem::path(ServiceProvider::getInstance().getService<std::string>("GuiPath")->data()) / "tpa.lcui").string();
+        this->mImpl->mLoaded.store(true, std::memory_order_release);
 
         return true;
     }
@@ -1112,15 +1131,22 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->options.ModuleEnabled)
             return false;
 
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
             this->unlistenEvent();
-        else
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
+        } else {
             this->mImpl->mTimerManager->cancelAndWaitAll();
+            std::lock_guard lock(this->mImpl->mRequestMutex);
+            this->mImpl->mRequests.clear();
+            this->mImpl->mActiveRequest.clear();
+            this->mImpl->mRequestPending.clear();
+        }
 
-        this->mImpl->db.reset();
-        this->mImpl->db2.reset();
+        this->mImpl->mLoaded.store(false, std::memory_order_release);
         this->mImpl->tpa.reset();
         this->mImpl->blacklist.reset();
+        this->mImpl->db2.reset();
+        this->mImpl->db.reset();
         this->mImpl->logger.reset();
         this->mImpl->options = {};
 

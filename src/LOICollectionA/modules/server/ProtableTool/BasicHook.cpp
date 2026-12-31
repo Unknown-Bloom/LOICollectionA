@@ -41,17 +41,17 @@ namespace LOICollection::server::ProtableTool {
 
     void BasicHook::listenEvent() {
         ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
-        this->mImpl->NetworkPacketEventListener = eventBus.emplaceListener<LOICollection::server::Events::NetworkPacketBeforeEvent>([this](LOICollection::server::Events::NetworkPacketBeforeEvent& event) -> void {
+        this->mImpl->NetworkPacketEventListener = eventBus.emplaceListener<LOICollection::server::Events::NetworkPacketBeforeEvent>([option = this->mImpl->options.FakeSeed](LOICollection::server::Events::NetworkPacketBeforeEvent& event) -> void {
             if (event.getPacket().getId() != MinecraftPacketIds::StartGame)
                 return;
 
             auto& packet = static_cast<StartGamePacket&>(const_cast<Packet&>(event.getPacket()));
 
-            if (!this->mImpl->options.FakeSeed.empty()) {
-                const char* ptr = this->mImpl->options.FakeSeed.data();
+            if (!option.empty()) {
+                const char* ptr = option.data();
                 char* endpt{};
                 int64 result = std::strtoll(ptr, &endpt, 10);
-                
+
                 packet.mSettings->mSeed = LevelSeed64(ptr == endpt ? ll::random_utils::rand<int64_t>() : result);
             }
         });
@@ -59,7 +59,10 @@ namespace LOICollection::server::ProtableTool {
 
     void BasicHook::unlistenEvent() {
         ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
-        eventBus.removeListener(this->mImpl->NetworkPacketEventListener);
+        if (this->mImpl->NetworkPacketEventListener)
+            eventBus.removeListener(this->mImpl->NetworkPacketEventListener);
+
+        this->mImpl->NetworkPacketEventListener = nullptr;
     }
 
     std::string BasicHook::getName() {
@@ -83,11 +86,13 @@ namespace LOICollection::server::ProtableTool {
         if (!this->mImpl->options.ModuleEnabled)
             return false;
 
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
+            this->unlistenEvent();
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
+        }
+
         this->mImpl->options = {};
 
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
-            this->unlistenEvent();
-        
         return true;
     }
 

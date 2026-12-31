@@ -83,6 +83,7 @@
 #include "LOICollectionA/include/form/GUIManager.h"
 
 #include "LOICollectionA/base/Wrapper.h"
+#include "LOICollectionA/base/EventListeners.h"
 #include "LOICollectionA/base/ServiceProvider.h"
 
 #include "LOICollectionA/ConfigPlugin.h"
@@ -255,6 +256,7 @@ namespace LOICollection::server::Plugins {
     };
 
     struct StatisticsPlugin::Impl {
+        std::mutex mStateMutex;
         std::unordered_map<std::string, std::int64_t> mOnlineTime;
         std::unordered_map<std::string, MovementState> mMovement;
 
@@ -263,6 +265,7 @@ namespace LOICollection::server::Plugins {
         std::unordered_map<std::string, std::unordered_map<StatisticsCol, CachedValue>> mCache;
 
         std::atomic<bool> mRegistered{ false };
+        std::atomic<bool> mLoaded{ false };
 
         Config::C_Statistics options;
 
@@ -274,7 +277,7 @@ namespace LOICollection::server::Plugins {
 
         std::string mGuiPath;
 
-        std::unordered_map<std::string, ll::event::ListenerPtr> mListeners;
+        modules::EventListeners mListeners;
 
         ll::thread::ThreadPoolExecutor mExecutor{ "StatisticsPlugin", std::max(static_cast<size_t>(std::thread::hardware_concurrency()) - 2, static_cast<size_t>(2)) };
 
@@ -396,63 +399,69 @@ namespace LOICollection::server::Plugins {
 
         auto const& position = player.getPosition();
         int dimension = static_cast<int>(player.getDimensionId());
-
-        auto& state = this->mImpl->mMovement[uuid];
-        if (!state.initialized || state.dimension != dimension) {
-            state.x = position.x;
-            state.y = position.y;
-            state.z = position.z;
-            state.dimension = dimension;
-            state.initialized = true;
-            return;
-        }
-
-        double dx = position.x - state.x;
-        double dy = position.y - state.y;
-        double dz = position.z - state.z;
-
-        state.x = position.x;
-        state.y = position.y;
-        state.z = position.z;
-
-        double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-        if (distance > 64.0)
-            return;
-
         bool flying = player.isFlying();
         bool swimming = player.isInWater() || player.isSwimming();
         bool sneaking = player.isSneaking();
         bool sprinting = player.isSprinting();
+        bool onGround = player.isOnGround();
 
-        double moved = (flying || swimming) ? distance : std::sqrt(dx * dx + dz * dz);
-        if (moved > 0.0) {
-            int cm = static_cast<int>(std::lround(moved * 100.0));
-            if (cm > 0) {
-                if (flying)
-                    this->recordUuid(uuid, StatisticType::flyDistance, cm);
-                else if (swimming)
-                    this->recordUuid(uuid, StatisticType::swimDistance, cm);
-                else if (sneaking)
-                    this->recordUuid(uuid, StatisticType::sneakDistance, cm);
-                else if (sprinting)
-                    this->recordUuid(uuid, StatisticType::sprintDistance, cm);
-                else
-                    this->recordUuid(uuid, StatisticType::walkDistance, cm);
+        std::vector<std::pair<StatisticType, int>> recorded;
+        {
+            std::lock_guard lock(this->mImpl->mStateMutex);
+            auto& state = this->mImpl->mMovement[uuid];
+            if (!state.initialized || state.dimension != dimension) {
+                state.x = position.x;
+                state.y = position.y;
+                state.z = position.z;
+                state.dimension = dimension;
+                state.initialized = true;
+                return;
             }
+
+            double dx = position.x - state.x;
+            double dy = position.y - state.y;
+            double dz = position.z - state.z;
+
+            state.x = position.x;
+            state.y = position.y;
+            state.z = position.z;
+
+            double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (distance <= 64.0) {
+                double moved = (flying || swimming) ? distance : std::sqrt(dx * dx + dz * dz);
+                if (moved > 0.0) {
+                    int cm = static_cast<int>(std::lround(moved * 100.0));
+                    if (cm > 0) {
+                        if (flying)
+                            recorded.emplace_back(StatisticType::flyDistance, cm);
+                        else if (swimming)
+                            recorded.emplace_back(StatisticType::swimDistance, cm);
+                        else if (sneaking)
+                            recorded.emplace_back(StatisticType::sneakDistance, cm);
+                        else if (sprinting)
+                            recorded.emplace_back(StatisticType::sprintDistance, cm);
+                        else
+                            recorded.emplace_back(StatisticType::walkDistance, cm);
+                    }
+                }
+
+                if (!onGround && dy < 0.0) {
+                    int cm = static_cast<int>(std::lround(-dy * 100.0));
+                    if (cm > 0)
+                        recorded.emplace_back(StatisticType::fallDistance, cm);
+                }
+            }
+
+            if (flying)
+                recorded.emplace_back(StatisticType::flyTime, 1);
+            if (sneaking)
+                recorded.emplace_back(StatisticType::sneakTime, 1);
+            if (sprinting)
+                recorded.emplace_back(StatisticType::sprintTime, 1);
         }
 
-        if (!player.isOnGround() && dy < 0.0) {
-            int cm = static_cast<int>(std::lround(-dy * 100.0));
-            if (cm > 0)
-                this->recordUuid(uuid, StatisticType::fallDistance, cm);
-        }
-
-        if (flying)
-            this->recordUuid(uuid, StatisticType::flyTime, 1);
-        if (sneaking)
-            this->recordUuid(uuid, StatisticType::sneakTime, 1);
-        if (sprinting)
-            this->recordUuid(uuid, StatisticType::sprintTime, 1);
+        for (auto const& [type, value] : recorded)
+            this->recordUuid(uuid, type, value);
     }
 
     void StatisticsPlugin::startWriteDatabaseTask() {
@@ -592,30 +601,37 @@ namespace LOICollection::server::Plugins {
 
         this->startWriteDatabaseTask();
 
-        ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
-
-        this->mImpl->mListeners.emplace("PlayerConnect", eventBus.emplaceListener<ll::event::PlayerConnectEvent>([this](ll::event::PlayerConnectEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerConnectEvent>("PlayerConnect", [this](ll::event::PlayerConnectEvent& event) -> void {
             if (event.self().isSimulatedPlayer())
                 return;
 
             std::string uuid = event.self().getUuid().asString();
-            this->mImpl->mOnlineTime[uuid] = SystemUtils::getEpochSeconds();
+            {
+                std::lock_guard lock(this->mImpl->mStateMutex);
+                this->mImpl->mOnlineTime[uuid] = SystemUtils::getEpochSeconds();
+            }
             this->recordUuid(uuid, StatisticType::join, 1);
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("PlayerDisconnect", eventBus.emplaceListener<ll::event::PlayerDisconnectEvent>([this](ll::event::PlayerDisconnectEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerDisconnectEvent>("PlayerDisconnect", [this](ll::event::PlayerDisconnectEvent& event) -> void {
             if (event.self().isSimulatedPlayer())
                 return;
 
             std::string uuid = event.self().getUuid().asString();
-            if (auto it = this->mImpl->mOnlineTime.find(uuid); it != this->mImpl->mOnlineTime.end()) {
-                auto elapsed = SystemUtils::getEpochSeconds() - it->second;
-                int seconds = static_cast<int>(std::clamp<std::int64_t>(elapsed, 0, std::numeric_limits<int>::max()));
-                this->recordUuid(uuid, StatisticType::onlinetime, seconds);
-                this->mImpl->mOnlineTime.erase(it);
+            std::optional<int> onlineSeconds;
+            {
+                std::lock_guard lock(this->mImpl->mStateMutex);
+                if (auto it = this->mImpl->mOnlineTime.find(uuid); it != this->mImpl->mOnlineTime.end()) {
+                    auto elapsed = SystemUtils::getEpochSeconds() - it->second;
+                    onlineSeconds = static_cast<int>(std::clamp<std::int64_t>(elapsed, 0, std::numeric_limits<int>::max()));
+                    this->mImpl->mOnlineTime.erase(it);
+                }
+
+                this->mImpl->mMovement.erase(uuid);
             }
 
-            this->mImpl->mMovement.erase(uuid);
+            if (onlineSeconds)
+                this->recordUuid(uuid, StatisticType::onlinetime, *onlineSeconds);
 
             std::lock_guard lock(this->mImpl->mCacheMutex);
             if (auto it = this->mImpl->mCache.find(uuid); it != this->mImpl->mCache.end()) {
@@ -625,45 +641,45 @@ namespace LOICollection::server::Plugins {
                 if (!dirty)
                     this->mImpl->mCache.erase(it);
             }
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("PlayerDie", eventBus.emplaceListener<ll::event::PlayerDieEvent>([this](ll::event::PlayerDieEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerDieEvent>("PlayerDie", [this](ll::event::PlayerDieEvent& event) -> void {
             Player& player = event.self();
             this->record(player, StatisticType::deaths, 1);
 
             if (auto* attacker = resolveAttackingPlayer(event.source(), &player))
                 this->record(*attacker, StatisticType::playerKills, 1);
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("MobDie", eventBus.emplaceListener<ll::event::MobDieEvent>([this](ll::event::MobDieEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::MobDieEvent>("MobDie", [this](ll::event::MobDieEvent& event) -> void {
             if (event.self().isPlayer())
                 return;
 
             if (auto* attacker = resolveAttackingPlayer(event.source(), &event.self()))
                 this->record(*attacker, StatisticType::kills, 1);
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("PlayerPlacedBlock", eventBus.emplaceListener<ll::event::PlayerPlacedBlockEvent>([this](ll::event::PlayerPlacedBlockEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerPlacedBlockEvent>("PlayerPlacedBlock", [this](ll::event::PlayerPlacedBlockEvent& event) -> void {
             this->record(event.self(), StatisticType::place, 1);
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("PlayerDestroyBlock", eventBus.emplaceListener<ll::event::PlayerDestroyBlockEvent>([this](ll::event::PlayerDestroyBlockEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerDestroyBlockEvent>("PlayerDestroyBlock", [this](ll::event::PlayerDestroyBlockEvent& event) -> void {
             this->record(event.self(), StatisticType::destroy, 1);
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("PlayerRespawn", eventBus.emplaceListener<ll::event::PlayerRespawnEvent>([this](ll::event::PlayerRespawnEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerRespawnEvent>("PlayerRespawn", [this](ll::event::PlayerRespawnEvent& event) -> void {
             this->record(event.self(), StatisticType::respawn, 1);
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("PlayerJump", eventBus.emplaceListener<ll::event::PlayerJumpEvent>([this](ll::event::PlayerJumpEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerJumpEvent>("PlayerJump", [this](ll::event::PlayerJumpEvent& event) -> void {
             this->record(event.self(), StatisticType::jump, 1);
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("PlayerAttack", eventBus.emplaceListener<ll::event::PlayerAttackEvent>([this](ll::event::PlayerAttackEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerAttackEvent>("PlayerAttack", [this](ll::event::PlayerAttackEvent& event) -> void {
             this->record(event.self(), StatisticType::attacks, 1);
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("ActorHurt", eventBus.emplaceListener<ll::event::ActorHurtEvent>([this](ll::event::ActorHurtEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::ActorHurtEvent>("ActorHurt", [this](ll::event::ActorHurtEvent& event) -> void {
             int damage = static_cast<int>(std::lround(event.damage()));
             if (damage <= 0)
                 return;
@@ -674,40 +690,40 @@ namespace LOICollection::server::Plugins {
 
             if (auto* attacker = resolveAttackingPlayer(event.source(), &victim))
                 this->record(*attacker, StatisticType::damageDealt, damage);
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("PlayerChat", eventBus.emplaceListener<ll::event::PlayerChatEvent>([this](ll::event::PlayerChatEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerChatEvent>("PlayerChat", [this](ll::event::PlayerChatEvent& event) -> void {
             this->record(event.self(), StatisticType::chatMessages, 1);
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("PlayerAddExperience", eventBus.emplaceListener<ll::event::PlayerAddExperienceEvent>([this](ll::event::PlayerAddExperienceEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerAddExperienceEvent>("PlayerAddExperience", [this](ll::event::PlayerAddExperienceEvent& event) -> void {
             if (int experience = event.experience(); experience > 0)
                 this->record(event.self(), StatisticType::xpGained, experience);
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("PlayerUseItem", eventBus.emplaceListener<ll::event::PlayerUseItemEvent>([this](ll::event::PlayerUseItemEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerUseItemEvent>("PlayerUseItem", [this](ll::event::PlayerUseItemEvent& event) -> void {
             if (!event.item().isNull())
                 this->record(event.self(), StatisticType::itemUsed, 1);
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("PlayerPickUpItem", eventBus.emplaceListener<ll::event::PlayerPickUpItemEvent>([this](ll::event::PlayerPickUpItemEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerPickUpItemEvent>("PlayerPickUpItem", [this](ll::event::PlayerPickUpItemEvent& event) -> void {
             int count = event.orgCount();
             if (count <= 0)
                 count = 1;
 
             this->record(event.self(), StatisticType::itemPickedUp, count);
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("PlayerInteractBlock", eventBus.emplaceListener<ll::event::PlayerInteractBlockEvent>([this](ll::event::PlayerInteractBlockEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::PlayerInteractBlockEvent>("PlayerInteractBlock", [this](ll::event::PlayerInteractBlockEvent& event) -> void {
             if (auto block = event.block(); block && !block->isAir()) {
                 this->record(event.self(), StatisticType::blockInteract, 1);
 
                 if (auto type = classifyInteraction(std::string_view(block->getTypeName())))
                     this->record(event.self(), *type, 1);
             }
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("ExecutingCommand", eventBus.emplaceListener<ll::event::ExecutingCommandEvent>([this](ll::event::ExecutingCommandEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::ExecutingCommandEvent>("ExecutingCommand", [this](ll::event::ExecutingCommandEvent& event) -> void {
             auto const& context = event.commandContext();
             if (context.mOrigin == nullptr)
                 return;
@@ -717,30 +733,29 @@ namespace LOICollection::server::Plugins {
                 return;
 
             this->record(static_cast<Player&>(*entity), StatisticType::commandsExecuted, 1);
-        }));
+        });
 
-        this->mImpl->mListeners.emplace("ServerLevelTick", eventBus.emplaceListener<ll::event::ServerLevelTickEvent>([this](ll::event::ServerLevelTickEvent& event) -> void {
+        this->mImpl->mListeners.add<ll::event::ServerLevelTickEvent>("ServerLevelTick", [this](ll::event::ServerLevelTickEvent& event) -> void {
             event.level().forEachPlayer([this](Player& player) -> bool {
                 if (!player.isSimulatedPlayer())
                     this->updateMovement(player);
 
                 return true;
             });
-        }));
+        });
     }
 
     void StatisticsPlugin::unlistenEvent() {
-        ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
-        for (auto& listener : this->mImpl->mListeners)
-            eventBus.removeListener(listener.second);
-
         this->mImpl->mListeners.clear();
 
         this->mImpl->WriteDatabaseTaskRunning.store(false, std::memory_order_release);
 
         this->mImpl->mTimerManager->cancelAndWaitAll();
-        this->mImpl->mOnlineTime.clear();
-        this->mImpl->mMovement.clear();
+        {
+            std::lock_guard lock(this->mImpl->mStateMutex);
+            this->mImpl->mOnlineTime.clear();
+            this->mImpl->mMovement.clear();
+        }
     }
 
     ll::Expected<void> StatisticsPlugin::setExecutor(const ll::coro::Executor& executor) {
@@ -916,7 +931,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool StatisticsPlugin::isValid() {
-        return this->mImpl->logger != nullptr && this->mImpl->statistics.has_value() && this->mImpl->language.has_value();
+        return this->mImpl->mLoaded.load(std::memory_order_acquire);
     }
 
     int StatisticsPlugin::getRankingPlayerCount() {
@@ -945,6 +960,7 @@ namespace LOICollection::server::Plugins {
         this->mImpl->logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
         this->mImpl->options = ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get().ServerConfig.Plugins.Statistics;
         this->mImpl->mGuiPath = (std::filesystem::path(ServiceProvider::getInstance().getService<std::string>("GuiPath")->data()) / "statistics.lcui").string();
+        this->mImpl->mLoaded.store(true, std::memory_order_release);
 
         return true;
     }
@@ -955,6 +971,7 @@ namespace LOICollection::server::Plugins {
 
         if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
             this->unlistenEvent();
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
         } else {
             this->mImpl->WriteDatabaseTaskRunning.store(false, std::memory_order_release);
             this->mImpl->mTimerManager->cancelAndWaitAll();
@@ -962,10 +979,11 @@ namespace LOICollection::server::Plugins {
 
         this->flushDatabase();
 
-        this->mImpl->db.reset();
-        this->mImpl->db2.reset();
+        this->mImpl->mLoaded.store(false, std::memory_order_release);
         this->mImpl->statistics.reset();
         this->mImpl->language.reset();
+        this->mImpl->db2.reset();
+        this->mImpl->db.reset();
         this->mImpl->logger.reset();
         this->mImpl->options = {};
         {

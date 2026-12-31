@@ -4,6 +4,8 @@
 #include <utility>
 #include <functional>
 #include <unordered_map>
+#include <shared_mutex>
+#include <mutex>
 
 #include <ll/api/Expected.h>
 
@@ -29,6 +31,7 @@
 
 namespace LOICollection::LOICollectionAPI {
     struct CallbackUtils::Impl {
+        mutable std::shared_mutex mMutex;
         LRUKCache<std::string, frontend::ir::Chunk> mCache;
 
         std::shared_ptr<ll::io::Logger> logger;
@@ -52,7 +55,10 @@ namespace LOICollection::LOICollectionAPI {
     }
 
     void CallbackUtils::registerVariable(const std::string& name, std::function<ll::Expected<frontend::TypedValue>()> callback) {
-        this->mImpl->mVariableCommonMap.emplace(name, std::move(callback));
+        {
+            std::unique_lock lock(this->mImpl->mMutex);
+            this->mImpl->mVariableCommonMap.emplace(name, std::move(callback));
+        }
 
         frontend::MacroCall::getInstance().registerMacro(name, [this, name](const frontend::CallbackTypeValues&) -> ll::Expected<frontend::TypedValue> {
             return this->getValueForVariable(name);
@@ -60,7 +66,10 @@ namespace LOICollection::LOICollectionAPI {
     }
 
     void CallbackUtils::registerVariable(const std::string& name, std::function<ll::Expected<frontend::TypedValue>(Player&)> callback) {
-        this->mImpl->mVariableMap.emplace(name, std::move(callback));
+        {
+            std::unique_lock lock(this->mImpl->mMutex);
+            this->mImpl->mVariableMap.emplace(name, std::move(callback));
+        }
 
         frontend::MacroCall::getInstance().registerMacro(name, [this, name](const frontend::CallbackTypeValues&, const frontend::CallbackTypePlaces& placeholders) -> ll::Expected<frontend::TypedValue> {
             return this->getValueForVariable(name, std::any_cast<std::reference_wrapper<Player>>(placeholders.at(0)));
@@ -68,7 +77,10 @@ namespace LOICollection::LOICollectionAPI {
     }
 
     void CallbackUtils::registerVariable(const std::string& name, std::function<ll::Expected<frontend::TypedValue>(const frontend::CallbackTypeValues&)> callback, frontend::CallbackTypeArgs args) {
-        this->mImpl->mVariableCommonMapParameter.emplace(name, std::move(callback));
+        {
+            std::unique_lock lock(this->mImpl->mMutex);
+            this->mImpl->mVariableCommonMapParameter.emplace(name, std::move(callback));
+        }
 
         frontend::MacroCall::getInstance().registerMacro(name, [this, name](const frontend::CallbackTypeValues& args) -> ll::Expected<frontend::TypedValue> {
             return this->getValueForVariable(name, args);
@@ -76,7 +88,10 @@ namespace LOICollection::LOICollectionAPI {
     }
 
     void CallbackUtils::registerVariable(const std::string& name, std::function<ll::Expected<frontend::TypedValue>(Player&, const frontend::CallbackTypeValues&)> callback, frontend::CallbackTypeArgs args) {
-        this->mImpl->mVariableMapParameter.emplace(name, std::move(callback));
+        {
+            std::unique_lock lock(this->mImpl->mMutex);
+            this->mImpl->mVariableMapParameter.emplace(name, std::move(callback));
+        }
 
         frontend::MacroCall::getInstance().registerMacro(name, [this, name](const frontend::CallbackTypeValues& args, const frontend::CallbackTypePlaces& placeholders) -> ll::Expected<frontend::TypedValue> {
             return this->getValueForVariable(name, std::any_cast<std::reference_wrapper<Player>>(placeholders.at(0)), args);
@@ -84,23 +99,53 @@ namespace LOICollection::LOICollectionAPI {
     }
 
     ll::Expected<frontend::TypedValue> CallbackUtils::getValueForVariable(const std::string& name) {
-        auto it = this->mImpl->mVariableCommonMap.find(name);
-        return it != this->mImpl->mVariableCommonMap.end() ? it->second() : "None";
+        std::function<ll::Expected<frontend::TypedValue>()> callback;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            if (auto it = this->mImpl->mVariableCommonMap.find(name); it != this->mImpl->mVariableCommonMap.end())
+                callback = it->second;
+        }
+
+        if (!callback)
+            return "None";
+
+        return callback();
     }
 
     ll::Expected<frontend::TypedValue> CallbackUtils::getValueForVariable(const std::string& name, Player& player) {
-        auto it = this->mImpl->mVariableMap.find(name);
-        return it != this->mImpl->mVariableMap.end() ? it->second(player) : this->getValueForVariable(name);
+        std::function<ll::Expected<frontend::TypedValue>(Player&)> callback;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            if (auto it = this->mImpl->mVariableMap.find(name); it != this->mImpl->mVariableMap.end())
+                callback = it->second;
+        }
+
+        return callback ? callback(player) : this->getValueForVariable(name);
     }
 
     ll::Expected<frontend::TypedValue> CallbackUtils::getValueForVariable(const std::string& name, const frontend::CallbackTypeValues& parameter) {
-        auto it = this->mImpl->mVariableCommonMapParameter.find(name);
-        return it != this->mImpl->mVariableCommonMapParameter.end() ? it->second(parameter) : "None";
+        std::function<ll::Expected<frontend::TypedValue>(const frontend::CallbackTypeValues&)> callback;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            if (auto it = this->mImpl->mVariableCommonMapParameter.find(name); it != this->mImpl->mVariableCommonMapParameter.end())
+                callback = it->second;
+        }
+
+        if (!callback)
+            return "None";
+
+        return callback(parameter);
     }
 
     ll::Expected<frontend::TypedValue> CallbackUtils::getValueForVariable(const std::string& name, Player& player, const frontend::CallbackTypeValues& parameter) {
-        auto it = this->mImpl->mVariableMapParameter.find(name);
-        return it != this->mImpl->mVariableMapParameter.end() ? it->second(player, parameter) : this->getValueForVariable(name, parameter);
+        std::function<ll::Expected<frontend::TypedValue>(Player&, const frontend::CallbackTypeValues&)> callback;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            if (auto it = this->mImpl->mVariableMapParameter.find(name); it != this->mImpl->mVariableMapParameter.end())
+                callback = it->second;
+        }
+
+        return callback ? callback(player, parameter) : this->getValueForVariable(name, parameter);
     }
 
     std::string CallbackUtils::translate(const std::string& str, Player& player) {
@@ -113,18 +158,14 @@ namespace LOICollection::LOICollectionAPI {
 
         auto& diagnostics = session.diagnostics();
 
-        if (this->mImpl->mCache.contains(str)) {
-            auto mCached = this->mImpl->mCache.get(str);
-
-            if (mCached.has_value()) {
-                auto result = session.vm().run(mCached.value(), { std::ref(player) });
-                if (diagnostics.hasErrors()) {
-                    this->mImpl->logger->error("CallbackUtils: {}", diagnostics.getErrorMessage());
-                    diagnostics.clear();
-                }
-                
-                return frontend::ir::VM::valueToString(result);
+        if (auto mCached = this->mImpl->mCache.get(str); mCached.has_value()) {
+            auto result = session.vm().run(mCached.value(), { std::ref(player) });
+            if (diagnostics.hasErrors()) {
+                this->mImpl->logger->error("CallbackUtils: {}", diagnostics.getErrorMessage());
+                diagnostics.clear();
             }
+
+            return frontend::ir::VM::valueToString(result);
         }
 
         frontend::ir::Compiler mCompiler(diagnostics);
@@ -179,18 +220,14 @@ namespace LOICollection::LOICollectionAPI {
 
         auto& diagnostics = session.diagnostics();
 
-        if (this->mImpl->mCache.contains(str)) {
-            auto mCached = this->mImpl->mCache.get(str);
-
-            if (mCached.has_value()) {
-                auto result = session.vm().run(mCached.value(), {});
-                if (diagnostics.hasErrors()) {
-                    this->mImpl->logger->error("CallbackUtils: {}", diagnostics.getErrorMessage());
-                    diagnostics.clear();
-                }
-
-                return frontend::ir::VM::valueToString(result);
+        if (auto mCached = this->mImpl->mCache.get(str); mCached.has_value()) {
+            auto result = session.vm().run(mCached.value(), {});
+            if (diagnostics.hasErrors()) {
+                this->mImpl->logger->error("CallbackUtils: {}", diagnostics.getErrorMessage());
+                diagnostics.clear();
             }
+
+            return frontend::ir::VM::valueToString(result);
         }
 
         frontend::ir::Compiler mCompiler(diagnostics);

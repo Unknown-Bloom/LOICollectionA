@@ -8,6 +8,9 @@
 #include <filesystem>
 #include <functional>
 #include <unordered_map>
+#include <shared_mutex>
+#include <mutex>
+#include <utility>
 #include <cstdint>
 #include <type_traits>
 #include <vector>
@@ -60,28 +63,76 @@ namespace LOICollection::form::detail {
     }
 
     template <typename Registry>
-    bool eraseForm(Registry& registry, const std::string& uuid, const std::string& id) {
+    auto eraseForm(Registry& registry, const std::string& uuid, const std::string& id) {
+        using HandleRef = typename Registry::mapped_type::mapped_type;
+        std::pair<bool, HandleRef> result{ false, nullptr };
         auto owner = registry.find(uuid);
         if (owner == registry.end())
-            return false;
+            return result;
 
-        if (auto handle = owner->second.find(id); handle != owner->second.end())
-            handle->second->release();
+        result.first = true;
+        if (auto handle = owner->second.find(id); handle != owner->second.end()) {
+            result.second = std::move(handle->second);
+            owner->second.erase(handle);
+        }
 
-        owner->second.erase(id);
         if (owner->second.empty())
             registry.erase(owner);
 
-        return true;
+        return result;
     }
 
     template <typename Registry>
-    void releaseHandles(Registry& registry) {
-        for (auto& [_, handles] : registry)
-            for (auto& [_, handle] : handles)
-                handle->release();
+    auto drainHandles(Registry& registry) {
+        using HandleRef = typename Registry::mapped_type::mapped_type;
+        std::vector<HandleRef> handles;
+        for (auto& [_, byOwner] : registry)
+            for (auto& [__, handle] : byOwner)
+                if (handle)
+                    handles.push_back(std::move(handle));
 
         registry.clear();
+        return handles;
+    }
+
+    template <typename Registry>
+    auto drainOwner(Registry& registry, const std::string& uuid) {
+        using HandleRef = typename Registry::mapped_type::mapped_type;
+        std::vector<HandleRef> handles;
+        if (auto owner = registry.find(uuid); owner != registry.end()) {
+            for (auto& [_, handle] : owner->second)
+                if (handle)
+                    handles.push_back(std::move(handle));
+
+            registry.erase(owner);
+        }
+
+        return handles;
+    }
+
+    template <typename Registry>
+    auto detachScriptViews(Registry& registry, const std::string& scriptId) {
+        using HandleRef = typename Registry::mapped_type::mapped_type;
+        std::vector<HandleRef> closing;
+        for (auto owner = registry.begin(); owner != registry.end();) {
+            auto& handles = owner->second;
+            for (auto handle = handles.begin(); handle != handles.end();) {
+                if (handle->second->scriptId != scriptId) {
+                    ++handle;
+                    continue;
+                }
+
+                closing.push_back(std::move(handle->second));
+                handle = handles.erase(handle);
+            }
+
+            if (handles.empty())
+                owner = registry.erase(owner);
+            else
+                ++owner;
+        }
+
+        return closing;
     }
 
     template <typename Handle>
@@ -133,6 +184,9 @@ namespace LOICollection::form {
     using namespace detail;
 
     struct GUIManager::Impl {
+        mutable std::shared_mutex mMutex;
+        std::mutex mLoadMutex;
+
         std::unordered_map<std::string, std::shared_ptr<frontend::ir::Chunk>> cache;
         std::unordered_map<std::string, std::unordered_map<std::string, std::shared_ptr<frontend::GlobalsTable>>> globals;
 
@@ -145,45 +199,43 @@ namespace LOICollection::form {
         std::unordered_map<std::string, RequestCallback> requests;
         std::unordered_map<std::string, Callback> callbacks;
 
-        void closeScriptViews(const std::string& scriptId) {
-            auto prune = [&scriptId](auto& registry) {
-                using HandleRef = typename std::decay_t<decltype(registry)>::mapped_type::mapped_type;
+        void loadChunk(const std::string& scriptId, const std::shared_ptr<frontend::ir::Chunk>& chunk) {
+            std::shared_ptr<frontend::ir::Chunk> oldChunk;
+            std::vector<std::shared_ptr<CustomFormClass::CustomFormHandle>> closingForms;
+            std::vector<std::shared_ptr<MessageBoxClass::MessageBoxHandle>> closingBoxs;
+            std::vector<std::shared_ptr<PaginatedFormClass::PaginatedFormHandle>> closingPaginatedForms;
+            std::vector<std::shared_ptr<ScriptFormClass::ScriptFormHandle>> closingScriptForms;
 
-                std::vector<HandleRef> closing;
-                for (auto owner = registry.begin(); owner != registry.end();) {
-                    auto& handles = owner->second;
-                    for (auto handle = handles.begin(); handle != handles.end();) {
-                        if (handle->second->scriptId != scriptId) {
-                            ++handle;
-                            continue;
-                        }
-
-                        closing.push_back(handle->second);
-                        handle = handles.erase(handle);
-                    }
-
-                    if (handles.empty())
-                        owner = registry.erase(owner);
-                    else
-                        ++owner;
+            {
+                std::unique_lock lock(this->mMutex);
+                if (auto it = this->cache.find(scriptId); it != this->cache.end()) {
+                    oldChunk = std::move(it->second);
+                    it->second = chunk;
+                } else {
+                    this->cache.emplace(scriptId, chunk);
                 }
 
-                for (const auto& handle : closing)
-                    closeHandle(handle);
-            };
+                closingForms = detachScriptViews(this->forms, scriptId);
+                closingBoxs = detachScriptViews(this->boxs, scriptId);
+                closingPaginatedForms = detachScriptViews(this->paginatedForms, scriptId);
+                closingScriptForms = detachScriptViews(this->scriptForms, scriptId);
+            }
 
-            prune(this->forms);
-            prune(this->boxs);
-            prune(this->paginatedForms);
-            prune(this->scriptForms);
-        }
+            if (oldChunk)
+                frontend::ir::ChunkCacheRegistry::getInstance().release(oldChunk.get());
 
-        void loadChunk(const std::string& scriptId, const std::shared_ptr<frontend::ir::Chunk>& chunk) {
-            if (auto old = this->cache.find(scriptId); old != this->cache.end())
-                frontend::ir::ChunkCacheRegistry::getInstance().release(old->second.get());
+            for (const auto& handle : closingForms)
+                closeHandle(handle);
 
-            this->cache.insert_or_assign(scriptId, chunk);
-            this->closeScriptViews(scriptId);
+            for (const auto& handle : closingBoxs)
+                closeHandle(handle);
+
+            for (const auto& handle : closingPaginatedForms)
+                closeHandle(handle);
+
+            for (const auto& handle : closingScriptForms)
+                closeHandle(handle);
+
             frontend::runtime::ProcScheduler::getInstance().cancelScript(scriptId);
             frontend::runtime::ScriptVMRegistry::getInstance().releaseScript(scriptId);
             frontend::runtime::ScriptHeapRegistry::getInstance().release(scriptId);
@@ -195,20 +247,24 @@ namespace LOICollection::form {
     GUIManager::~GUIManager() = default;
 
     std::shared_ptr<frontend::GlobalsTable> GUIManager::scriptGlobals(const std::string& id, Player& player) {
-        auto& byPlayer = this->mImpl->globals[id];
-
         const std::string uuid = player.getUuid().asString();
+
+        std::unique_lock lock(this->mImpl->mMutex);
+        auto& byPlayer = this->mImpl->globals[id];
         if (auto it = byPlayer.find(uuid); it != byPlayer.end())
             return it->second;
 
-        return byPlayer[uuid] = std::make_shared<frontend::GlobalsTable>();
+        return byPlayer.emplace(uuid, std::make_shared<frontend::GlobalsTable>()).first->second;
     }
 
     void GUIManager::releasePlayerGlobals(Player& player) {
         const std::string uuid = player.getUuid().asString();
 
-        for (auto& [_, byPlayer] : this->mImpl->globals)
-            byPlayer.erase(uuid);
+        {
+            std::unique_lock lock(this->mImpl->mMutex);
+            for (auto& [_, byPlayer] : this->mImpl->globals)
+                byPlayer.erase(uuid);
+        }
 
         frontend::runtime::ProcScheduler::getInstance().cancelOwner(uuid);
         frontend::runtime::ScriptVMRegistry::getInstance().releaseOwner(uuid);
@@ -250,6 +306,7 @@ namespace LOICollection::form {
     }
 
     ll::Expected<void> GUIManager::load(const std::string& id, const std::string& path) {
+        std::lock_guard loadLock(this->mImpl->mLoadMutex);
         frontend::DiagnosticEngine diagnostics;
 
         using Serializer = frontend::ir::ChunkSerializer;
@@ -336,15 +393,21 @@ namespace LOICollection::form {
     }
 
     ll::Expected<void> GUIManager::execute(const std::string& id) {
-        auto it = this->mImpl->cache.find(id);
-        if (it == this->mImpl->cache.end())
+        std::shared_ptr<frontend::ir::Chunk> cached;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            if (auto it = this->mImpl->cache.find(id); it != this->mImpl->cache.end())
+                cached = it->second;
+        }
+
+        if (!cached)
             return ll::makeStringError("execute: No corresponding bytecode cache was found");
 
         frontend::Context context;
         context.scriptId = id;
         context.params = frontend::Context::withScriptId(std::move(context.params), id);
 
-        return this->runFormScript(it->second, context, id, std::make_shared<frontend::GlobalsTable>());
+        return this->runFormScript(cached, context, id, std::make_shared<frontend::GlobalsTable>());
     }
 
     ll::Expected<void> GUIManager::runFormScript(
@@ -376,82 +439,106 @@ namespace LOICollection::form {
 
     ll::Expected<void> GUIManager::open(const std::string& id, const std::string& formId, Player& player, const frontend::ArrayRef& ctx) {
         const std::string ownerId = player.getUuid().asString();
+        std::shared_ptr<frontend::ir::Chunk> cached;
 
-        if (this->mImpl->cache.contains(id)) {
-            auto cached = this->mImpl->cache.at(id);
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            if (auto it = this->mImpl->cache.find(id); it != this->mImpl->cache.end())
+                cached = it->second;
 
-            if (isShowingIn(this->mImpl->forms, ownerId, formId, id)
+            if (cached && (isShowingIn(this->mImpl->forms, ownerId, formId, id)
                 || isShowingIn(this->mImpl->boxs, ownerId, formId, id)
                 || isShowingIn(this->mImpl->paginatedForms, ownerId, formId, id)
-                || isShowingIn(this->mImpl->scriptForms, ownerId, formId, id))
+                || isShowingIn(this->mImpl->scriptForms, ownerId, formId, id)))
                 return {};
-
-            auto mCtx = ctx ? ctx : std::make_shared<frontend::ArrayValue>();
-            frontend::Context context{ std::ref(player), mCtx };
-            context.scriptId = id;
-            context.ownerId = ownerId;
-            context.params = frontend::Context::withOwnerId(std::move(context.params), ownerId);
-
-            if (auto err = this->runFormScript(cached, context, id, this->scriptGlobals(id, player)); !err.has_value())
-                return err;
-
-            std::string uuid = player.getUuid().asString();
-            if (this->mImpl->forms.contains(uuid) && this->mImpl->forms.at(uuid).contains(formId))
-                return this->switchToCustomForm(formId, player, id);
-
-            if (this->mImpl->boxs.contains(uuid) && this->mImpl->boxs.at(uuid).contains(formId))
-                return this->switchToMessageBox(formId, player, id);
-
-            if (this->mImpl->paginatedForms.contains(uuid) && this->mImpl->paginatedForms.at(uuid).contains(formId))
-                return this->switchToPaginatedForm(formId, player, id);
-
-            if (this->mImpl->scriptForms.contains(uuid) && this->mImpl->scriptForms.at(uuid).contains(formId))
-                return this->switchToScriptForm(formId, player, id);
-
-            return ll::makeStringError("open: Fuzzy matching can't find the specific form type");
         }
 
-        return ll::makeStringError("open: No corresponding bytecode cache was found");
+        if (!cached)
+            return ll::makeStringError("open: No corresponding bytecode cache was found");
+
+        auto mCtx = ctx ? ctx : std::make_shared<frontend::ArrayValue>();
+        frontend::Context context{ std::ref(player), mCtx };
+        context.scriptId = id;
+        context.ownerId = ownerId;
+        context.params = frontend::Context::withOwnerId(std::move(context.params), ownerId);
+
+        if (auto err = this->runFormScript(cached, context, id, this->scriptGlobals(id, player)); !err.has_value())
+            return err;
+
+        GUIManagerType type = static_cast<GUIManagerType>(0);
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            auto contains = [&](const auto& registry) {
+                auto owner = registry.find(ownerId);
+                return owner != registry.end() && owner->second.contains(formId);
+            };
+
+            if (contains(this->mImpl->forms))
+                type = GUIManagerType::CustomForm;
+            else if (contains(this->mImpl->boxs))
+                type = GUIManagerType::MessageBox;
+            else if (contains(this->mImpl->paginatedForms))
+                type = GUIManagerType::PaginatedForm;
+            else if (contains(this->mImpl->scriptForms))
+                type = GUIManagerType::ScriptForm;
+        }
+
+        switch (type) {
+            case GUIManagerType::CustomForm: return this->switchToCustomForm(formId, player, id);
+            case GUIManagerType::MessageBox: return this->switchToMessageBox(formId, player, id);
+            case GUIManagerType::PaginatedForm: return this->switchToPaginatedForm(formId, player, id);
+            case GUIManagerType::ScriptForm: return this->switchToScriptForm(formId, player, id);
+            default: return ll::makeStringError("open: Fuzzy matching can't find the specific form type");
+        }
     }
 
     ll::Expected<void> GUIManager::open(
         const std::string& id, const std::string& formId, GUIManagerType type, Player& player, const frontend::ArrayRef& ctx
     ) {
         const std::string ownerId = player.getUuid().asString();
+        std::shared_ptr<frontend::ir::Chunk> cached;
 
-        if (this->mImpl->cache.contains(id)) {
-            auto cached = this->mImpl->cache.at(id);
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            if (auto it = this->mImpl->cache.find(id); it != this->mImpl->cache.end())
+                cached = it->second;
 
-            bool showing = false;
-            switch (type) {
-                case GUIManagerType::CustomForm: showing = isShowingIn(this->mImpl->forms, ownerId, formId, id); break;
-                case GUIManagerType::MessageBox: showing = isShowingIn(this->mImpl->boxs, ownerId, formId, id); break;
-                case GUIManagerType::PaginatedForm: showing = isShowingIn(this->mImpl->paginatedForms, ownerId, formId, id); break;
-                case GUIManagerType::ScriptForm: showing = isShowingIn(this->mImpl->scriptForms, ownerId, formId, id); break;
-                default: break;
-            }
+            if (cached) {
+                bool showing = false;
+                switch (type) {
+                    case GUIManagerType::CustomForm: showing = isShowingIn(this->mImpl->forms, ownerId, formId, id); break;
+                    case GUIManagerType::MessageBox: showing = isShowingIn(this->mImpl->boxs, ownerId, formId, id); break;
+                    case GUIManagerType::PaginatedForm: showing = isShowingIn(this->mImpl->paginatedForms, ownerId, formId, id); break;
+                    case GUIManagerType::ScriptForm: showing = isShowingIn(this->mImpl->scriptForms, ownerId, formId, id); break;
+                    default: break;
+                }
 
-            if (showing)
-                return {};
-
-            auto mCtx = ctx ? ctx : std::make_shared<frontend::ArrayValue>();
-            frontend::Context context{ std::ref(player), mCtx };
-            context.scriptId = id;
-            context.ownerId = ownerId;
-            context.params = frontend::Context::withOwnerId(std::move(context.params), ownerId);
-
-            if (auto err = this->runFormScript(cached, context, id, this->scriptGlobals(id, player)); !err.has_value())
-                return err;
-
-            switch (type) {
-                case GUIManagerType::CustomForm: return this->switchToCustomForm(formId, player, id);
-                case GUIManagerType::MessageBox: return this->switchToMessageBox(formId, player, id);
-                case GUIManagerType::PaginatedForm: return this->switchToPaginatedForm(formId, player, id);
-                case GUIManagerType::ScriptForm: return this->switchToScriptForm(formId, player, id);
+                if (showing)
+                    return {};
             }
         }
 
-        return ll::makeStringError("open: No corresponding bytecode cache was found");
+        if (!cached)
+            return ll::makeStringError("open: No corresponding bytecode cache was found");
+
+        auto mCtx = ctx ? ctx : std::make_shared<frontend::ArrayValue>();
+        frontend::Context context{ std::ref(player), mCtx };
+        context.scriptId = id;
+        context.ownerId = ownerId;
+        context.params = frontend::Context::withOwnerId(std::move(context.params), ownerId);
+
+        if (auto err = this->runFormScript(cached, context, id, this->scriptGlobals(id, player)); !err.has_value())
+            return err;
+
+        switch (type) {
+            case GUIManagerType::CustomForm: return this->switchToCustomForm(formId, player, id);
+            case GUIManagerType::MessageBox: return this->switchToMessageBox(formId, player, id);
+            case GUIManagerType::PaginatedForm: return this->switchToPaginatedForm(formId, player, id);
+            case GUIManagerType::ScriptForm: return this->switchToScriptForm(formId, player, id);
+            default: break;
+        }
+
+        return ll::makeStringError("open: Fuzzy matching can't find the specific form type");
     }
 
     ll::Expected<void> GUIManager::switchToCustomForm(const std::string& id, Player& player, const std::string& scriptId) {
@@ -710,6 +797,7 @@ namespace LOICollection::form {
     }
 
     void GUIManager::registerCustomFormUI(const std::string& id, std::shared_ptr<CustomFormClass::CustomFormHandle> form, Player& player) {
+        std::unique_lock lock(this->mImpl->mMutex);
         auto& byPlayer = this->mImpl->forms[player.getUuid().asString()];
         if (auto it = byPlayer.find(id); it != byPlayer.end() && detail::ownedByOtherScript(it->second, form))
             return;
@@ -718,6 +806,7 @@ namespace LOICollection::form {
     }
 
     void GUIManager::registerMessageBoxUI(const std::string& id, std::shared_ptr<MessageBoxClass::MessageBoxHandle> box, Player& player) {
+        std::unique_lock lock(this->mImpl->mMutex);
         auto& byPlayer = this->mImpl->boxs[player.getUuid().asString()];
         if (auto it = byPlayer.find(id); it != byPlayer.end() && detail::ownedByOtherScript(it->second, box))
             return;
@@ -726,6 +815,7 @@ namespace LOICollection::form {
     }
 
     void GUIManager::registerPaginatedFormUI(const std::string& id, std::shared_ptr<PaginatedFormClass::PaginatedFormHandle> form, Player& player) {
+        std::unique_lock lock(this->mImpl->mMutex);
         auto& byPlayer = this->mImpl->paginatedForms[player.getUuid().asString()];
         if (auto it = byPlayer.find(id); it != byPlayer.end() && detail::ownedByOtherScript(it->second, form))
             return;
@@ -734,6 +824,7 @@ namespace LOICollection::form {
     }
 
     void GUIManager::registerScriptFormUI(const std::string& id, std::shared_ptr<ScriptFormClass::ScriptFormHandle> form, Player& player) {
+        std::unique_lock lock(this->mImpl->mMutex);
         auto& byPlayer = this->mImpl->scriptForms[player.getUuid().asString()];
         if (auto it = byPlayer.find(id); it != byPlayer.end() && detail::ownedByOtherScript(it->second, form))
             return;
@@ -742,52 +833,124 @@ namespace LOICollection::form {
     }
 
     bool GUIManager::unregisterCustomFormUI(const std::string& id, Player& player) {
-        return eraseForm(this->mImpl->forms, player.getUuid().asString(), id);
+        std::pair<bool, std::shared_ptr<CustomFormClass::CustomFormHandle>> removed;
+        {
+            std::unique_lock lock(this->mImpl->mMutex);
+            removed = eraseForm(this->mImpl->forms, player.getUuid().asString(), id);
+        }
+
+        if (removed.second)
+            removed.second->release();
+
+        return removed.first;
     }
 
     bool GUIManager::unregisterPaginatedFormUI(const std::string& id, Player& player) {
-        return eraseForm(this->mImpl->paginatedForms, player.getUuid().asString(), id);
+        std::pair<bool, std::shared_ptr<PaginatedFormClass::PaginatedFormHandle>> removed;
+        {
+            std::unique_lock lock(this->mImpl->mMutex);
+            removed = eraseForm(this->mImpl->paginatedForms, player.getUuid().asString(), id);
+        }
+
+        if (removed.second)
+            removed.second->release();
+
+        return removed.first;
     }
 
     bool GUIManager::unregisterMessageBoxUI(const std::string& id, Player& player) {
-        return eraseForm(this->mImpl->boxs, player.getUuid().asString(), id);
+        std::pair<bool, std::shared_ptr<MessageBoxClass::MessageBoxHandle>> removed;
+        {
+            std::unique_lock lock(this->mImpl->mMutex);
+            removed = eraseForm(this->mImpl->boxs, player.getUuid().asString(), id);
+        }
+
+        if (removed.second)
+            removed.second->release();
+
+        return removed.first;
     }
 
     bool GUIManager::unregisterScriptFormUI(const std::string& id, Player& player) {
-        return eraseForm(this->mImpl->scriptForms, player.getUuid().asString(), id);
+        std::pair<bool, std::shared_ptr<ScriptFormClass::ScriptFormHandle>> removed;
+        {
+            std::unique_lock lock(this->mImpl->mMutex);
+            removed = eraseForm(this->mImpl->scriptForms, player.getUuid().asString(), id);
+        }
+
+        if (removed.second)
+            removed.second->release();
+
+        return removed.first;
     }
 
     void GUIManager::releasePlayerUI(Player& player) {
         const std::string uuid = player.getUuid().asString();
+        std::vector<std::shared_ptr<CustomFormClass::CustomFormHandle>> forms;
+        std::vector<std::shared_ptr<MessageBoxClass::MessageBoxHandle>> boxs;
+        std::vector<std::shared_ptr<PaginatedFormClass::PaginatedFormHandle>> paginatedForms;
+        std::vector<std::shared_ptr<ScriptFormClass::ScriptFormHandle>> scriptForms;
 
-        auto drop = [&uuid](auto& registry) {
-            if (auto it = registry.find(uuid); it != registry.end()) {
-                for (auto& [_, handle] : it->second)
-                    handle->release();
+        {
+            std::unique_lock lock(this->mImpl->mMutex);
+            forms = drainOwner(this->mImpl->forms, uuid);
+            boxs = drainOwner(this->mImpl->boxs, uuid);
+            paginatedForms = drainOwner(this->mImpl->paginatedForms, uuid);
+            scriptForms = drainOwner(this->mImpl->scriptForms, uuid);
+        }
 
-                registry.erase(it);
-            }
-        };
+        for (const auto& handle : forms)
+            handle->release();
 
-        drop(this->mImpl->forms);
-        drop(this->mImpl->boxs);
-        drop(this->mImpl->paginatedForms);
-        drop(this->mImpl->scriptForms);
+        for (const auto& handle : boxs)
+            handle->release();
+
+        for (const auto& handle : paginatedForms)
+            handle->release();
+
+        for (const auto& handle : scriptForms)
+            handle->release();
 
         this->releasePlayerGlobals(player);
     }
 
     void GUIManager::releaseAllUI() {
-        releaseHandles(this->mImpl->forms);
-        releaseHandles(this->mImpl->boxs);
-        releaseHandles(this->mImpl->paginatedForms);
-        releaseHandles(this->mImpl->scriptForms);
+        std::vector<std::shared_ptr<CustomFormClass::CustomFormHandle>> forms;
+        std::vector<std::shared_ptr<MessageBoxClass::MessageBoxHandle>> boxs;
+        std::vector<std::shared_ptr<PaginatedFormClass::PaginatedFormHandle>> paginatedForms;
+        std::vector<std::shared_ptr<ScriptFormClass::ScriptFormHandle>> scriptForms;
+        std::vector<std::shared_ptr<frontend::ir::Chunk>> chunks;
 
-        for (const auto& [_, chunk] : this->mImpl->cache)
+        {
+            std::unique_lock lock(this->mImpl->mMutex);
+            forms = drainHandles(this->mImpl->forms);
+            boxs = drainHandles(this->mImpl->boxs);
+            paginatedForms = drainHandles(this->mImpl->paginatedForms);
+            scriptForms = drainHandles(this->mImpl->scriptForms);
+
+            chunks.reserve(this->mImpl->cache.size());
+            for (auto& [_, chunk] : this->mImpl->cache)
+                if (chunk)
+                    chunks.push_back(std::move(chunk));
+
+            this->mImpl->cache.clear();
+            this->mImpl->globals.clear();
+        }
+
+        for (const auto& handle : forms)
+            handle->release();
+
+        for (const auto& handle : boxs)
+            handle->release();
+
+        for (const auto& handle : paginatedForms)
+            handle->release();
+
+        for (const auto& handle : scriptForms)
+            handle->release();
+
+        for (const auto& chunk : chunks)
             frontend::ir::ChunkCacheRegistry::getInstance().release(chunk.get());
-
-        this->mImpl->cache.clear();
-        this->mImpl->globals.clear();
 
         frontend::runtime::ProcScheduler::getInstance().reset();
         frontend::runtime::ScriptVMRegistry::getInstance().releaseAll();
@@ -796,87 +959,112 @@ namespace LOICollection::form {
     }
 
     ll::Expected<std::shared_ptr<CustomFormClass::CustomFormHandle>> GUIManager::getCustomFormUI(const std::string& id, Player& player) {
-        if (auto it = this->mImpl->forms.find(player.getUuid().asString()); it != this->mImpl->forms.end()) {
-            auto& innerMap = it->second;
-            if (auto innerIt = innerMap.find(id); innerIt != innerMap.end())
-                return innerIt->second;
+        std::shared_lock lock(this->mImpl->mMutex);
+        auto it = this->mImpl->forms.find(player.getUuid().asString());
+        if (it == this->mImpl->forms.end())
+            return ll::makeStringError("Player has no registered forms");
 
+        auto innerIt = it->second.find(id);
+        if (innerIt == it->second.end())
             return ll::makeStringError("Form not found for player: " + id);
-        }
 
-        return ll::makeStringError("Player has no registered forms");
+        return innerIt->second;
     }
 
     ll::Expected<std::shared_ptr<MessageBoxClass::MessageBoxHandle>> GUIManager::getMessageBoxUI(const std::string& id, Player& player) {
-        if (auto it = this->mImpl->boxs.find(player.getUuid().asString()); it != this->mImpl->boxs.end()) {
-            auto& innerMap = it->second;
-            if (auto innerIt = innerMap.find(id); innerIt != innerMap.end())
-                return innerIt->second;
+        std::shared_lock lock(this->mImpl->mMutex);
+        auto it = this->mImpl->boxs.find(player.getUuid().asString());
+        if (it == this->mImpl->boxs.end())
+            return ll::makeStringError("Player has no registered messageboxs");
 
+        auto innerIt = it->second.find(id);
+        if (innerIt == it->second.end())
             return ll::makeStringError("MessageBox not found for player: " + id);
-        }
 
-        return ll::makeStringError("Player has no registered messageboxs");
+        return innerIt->second;
     }
 
     ll::Expected<std::shared_ptr<PaginatedFormClass::PaginatedFormHandle>> GUIManager::getPaginatedFormUI(const std::string& id, Player& player) {
-        if (auto it = this->mImpl->paginatedForms.find(player.getUuid().asString()); it != this->mImpl->paginatedForms.end()) {
-            auto& innerMap = it->second;
-            if (auto innerIt = innerMap.find(id); innerIt != innerMap.end())
-                return innerIt->second;
+        std::shared_lock lock(this->mImpl->mMutex);
+        auto it = this->mImpl->paginatedForms.find(player.getUuid().asString());
+        if (it == this->mImpl->paginatedForms.end())
+            return ll::makeStringError("Player has no registered paginated forms");
 
+        auto innerIt = it->second.find(id);
+        if (innerIt == it->second.end())
             return ll::makeStringError("PaginatedForm not found for player: " + id);
-        }
 
-        return ll::makeStringError("Player has no registered paginated forms");
+        return innerIt->second;
     }
 
     ll::Expected<std::shared_ptr<ScriptFormClass::ScriptFormHandle>> GUIManager::getScriptFormUI(const std::string& id, Player& player) {
-        if (auto it = this->mImpl->scriptForms.find(player.getUuid().asString()); it != this->mImpl->scriptForms.end()) {
-            auto& innerMap = it->second;
-            if (auto innerIt = innerMap.find(id); innerIt != innerMap.end())
-                return innerIt->second;
+        std::shared_lock lock(this->mImpl->mMutex);
+        auto it = this->mImpl->scriptForms.find(player.getUuid().asString());
+        if (it == this->mImpl->scriptForms.end())
+            return ll::makeStringError("Player has no registered script forms");
 
+        auto innerIt = it->second.find(id);
+        if (innerIt == it->second.end())
             return ll::makeStringError("ScriptForm not found for player: " + id);
-        }
 
-        return ll::makeStringError("Player has no registered script forms");
+        return innerIt->second;
     }
 
     void GUIManager::registerValue(const std::string& id, ValueCallback callback) {
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->values.insert_or_assign(id, std::move(callback));
     }
 
     void GUIManager::registerRequest(const std::string& id, RequestCallback callback) {
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->requests.insert_or_assign(id, std::move(callback));
     }
 
     void GUIManager::registerCallback(const std::string& id, Callback callback) {
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->callbacks.insert_or_assign(id, std::move(callback));
     }
 
     ll::Expected<frontend::ArrayRef> GUIManager::getValue(const std::string& id, Player& player) {
-        auto it = this->mImpl->values.find(id);
-        if (it == this->mImpl->values.end())
-            return ll::makeStringError("Value not registered: " + id);
+        ValueCallback callback;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            auto it = this->mImpl->values.find(id);
+            if (it == this->mImpl->values.end())
+                return ll::makeStringError("Value not registered: " + id);
 
-        return it->second(player);
+            callback = it->second;
+        }
+
+        return callback(player);
     }
 
     ll::Expected<frontend::ArrayRef> GUIManager::getRequest(const std::string& id, frontend::ArrayRef args, Player& player) {
-        auto it = this->mImpl->requests.find(id);
-        if (it == this->mImpl->requests.end())
-            return ll::makeStringError("Request not registered: " + id);
+        RequestCallback callback;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            auto it = this->mImpl->requests.find(id);
+            if (it == this->mImpl->requests.end())
+                return ll::makeStringError("Request not registered: " + id);
 
-        return it->second(args, player);
+            callback = it->second;
+        }
+
+        return callback(std::move(args), player);
     }
 
     ll::Expected<void> GUIManager::getCallback(const std::string& id, frontend::ArrayRef args, Player& player) {
-        auto it = this->mImpl->callbacks.find(id);
-        if (it == this->mImpl->callbacks.end())
-            return ll::makeStringError("Callback not registered: " + id);
+        Callback callback;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            auto it = this->mImpl->callbacks.find(id);
+            if (it == this->mImpl->callbacks.end())
+                return ll::makeStringError("Callback not registered: " + id);
 
-        return it->second(args, player);
+            callback = it->second;
+        }
+
+        return callback(std::move(args), player);
     }
 }
 

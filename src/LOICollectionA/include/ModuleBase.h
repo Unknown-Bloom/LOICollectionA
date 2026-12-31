@@ -17,7 +17,8 @@ namespace LOICollection::modules {
         if constexpr (requires {
             { T::getShared()->getLogger() } -> std::convertible_to<std::shared_ptr<ll::io::Logger>>;
         }) {
-            e.log(*T::getShared()->getLogger());
+            if (auto logger = T::getShared()->getLogger())
+                e.log(*logger);
         }
 
         return {};

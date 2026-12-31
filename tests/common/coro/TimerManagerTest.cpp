@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <atomic>
+#include <future>
+#include <thread>
 
 #include "common/coro/MockExecutor.h"
 
@@ -96,4 +99,40 @@ TEST_F(TimerManagerTest, CancelAndWaitAllClearsPendingTimers) {
     EXPECT_EQ(called, 0);
     EXPECT_FALSE(manager_->has("a"));
     EXPECT_FALSE(manager_->has("b"));
+}
+
+TEST_F(TimerManagerTest, CancelAndWaitWaitsForRunningCallback) {
+    std::promise<void> started;
+    std::promise<void> release;
+    std::atomic<bool> cancelStarted{ false };
+    std::atomic<bool> cancelReturned{ false };
+
+    manager_->schedule("running", 100ms, [&started, &release]() -> void {
+        started.set_value();
+        release.get_future().wait();
+    });
+
+    std::thread runner([this]() -> void {
+        executor_->advanceTime(100ms);
+    });
+
+    started.get_future().wait();
+
+    std::thread canceller([this, &cancelStarted, &cancelReturned]() -> void {
+        cancelStarted.store(true, std::memory_order_release);
+        manager_->cancelAndWait("running");
+        cancelReturned.store(true, std::memory_order_release);
+    });
+
+    while (!cancelStarted.load(std::memory_order_acquire)) {}
+
+    std::this_thread::sleep_for(50ms);
+    EXPECT_FALSE(cancelReturned.load(std::memory_order_acquire));
+
+    release.set_value();
+    canceller.join();
+    runner.join();
+
+    EXPECT_TRUE(cancelReturned.load(std::memory_order_acquire));
+    EXPECT_FALSE(manager_->has("running"));
 }

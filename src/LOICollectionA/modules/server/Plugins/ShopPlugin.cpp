@@ -46,8 +46,9 @@ namespace LOICollection::server::Plugins {
 
     struct ShopPlugin::Impl {
         std::atomic<bool> mRegistered{ false };
+        std::atomic<bool> mLoaded{ false };
 
-        bool ModuleEnabled = false;
+        std::atomic<bool> ModuleEnabled{ false };
 
         std::shared_ptr<ll::io::Logger> logger;
 
@@ -233,7 +234,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool ShopPlugin::isValid() {
-        return this->getLogger() != nullptr && this->mImpl->ModuleEnabled;
+        return this->mImpl->mLoaded.load(std::memory_order_acquire);
     }
 
     std::string ShopPlugin::getName() {
@@ -252,6 +253,7 @@ namespace LOICollection::server::Plugins {
         this->mImpl->ModuleEnabled = true;
         this->mImpl->mConfigPath = std::filesystem::path(ServiceProvider::getInstance().getService<std::string>("ConfigPath")->data());
         this->mImpl->mGuiFile = ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get().ServerConfig.Plugins.Shop.GuiPath;
+        this->mImpl->mLoaded.store(true, std::memory_order_release);
 
         return true;
     }
@@ -260,6 +262,7 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->ModuleEnabled)
             return false;
 
+        this->mImpl->mLoaded.store(false, std::memory_order_release);
         this->mImpl->logger.reset();
         this->mImpl->ModuleEnabled = false;
 

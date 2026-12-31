@@ -89,10 +89,11 @@ namespace LOICollection::server::Plugins {
         };
 
         std::atomic<bool> mRegistered{ false };
+        std::atomic<bool> mLoaded{ false };
 
         std::mutex mSnapshotMutex;
         std::shared_ptr<MuteSnapshot const> mSnapshot;
-        bool ModuleEnabled = false;
+        std::atomic<bool> ModuleEnabled{ false };
 
         std::shared_ptr<BlockRepository> db;
         std::optional<MuteTable> mute;
@@ -648,7 +649,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool MutePlugin::isValid() {
-        return this->getLogger() != nullptr && this->mImpl->mute.has_value();
+        return this->mImpl->mLoaded.load(std::memory_order_acquire);
     }
 
     std::string MutePlugin::getName() {
@@ -680,17 +681,20 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->ModuleEnabled)
             return false;
 
-        this->mImpl->db.reset();
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
+            this->unlistenEvent();
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
+        }
+
+        this->mImpl->mLoaded.store(false, std::memory_order_release);
         {
             std::lock_guard lock(this->mImpl->mSnapshotMutex);
             this->mImpl->mSnapshot.reset();
         }
         this->mImpl->mute.reset();
+        this->mImpl->db.reset();
         this->mImpl->logger.reset();
         this->mImpl->ModuleEnabled = false;
-
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
-            this->unlistenEvent();
 
         return true;
     }
@@ -702,6 +706,7 @@ namespace LOICollection::server::Plugins {
         return MuteTable::open(*this->mImpl->db, "Mute")
             .and_then([this](MuteTable table) -> ll::Expected<void> {
                 this->mImpl->mute.emplace(std::move(table));
+                this->mImpl->mLoaded.store(true, std::memory_order_release);
 
                 return this->registeryUI();
             }).transform([this]() -> bool {

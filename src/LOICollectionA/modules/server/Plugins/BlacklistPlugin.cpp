@@ -90,6 +90,7 @@ namespace LOICollection::server::Plugins {
 
     struct BlacklistPlugin::Impl {
         std::atomic<bool> mRegistered{ false };
+        std::atomic<bool> mLoaded{ false };
 
         Config::C_Blacklist options;
         
@@ -606,7 +607,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool BlacklistPlugin::isValid() {
-        return this->getLogger() != nullptr && this->mImpl->blacklist.has_value();
+        return this->mImpl->mLoaded.load(std::memory_order_acquire);
     }
 
     std::string BlacklistPlugin::getName() {
@@ -638,13 +639,16 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->options.ModuleEnabled)
             return false;
 
-        this->mImpl->db.reset();
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
+            this->unlistenEvent();
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
+        }
+
+        this->mImpl->mLoaded.store(false, std::memory_order_release);
         this->mImpl->blacklist.reset();
+        this->mImpl->db.reset();
         this->mImpl->logger.reset();
         this->mImpl->options = {};
-
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
-            this->unlistenEvent();
 
         return true;
     }
@@ -656,6 +660,7 @@ namespace LOICollection::server::Plugins {
         return BlacklistTable::open(*this->mImpl->db, "Blacklist")
             .and_then([this](BlacklistTable table) -> ll::Expected<void> {
                 this->mImpl->blacklist.emplace(std::move(table));
+                this->mImpl->mLoaded.store(true, std::memory_order_release);
 
                 return this->registeryUI();
             }).transform([this]() -> bool {

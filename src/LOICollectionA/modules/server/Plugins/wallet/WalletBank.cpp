@@ -3,6 +3,7 @@
 #include <cmath>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <optional>
 #include <ranges>
 #include <string>
@@ -46,7 +47,7 @@ namespace LOICollection::server::Plugins {
 
         WalletLedger& ledger;
 
-        mutable std::mutex mRankMutex;
+        mutable std::shared_mutex mRankMutex;
         std::vector<WealthEntry> mWealthRank;
         std::unordered_map<std::string, size_t> mRankOf;
 
@@ -304,7 +305,7 @@ namespace LOICollection::server::Plugins {
 
         return this->computeWealthRanking()
             .transform([this](std::vector<WealthEntry> entries) -> void {
-                std::lock_guard<std::mutex> lock(this->mImpl->mRankMutex);
+                std::unique_lock lock(this->mImpl->mRankMutex);
 
                 this->mImpl->mWealthRank = std::move(entries);
 
@@ -320,7 +321,7 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(WalletPlugin::makeErrorCode(WalletPluginErrorCode::Invalid));
 
         {
-            std::lock_guard<std::mutex> lock(this->mImpl->mRankMutex);
+            std::shared_lock lock(this->mImpl->mRankMutex);
             if (!this->mImpl->mWealthRank.empty())
                 return this->buildWealthRankingSnapshot(limit);
         }
@@ -329,7 +330,7 @@ namespace LOICollection::server::Plugins {
         if (!rebuilt.has_value())
             return ll::Unexpected(rebuilt.error());
 
-        std::lock_guard<std::mutex> lock(this->mImpl->mRankMutex);
+        std::shared_lock lock(this->mImpl->mRankMutex);
 
         return this->buildWealthRankingSnapshot(limit);
     }
@@ -353,7 +354,7 @@ namespace LOICollection::server::Plugins {
 
         bool cached = false;
         {
-            std::lock_guard<std::mutex> lock(this->mImpl->mRankMutex);
+            std::shared_lock lock(this->mImpl->mRankMutex);
             cached = this->mImpl->mRankOf.contains(uuid);
         }
 
@@ -363,19 +364,23 @@ namespace LOICollection::server::Plugins {
                 return ll::Unexpected(rebuilt.error());
         }
 
-        std::lock_guard<std::mutex> lock(this->mImpl->mRankMutex);
+        int rank = -1;
+        long long balance = 0;
+        {
+            std::shared_lock lock(this->mImpl->mRankMutex);
 
-        auto it = this->mImpl->mRankOf.find(uuid);
-        if (it == this->mImpl->mRankOf.end())
-            return std::make_pair(-1, 0);
+            auto it = this->mImpl->mRankOf.find(uuid);
+            if (it == this->mImpl->mRankOf.end())
+                return std::make_pair(-1, 0);
 
-        const WealthEntry& entry = this->mImpl->mWealthRank[it->second];
+            rank = static_cast<int>(it->second) + 1;
+            balance = this->mImpl->mWealthRank[it->second].balance;
+        }
 
-        long long balance = entry.balance;
         if (Player* player = ll::service::getLevel()->getPlayer(mce::UUID::fromString(uuid)); player)
             balance = ScoreboardUtils::getScore(*player, this->mImpl->options.TargetScoreboard);
 
-        return std::make_pair(static_cast<int>(it->second) + 1, balance);
+        return std::make_pair(rank, balance);
     }
 
     void WalletBank::startWealthRefresh() {

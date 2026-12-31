@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <atomic>
+#include <thread>
+#include <vector>
 
 #include "LOICollectionA/base/Throttle.h"
 
@@ -57,4 +60,28 @@ TEST(ThrottleTest, GetIntervalAndLastExecution) {
     
     auto last = throttle.getLastExecution();
     EXPECT_GE(last, before);
+}
+
+TEST(ThrottleTest, ConcurrentCallsAllowOnlyOne) {
+    Throttle throttle(60s);
+    std::atomic<bool> start{ false };
+    std::atomic<int> allowed{ 0 };
+    std::vector<std::thread> workers;
+
+    for (int t = 0; t < 8; ++t) {
+        workers.emplace_back([&throttle, &start, &allowed]() {
+            while (!start.load(std::memory_order_acquire)) {}
+
+            for (int i = 0; i < 500; ++i)
+                if (throttle.allow())
+                    allowed.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+
+    start.store(true, std::memory_order_release);
+
+    for (auto& worker : workers)
+        worker.join();
+
+    EXPECT_EQ(allowed.load(), 1);
 }

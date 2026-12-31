@@ -132,9 +132,20 @@ namespace LOICollection::server::ProtableTool {
 
     void OrderedUI::unlistenEvent() {
         ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
-        eventBus.removeListener(this->mImpl->ModalFormRequestEventListener);
-        eventBus.removeListener(this->mImpl->ModalFormResponseEventListener);
-        eventBus.removeListener(this->mImpl->PlayerDisconnectEventListener);
+        if (this->mImpl->ModalFormRequestEventListener)
+            eventBus.removeListener(this->mImpl->ModalFormRequestEventListener);
+        if (this->mImpl->ModalFormResponseEventListener)
+            eventBus.removeListener(this->mImpl->ModalFormResponseEventListener);
+        if (this->mImpl->PlayerDisconnectEventListener)
+            eventBus.removeListener(this->mImpl->PlayerDisconnectEventListener);
+
+        this->mImpl->ModalFormRequestEventListener = nullptr;
+        this->mImpl->ModalFormResponseEventListener = nullptr;
+        this->mImpl->PlayerDisconnectEventListener = nullptr;
+
+        std::lock_guard lock(this->mImpl->mMutex);
+        this->mImpl->mFormResponse.clear();
+        this->mImpl->mFormLists.clear();
     }
 
     std::string OrderedUI::getName() {
@@ -158,10 +169,12 @@ namespace LOICollection::server::ProtableTool {
         if (!this->mImpl->ModuleEnabled)
             return false;
 
-        this->mImpl->ModuleEnabled = false;
-
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
             this->unlistenEvent();
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
+        }
+
+        this->mImpl->ModuleEnabled = false;
 
         return true;
     }

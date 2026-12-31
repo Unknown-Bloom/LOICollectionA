@@ -61,8 +61,9 @@ namespace LOICollection::server::Plugins {
 
     struct CdkPlugin::Impl {
         std::atomic<bool> mRegistered{ false };
+        std::atomic<bool> mLoaded{ false };
 
-        bool ModuleEnabled = false;
+        std::atomic<bool> ModuleEnabled{ false };
         
         std::shared_ptr<JsonStorage> db;
         std::shared_ptr<ll::io::Logger> logger;
@@ -647,7 +648,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool CdkPlugin::isValid() {
-        return this->getLogger() != nullptr && this->getDatabase() != nullptr;
+        return this->mImpl->mLoaded.load(std::memory_order_acquire);
     }
 
     std::string CdkPlugin::getName() {
@@ -670,7 +671,8 @@ namespace LOICollection::server::Plugins {
         this->mImpl->mGuiPath = (std::filesystem::path(ServiceProvider::getInstance().getService<std::string>("GuiPath")->data()) / "cdk.lcui").string();
 
         return this->mImpl->db->load()
-            .transform([]() -> bool {
+            .transform([this]() -> bool {
+                this->mImpl->mLoaded.store(true, std::memory_order_release);
                 return true;
             });
     }
@@ -679,6 +681,7 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->ModuleEnabled)
             return false;
 
+        this->mImpl->mLoaded.store(false, std::memory_order_release);
         this->mImpl->db.reset();
         this->mImpl->logger.reset();
         this->mImpl->ModuleEnabled = false;

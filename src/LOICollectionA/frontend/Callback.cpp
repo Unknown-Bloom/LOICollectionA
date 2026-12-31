@@ -3,6 +3,8 @@
 #include <vector>
 #include <algorithm>
 #include <unordered_map>
+#include <shared_mutex>
+#include <mutex>
 
 #include <ll/api/Expected.h>
 
@@ -97,6 +99,7 @@ namespace LOICollection::frontend {
     }
 
     struct FunctionCall::Impl {
+        mutable std::shared_mutex mMutex;
         std::unordered_map<std::string, std::unordered_map<Signature, CallbackFunc, SignatureHasher>> mFunctions;
         std::unordered_map<std::string, std::unordered_map<Signature, CallbackFuncCombination, SignatureHasher>> mFunctionCombinations;
 
@@ -114,6 +117,7 @@ namespace LOICollection::frontend {
     void FunctionCall::registerFunction(const std::string& namespaces, const std::string& function, CallbackFunc callback, const CallbackTypeArgs& args) {
         Signature sig{ function, args.size(), args, false };
 
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->mFunctions[namespaces][sig] = std::move(callback);
         ++this->mImpl->epoch;
     }
@@ -121,6 +125,7 @@ namespace LOICollection::frontend {
     void FunctionCall::registerFunction(const std::string& namespaces, const std::string& function, CallbackFuncCombination callback, const CallbackTypeArgs& args) {
         Signature sig{ function, args.size(), args, true };
 
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->mFunctionCombinations[namespaces][sig] = std::move(callback);
         ++this->mImpl->epoch;
     }
@@ -128,6 +133,7 @@ namespace LOICollection::frontend {
     void FunctionCall::unregisterFunction(const std::string& namespaces, const std::string& function, const CallbackTypeArgs& args, bool isCombination) {
         Signature sig{ function, args.size(), args, isCombination };
 
+        std::unique_lock lock(this->mImpl->mMutex);
         if (isCombination) {
             if (const auto it = this->mImpl->mFunctionCombinations.find(namespaces);
                 it != this->mImpl->mFunctionCombinations.end())
@@ -147,6 +153,7 @@ namespace LOICollection::frontend {
     bool FunctionCall::isRegistered(const std::string& namespaces, const std::string& function, const CallbackTypeArgs& args) const {
         Signature sig{ function, args.size(), args, false };
 
+        std::shared_lock lock(this->mImpl->mMutex);
         if (const auto funcsIt = this->mImpl->mFunctions.find(namespaces); funcsIt != this->mImpl->mFunctions.end())
             if (funcsIt->second.contains(sig))
                 return true;
@@ -160,6 +167,7 @@ namespace LOICollection::frontend {
     }
 
     std::vector<std::string> FunctionCall::getNamespaces() const {
+        std::shared_lock lock(this->mImpl->mMutex);
         std::vector<std::string> result;
         result.reserve(this->mImpl->mFunctions.size() + this->mImpl->mFunctionCombinations.size());
 
@@ -175,6 +183,7 @@ namespace LOICollection::frontend {
     }
 
     std::vector<std::string> FunctionCall::getFunctionNames(const std::string& namespaces) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         std::vector<std::string> result;
 
         if (const auto it = this->mImpl->mFunctions.find(namespaces); it != this->mImpl->mFunctions.end())
@@ -193,6 +202,7 @@ namespace LOICollection::frontend {
     }
 
     std::vector<CallbackTypeArgs> FunctionCall::getFunctionSignatures(const std::string& namespaces, const std::string& function) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         std::vector<CallbackTypeArgs> result;
 
         if (const auto it = this->mImpl->mFunctions.find(namespaces); it != this->mImpl->mFunctions.end())
@@ -209,6 +219,7 @@ namespace LOICollection::frontend {
     }
 
     std::string FunctionCall::exportShape() const {
+        std::shared_lock lock(this->mImpl->mMutex);
         std::vector<std::string> parts;
 
         for (const auto& [namespaces, functions] : this->mImpl->mFunctions)
@@ -222,30 +233,48 @@ namespace LOICollection::frontend {
         return canonicalShape(std::move(parts));
     }
 
-   ll::Expected<TypedValue> FunctionCall::callFunction(const std::string& namespaces, const std::string& function, const CallbackTypeValues& args, const CallbackTypePlaces& placeholders, DiagnosticEngine& diagnostics, const SourceLocation& loc) {
+    ll::Expected<TypedValue> FunctionCall::callFunction(const std::string& namespaces, const std::string& function, const CallbackTypeValues& args, const CallbackTypePlaces& placeholders, DiagnosticEngine& diagnostics, const SourceLocation& loc) {
         std::vector<ParamType> argTypes = valuesToTypes(args, diagnostics, loc);
-
         Signature sig{ function, argTypes.size(), std::move(argTypes), false };
 
-        if (const auto funcsIt = this->mImpl->mFunctions.find(namespaces); funcsIt != this->mImpl->mFunctions.end())
-            if (const auto cbIt = funcsIt->second.find(sig); cbIt != funcsIt->second.end()) {
-                auto result = cbIt->second(args);
-                if (!result.has_value())
-                    return ll::makeStringError("Function callback threw: " + result.error().message());
+        CallbackFunc callback;
+        CallbackFuncCombination combination;
+        bool hasCallback = false;
+        bool hasCombination = false;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            if (const auto funcsIt = this->mImpl->mFunctions.find(namespaces); funcsIt != this->mImpl->mFunctions.end())
+                if (const auto cbIt = funcsIt->second.find(sig); cbIt != funcsIt->second.end()) {
+                    callback = cbIt->second;
+                    hasCallback = true;
+                }
 
-                return result;
+            if (!hasCallback) {
+                sig.isCombination = true;
+                if (const auto combosIt = this->mImpl->mFunctionCombinations.find(namespaces);
+                    combosIt != this->mImpl->mFunctionCombinations.end())
+                    if (const auto cbIt = combosIt->second.find(sig); cbIt != combosIt->second.end()) {
+                        combination = cbIt->second;
+                        hasCombination = true;
+                    }
             }
+        }
 
-        sig.isCombination = true;
-        if (const auto combosIt = this->mImpl->mFunctionCombinations.find(namespaces);
-            combosIt != this->mImpl->mFunctionCombinations.end())
-            if (const auto cbIt = combosIt->second.find(sig); cbIt != combosIt->second.end()) {
-                auto result = cbIt->second(args, placeholders);
-                if (!result.has_value())
-                    return ll::makeStringError("Function callback threw: " + result.error().message());
+        if (hasCallback) {
+            auto result = callback(args);
+            if (!result.has_value())
+                return ll::makeStringError("Function callback threw: " + result.error().message());
 
-                return result;
-            }
+            return result;
+        }
+
+        if (hasCombination) {
+            auto result = combination(args, placeholders);
+            if (!result.has_value())
+                return ll::makeStringError("Function callback threw: " + result.error().message());
+
+            return result;
+        }
 
         diagnostics.addError(loc, "Function not registered: " + namespaces + "::" + function);
         return TypedValue{};
@@ -256,16 +285,23 @@ namespace LOICollection::frontend {
         const CallbackTypePlaces& placeholders, FunctionCallCacheSlot& slot, DiagnosticEngine& diagnostics,
         const SourceLocation& loc
     ) {
-        if (slot.valid && slot.epoch == this->mImpl->epoch &&
-            slot.namespaces == namespaces && slot.function == function &&
+        if (slot.valid && slot.namespaces == namespaces && slot.function == function &&
             matchesArgTypes(args, slot.argTypes)) {
-            auto result = slot.isCombination
-                ? slot.combination(args, placeholders)
-                : slot.callback(args);
-            if (!result.has_value())
-                return ll::makeStringError("Function callback threw: " + result.error().message());
+            bool fresh = false;
+            {
+                std::shared_lock lock(this->mImpl->mMutex);
+                fresh = slot.epoch == this->mImpl->epoch;
+            }
 
-            return result;
+            if (fresh) {
+                auto result = slot.isCombination
+                    ? slot.combination(args, placeholders)
+                    : slot.callback(args);
+                if (!result.has_value())
+                    return ll::makeStringError("Function callback threw: " + result.error().message());
+
+                return result;
+            }
         }
 
         slot.valid = false;
@@ -273,49 +309,65 @@ namespace LOICollection::frontend {
         std::vector<ParamType> argTypes = valuesToTypes(args, diagnostics, loc);
         Signature sig{ function, argTypes.size(), argTypes, false };
 
-        auto funcsIt = this->mImpl->mFunctions.find(namespaces);
-        if (funcsIt != this->mImpl->mFunctions.end()) {
-            auto cbIt = funcsIt->second.find(sig);
-            if (cbIt != funcsIt->second.end()) {
-                auto result = cbIt->second(args);
-                if (!result.has_value())
-                    return ll::makeStringError("Function callback threw: " + result.error().message());
-
-                if (argTypes.size() == args.size()) {
-                    slot.namespaces = namespaces;
-                    slot.function = function;
-                    slot.argTypes = std::move(argTypes);
-                    slot.epoch = this->mImpl->epoch;
-                    slot.isCombination = false;
-                    slot.callback = cbIt->second;
-                    slot.valid = true;
+        CallbackFunc callback;
+        CallbackFuncCombination combination;
+        bool hasCallback = false;
+        bool hasCombination = false;
+        uint64_t epoch = 0;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            epoch = this->mImpl->epoch;
+            if (const auto funcsIt = this->mImpl->mFunctions.find(namespaces); funcsIt != this->mImpl->mFunctions.end())
+                if (const auto cbIt = funcsIt->second.find(sig); cbIt != funcsIt->second.end()) {
+                    callback = cbIt->second;
+                    hasCallback = true;
                 }
 
-                return result;
+            if (!hasCallback) {
+                sig.isCombination = true;
+                if (const auto combosIt = this->mImpl->mFunctionCombinations.find(namespaces);
+                    combosIt != this->mImpl->mFunctionCombinations.end())
+                    if (const auto cbIt = combosIt->second.find(sig); cbIt != combosIt->second.end()) {
+                        combination = cbIt->second;
+                        hasCombination = true;
+                    }
             }
         }
 
-        sig.isCombination = true;
-        auto combosIt = this->mImpl->mFunctionCombinations.find(namespaces);
-        if (combosIt != this->mImpl->mFunctionCombinations.end()) {
-            auto cbIt = combosIt->second.find(sig);
-            if (cbIt != combosIt->second.end()) {
-                auto result = cbIt->second(args, placeholders);
-                if (!result.has_value())
-                    return ll::makeStringError("Function callback threw: " + result.error().message());
+        if (hasCallback) {
+            auto result = callback(args);
+            if (!result.has_value())
+                return ll::makeStringError("Function callback threw: " + result.error().message());
 
-                if (argTypes.size() == args.size()) {
-                    slot.namespaces = namespaces;
-                    slot.function = function;
-                    slot.argTypes = std::move(argTypes);
-                    slot.epoch = this->mImpl->epoch;
-                    slot.isCombination = true;
-                    slot.combination = cbIt->second;
-                    slot.valid = true;
-                }
-
-                return result;
+            if (argTypes.size() == args.size()) {
+                slot.namespaces = namespaces;
+                slot.function = function;
+                slot.argTypes = std::move(argTypes);
+                slot.epoch = epoch;
+                slot.isCombination = false;
+                slot.callback = callback;
+                slot.valid = true;
             }
+
+            return result;
+        }
+
+        if (hasCombination) {
+            auto result = combination(args, placeholders);
+            if (!result.has_value())
+                return ll::makeStringError("Function callback threw: " + result.error().message());
+
+            if (argTypes.size() == args.size()) {
+                slot.namespaces = namespaces;
+                slot.function = function;
+                slot.argTypes = std::move(argTypes);
+                slot.epoch = epoch;
+                slot.isCombination = true;
+                slot.combination = combination;
+                slot.valid = true;
+            }
+
+            return result;
         }
 
         diagnostics.addError(loc, "Function not registered: " + namespaces + "::" + function);
@@ -323,6 +375,7 @@ namespace LOICollection::frontend {
     }
 
     struct MacroCall::Impl {
+        mutable std::shared_mutex mMutex;
         std::unordered_map<Signature, CallbackFunc, SignatureHasher> mMacros;
         std::unordered_map<Signature, CallbackFuncCombination, SignatureHasher> mMacroCombinations;
     };
@@ -338,18 +391,21 @@ namespace LOICollection::frontend {
     void MacroCall::registerMacro(const std::string& name, CallbackFunc callback, const CallbackTypeArgs& args) {
         Signature sig{ name, args.size(), args, false };
 
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->mMacros[sig] = std::move(callback);
     }
 
     void MacroCall::registerMacro(const std::string& name, CallbackFuncCombination callback, const CallbackTypeArgs& args) {
         Signature sig{ name, args.size(), args, true };
 
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->mMacroCombinations[sig] = std::move(callback);
     }
 
     void MacroCall::unregisterMacro(const std::string& name, const CallbackTypeArgs& args, bool isCombination) {
         Signature sig{ name, args.size(), args, isCombination };
 
+        std::unique_lock lock(this->mImpl->mMutex);
         if (isCombination) {
             this->mImpl->mMacroCombinations.erase(sig);
 
@@ -361,6 +417,8 @@ namespace LOICollection::frontend {
 
     bool MacroCall::isRegistered(const std::string& name, const CallbackTypeArgs& args) const {
         Signature sig{ name, args.size(), args, false };
+
+        std::shared_lock lock(this->mImpl->mMutex);
         bool result = this->mImpl->mMacros.find(sig) != this->mImpl->mMacros.end();
 
         sig.isCombination = true;
@@ -368,6 +426,7 @@ namespace LOICollection::frontend {
     }
 
     std::vector<std::string> MacroCall::getMacroNames() const {
+        std::shared_lock lock(this->mImpl->mMutex);
         std::vector<std::string> result;
 
         for (const auto& [sig, callback] : this->mImpl->mMacros)
@@ -384,6 +443,7 @@ namespace LOICollection::frontend {
     }
 
     std::vector<CallbackTypeArgs> MacroCall::getMacroSignatures(const std::string& name) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         std::vector<CallbackTypeArgs> result;
 
         for (const auto& [sig, callback] : this->mImpl->mMacros)
@@ -398,6 +458,7 @@ namespace LOICollection::frontend {
     }
 
     std::string MacroCall::exportShape() const {
+        std::shared_lock lock(this->mImpl->mMutex);
         std::vector<std::string> parts;
 
         for (const auto& entry : this->mImpl->mMacros)
@@ -411,31 +472,44 @@ namespace LOICollection::frontend {
 
     ll::Expected<TypedValue> MacroCall::callMacro(const std::string& name, const CallbackTypeValues& args, const CallbackTypePlaces& placeholders, DiagnosticEngine& diagnostics, const SourceLocation& loc) {
         std::vector<ParamType> argTypes = valuesToTypes(args, diagnostics, loc);
+        Signature sig{ name, argTypes.size(), std::move(argTypes), false };
 
-        if (!this->isRegistered(name, argTypes)) {
+        CallbackFunc callback;
+        CallbackFuncCombination combination;
+        bool hasCallback = false;
+        bool hasCombination = false;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            if (const auto it = this->mImpl->mMacros.find(sig); it != this->mImpl->mMacros.end()) {
+                callback = it->second;
+                hasCallback = true;
+            } else {
+                sig.isCombination = true;
+                if (const auto combIt = this->mImpl->mMacroCombinations.find(sig); combIt != this->mImpl->mMacroCombinations.end()) {
+                    combination = combIt->second;
+                    hasCombination = true;
+                }
+            }
+        }
+
+        if (!hasCallback && !hasCombination) {
             diagnostics.addError(loc, "Macro not registered: " + name);
             return TypedValue{};
         }
 
-        Signature sig{ name, argTypes.size(), std::move(argTypes), false };
-        if (this->mImpl->mMacros.find(sig) != this->mImpl->mMacros.end()) {
-            auto result = this->mImpl->mMacros[sig](args);
+        if (hasCallback) {
+            auto result = callback(args);
             if (!result.has_value())
                 return ll::makeStringError("Macro callback threw: " + result.error().message());
 
             return result;
         }
 
-        sig.isCombination = true;
-        if (this->mImpl->mMacroCombinations.find(sig) != this->mImpl->mMacroCombinations.end()) {
-            auto result = this->mImpl->mMacroCombinations[sig](args, placeholders);
-            if (!result.has_value())
-                return ll::makeStringError("Macro callback threw: " + result.error().message());
+        auto result = combination(args, placeholders);
+        if (!result.has_value())
+            return ll::makeStringError("Macro callback threw: " + result.error().message());
 
-            return result;
-        }
-
-        return TypedValue{};
+        return result;
     }
 
     struct ClassCall::Impl {
@@ -455,6 +529,7 @@ namespace LOICollection::frontend {
             std::unordered_map<std::string, NativeOperator> operators;
         };
 
+        mutable std::shared_mutex mMutex;
         std::unordered_map<std::string, NativeClassInfo> classes;
 
         uint64_t epoch = 1;
@@ -488,6 +563,7 @@ namespace LOICollection::frontend {
     }
 
     FieldLayoutPtr ClassCall::layoutOf(const std::string& name) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         auto it = this->mImpl->classes.find(name);
         return it == this->mImpl->classes.end() ? nullptr : it->second.layout;
     }
@@ -505,6 +581,7 @@ namespace LOICollection::frontend {
     }
 
     void ClassCall::registerClass(const std::string& name, const std::vector<std::string>& fields) {
+        std::unique_lock lock(this->mImpl->mMutex);
         auto& info = this->mImpl->classes[name];
         info.fields = fields;
         info.fieldDefaults.clear();
@@ -518,36 +595,42 @@ namespace LOICollection::frontend {
 
     void ClassCall::registerConstructor(const std::string& name, NativeConstructor callback, const CallbackTypeArgs& args) {
         Signature sig{ name, args.size(), args, false };
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->classes[name].constructors[sig] = std::move(callback);
         ++this->mImpl->epoch;
     }
 
     void ClassCall::registerConstructor(const std::string& name, NativeConstructorCombination callback, const CallbackTypeArgs& args) {
         Signature sig{ name, args.size(), args, true };
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->classes[name].constructorCombinations[sig] = std::move(callback);
         ++this->mImpl->epoch;
     }
 
     void ClassCall::registerMethod(const std::string& className, const std::string& method, NativeMethod callback, const CallbackTypeArgs& args) {
         Signature sig{ method, args.size(), args, false };
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->classes[className].methods[sig] = std::move(callback);
         ++this->mImpl->epoch;
     }
 
     void ClassCall::registerMethod(const std::string& className, const std::string& method, NativeMethodCombination callback, const CallbackTypeArgs& args) {
         Signature sig{ method, args.size(), args, true };
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->classes[className].methodCombinations[sig] = std::move(callback);
         ++this->mImpl->epoch;
     }
 
     void ClassCall::registerStaticMethod(const std::string& className, const std::string& method, NativeStaticMethod callback, const CallbackTypeArgs& args) {
         Signature sig{ method, args.size(), args, false };
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->classes[className].staticMethods[sig] = std::move(callback);
         ++this->mImpl->epoch;
     }
 
     void ClassCall::registerStaticMethod(const std::string& className, const std::string& method, NativeStaticMethodCombination callback, const CallbackTypeArgs& args) {
         Signature sig{ method, args.size(), args, true };
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->classes[className].staticMethodCombinations[sig] = std::move(callback);
         ++this->mImpl->epoch;
     }
@@ -557,6 +640,7 @@ namespace LOICollection::frontend {
     }
 
     void ClassCall::registerField(const std::string& className, const std::string& field, const TypedValue& defaultValue) {
+        std::unique_lock lock(this->mImpl->mMutex);
         auto& info = this->mImpl->classes[className];
         if (std::ranges::find(info.fields, field) == info.fields.end()) {
             info.fields.push_back(field);
@@ -572,6 +656,7 @@ namespace LOICollection::frontend {
     }
 
     void ClassCall::registerStaticField(const std::string& className, const std::string& field, const TypedValue& defaultValue) {
+        std::unique_lock lock(this->mImpl->mMutex);
         auto& info = this->mImpl->classes[className];
         if (std::ranges::find(info.staticFields, field) == info.staticFields.end())
             info.staticFields.push_back(field);
@@ -582,20 +667,24 @@ namespace LOICollection::frontend {
 
     void ClassCall::registerValueMethod(const std::string& className, const std::string& method, NativeValueMethod callback, const CallbackTypeArgs& args) {
         Signature sig{ method, args.size(), args, false };
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->classes[className].valueMethods[sig] = std::move(callback);
         ++this->mImpl->epoch;
     }
 
     void ClassCall::registerOperator(const std::string& className, const std::string& op, NativeOperator callback) {
+        std::unique_lock lock(this->mImpl->mMutex);
         this->mImpl->classes[className].operators[op] = std::move(callback);
         ++this->mImpl->epoch;
     }
 
     bool ClassCall::isRegistered(const std::string& name) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         return this->mImpl->classes.find(name) != this->mImpl->classes.end();
     }
 
     bool ClassCall::hasOperator(const std::string& className, const std::string& op) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         auto it = this->mImpl->classes.find(className);
         if (it == this->mImpl->classes.end())
             return false;
@@ -604,6 +693,7 @@ namespace LOICollection::frontend {
     }
 
     bool ClassCall::hasField(const std::string& name, const std::string& field) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         auto it = this->mImpl->classes.find(name);
         if (it == this->mImpl->classes.end())
             return false;
@@ -613,6 +703,7 @@ namespace LOICollection::frontend {
     }
 
     bool ClassCall::hasStaticField(const std::string& name, const std::string& field) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         auto it = this->mImpl->classes.find(name);
         if (it == this->mImpl->classes.end())
             return false;
@@ -622,16 +713,19 @@ namespace LOICollection::frontend {
     }
 
     std::vector<std::string> ClassCall::getFields(const std::string& name) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         auto it = this->mImpl->classes.find(name);
         return it == this->mImpl->classes.end() ? std::vector<std::string>{} : it->second.fields;
     }
 
     std::vector<std::string> ClassCall::getStaticFields(const std::string& name) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         auto it = this->mImpl->classes.find(name);
         return it == this->mImpl->classes.end() ? std::vector<std::string>{} : it->second.staticFields;
     }
 
     std::vector<std::string> ClassCall::getMethodNames(const std::string& className) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         std::vector<std::string> result;
 
         auto it = this->mImpl->classes.find(className);
@@ -656,6 +750,7 @@ namespace LOICollection::frontend {
     }
 
     std::vector<CallbackTypeArgs> ClassCall::getConstructorSignatures(const std::string& name) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         std::vector<CallbackTypeArgs> result;
         auto it = this->mImpl->classes.find(name);
         if (it == this->mImpl->classes.end())
@@ -670,6 +765,7 @@ namespace LOICollection::frontend {
     }
 
     std::vector<CallbackTypeArgs> ClassCall::getMethodSignatures(const std::string& className, const std::string& method) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         std::vector<CallbackTypeArgs> result;
         auto it = this->mImpl->classes.find(className);
         if (it == this->mImpl->classes.end())
@@ -689,6 +785,7 @@ namespace LOICollection::frontend {
     }
 
     std::vector<CallbackTypeArgs> ClassCall::getStaticMethodSignatures(const std::string& className, const std::string& method) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         std::vector<CallbackTypeArgs> result;
         auto it = this->mImpl->classes.find(className);
         if (it == this->mImpl->classes.end())
@@ -708,6 +805,7 @@ namespace LOICollection::frontend {
     }
 
     std::vector<CallbackTypeArgs> ClassCall::getValueMethodSignatures(const std::string& className, const std::string& method) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         std::vector<CallbackTypeArgs> result;
         auto it = this->mImpl->classes.find(className);
         if (it == this->mImpl->classes.end())
@@ -722,6 +820,7 @@ namespace LOICollection::frontend {
     }
 
     std::vector<std::string> ClassCall::getClassNames() const {
+        std::shared_lock lock(this->mImpl->mMutex);
         std::vector<std::string> names;
         names.reserve(this->mImpl->classes.size());
         for (const auto& [name, info] : this->mImpl->classes)
@@ -730,6 +829,7 @@ namespace LOICollection::frontend {
     }
 
     std::string ClassCall::exportShape() const {
+        std::shared_lock lock(this->mImpl->mMutex);
         std::vector<std::string> parts;
 
         for (const auto& [name, info] : this->mImpl->classes) {
@@ -768,6 +868,7 @@ namespace LOICollection::frontend {
     }
 
     ll::Expected<TypedValue> ClassCall::getStaticField(const std::string& className, const std::string& field) const {
+        std::shared_lock lock(this->mImpl->mMutex);
         auto it = this->mImpl->classes.find(className);
         if (it == this->mImpl->classes.end())
             return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
@@ -780,6 +881,7 @@ namespace LOICollection::frontend {
     }
 
     void ClassCall::setStaticField(const std::string& className, const std::string& field, const TypedValue& value) {
+        std::unique_lock lock(this->mImpl->mMutex);
         auto it = this->mImpl->classes.find(className);
         if (it == this->mImpl->classes.end())
             return;
@@ -794,37 +896,53 @@ namespace LOICollection::frontend {
         const std::string& name, const CallbackTypeValues& args, const CallbackTypePlaces& placeholders,
         DiagnosticEngine& diagnostics, const SourceLocation& loc
     ) {
-        auto it = this->mImpl->classes.find(name);
-        if (it == this->mImpl->classes.end())
-            return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
-
-        auto& info = it->second;
         std::vector<ParamType> argTypes = valuesToTypes(args, diagnostics, loc);
-
         Signature sig{ name, argTypes.size(), argTypes, false };
 
-        if (info.constructors.find(sig) != info.constructors.end()) {
-            auto result = info.constructors[sig](args);
+        NativeConstructor callback;
+        NativeConstructorCombination combination;
+        ObjectRef object;
+        bool hasCallback = false;
+        bool hasCombination = false;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            auto it = this->mImpl->classes.find(name);
+            if (it == this->mImpl->classes.end())
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
+
+            auto& info = it->second;
+            if (auto ctorIt = info.constructors.find(sig); ctorIt != info.constructors.end()) {
+                callback = ctorIt->second;
+                hasCallback = true;
+            } else {
+                sig.isCombination = true;
+                if (auto combIt = info.constructorCombinations.find(sig); combIt != info.constructorCombinations.end()) {
+                    combination = combIt->second;
+                    hasCombination = true;
+                } else if (info.constructors.empty() && info.constructorCombinations.empty() && args.empty()) {
+                    object = Impl::instantiate(name, info);
+                }
+            }
+        }
+
+        if (hasCallback) {
+            auto result = callback(args);
             if (!result.has_value())
                 return ll::makeStringError("Constructor callback threw: " + result.error().message());
 
             return result;
         }
 
-        sig.isCombination = true;
-        if (info.constructorCombinations.find(sig) != info.constructorCombinations.end()) {
-            auto result = info.constructorCombinations[sig](args, placeholders);
+        if (hasCombination) {
+            auto result = combination(args, placeholders);
             if (!result.has_value())
                 return ll::makeStringError("Constructor callback threw: " + result.error().message());
 
             return result;
         }
 
-        if (info.constructors.empty() && info.constructorCombinations.empty() && args.empty()) {
-            auto obj = Impl::instantiate(name, info);
-
-            return obj;
-        }
+        if (object)
+            return object;
 
         return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
     }
@@ -834,26 +952,42 @@ namespace LOICollection::frontend {
         const ObjectRef& object, const CallbackTypePlaces& placeholders, DiagnosticEngine& diagnostics,
         const SourceLocation& loc
     ) {
-        auto it = this->mImpl->classes.find(className);
-        if (it == this->mImpl->classes.end())
-            return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
-
-        auto& info = it->second;
         std::vector<ParamType> argTypes = valuesToTypes(args, diagnostics, loc);
-
         Signature sig{ method, argTypes.size(), argTypes, false };
 
-        if (info.methods.find(sig) != info.methods.end()) {
-            auto result = info.methods[sig](object, args);
+        NativeMethod callback;
+        NativeMethodCombination combination;
+        bool hasCallback = false;
+        bool hasCombination = false;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            auto it = this->mImpl->classes.find(className);
+            if (it == this->mImpl->classes.end())
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
+
+            auto& info = it->second;
+            if (auto methodIt = info.methods.find(sig); methodIt != info.methods.end()) {
+                callback = methodIt->second;
+                hasCallback = true;
+            } else {
+                sig.isCombination = true;
+                if (auto combIt = info.methodCombinations.find(sig); combIt != info.methodCombinations.end()) {
+                    combination = combIt->second;
+                    hasCombination = true;
+                }
+            }
+        }
+
+        if (hasCallback) {
+            auto result = callback(object, args);
             if (!result.has_value())
                 return ll::makeStringError("Method callback threw: " + result.error().message());
 
             return result;
         }
 
-        sig.isCombination = true;
-        if (info.methodCombinations.find(sig) != info.methodCombinations.end()) {
-            auto result = info.methodCombinations[sig](object, args, placeholders);
+        if (hasCombination) {
+            auto result = combination(object, args, placeholders);
             if (!result.has_value())
                 return ll::makeStringError("Method callback threw: " + result.error().message());
 
@@ -867,26 +1001,42 @@ namespace LOICollection::frontend {
         const std::string& className, const std::string& method, const CallbackTypeValues& args,
         const CallbackTypePlaces& placeholders, DiagnosticEngine& diagnostics, const SourceLocation& loc
     ) {
-        auto it = this->mImpl->classes.find(className);
-        if (it == this->mImpl->classes.end())
-            return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
-
-        auto& info = it->second;
         std::vector<ParamType> argTypes = valuesToTypes(args, diagnostics, loc);
-
         Signature sig{ method, argTypes.size(), argTypes, false };
 
-        if (info.staticMethods.find(sig) != info.staticMethods.end()) {
-            auto result = info.staticMethods[sig](args);
+        NativeStaticMethod callback;
+        NativeStaticMethodCombination combination;
+        bool hasCallback = false;
+        bool hasCombination = false;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            auto it = this->mImpl->classes.find(className);
+            if (it == this->mImpl->classes.end())
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
+
+            auto& info = it->second;
+            if (auto methodIt = info.staticMethods.find(sig); methodIt != info.staticMethods.end()) {
+                callback = methodIt->second;
+                hasCallback = true;
+            } else {
+                sig.isCombination = true;
+                if (auto combIt = info.staticMethodCombinations.find(sig); combIt != info.staticMethodCombinations.end()) {
+                    combination = combIt->second;
+                    hasCombination = true;
+                }
+            }
+        }
+
+        if (hasCallback) {
+            auto result = callback(args);
             if (!result.has_value())
                 return ll::makeStringError("Static method callback threw: " + result.error().message());
 
             return result;
         }
 
-        sig.isCombination = true;
-        if (info.staticMethodCombinations.find(sig) != info.staticMethodCombinations.end()) {
-            auto result = info.staticMethodCombinations[sig](args, placeholders);
+        if (hasCombination) {
+            auto result = combination(args, placeholders);
             if (!result.has_value())
                 return ll::makeStringError("Static method callback threw: " + result.error().message());
 
@@ -900,19 +1050,24 @@ namespace LOICollection::frontend {
         const std::string& className, const std::string& method, const TypedValue& self, const CallbackTypeValues& args,
         DiagnosticEngine& diagnostics, const SourceLocation& loc
     ) {
-        auto it = this->mImpl->classes.find(className);
-        if (it == this->mImpl->classes.end())
-            return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
-
-        auto& info = it->second;
         std::vector<ParamType> argTypes = valuesToTypes(args, diagnostics, loc);
-
         Signature sig{ method, argTypes.size(), std::move(argTypes), false };
-        auto methodIt = info.valueMethods.find(sig);
-        if (methodIt == info.valueMethods.end())
-            return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
 
-        auto result = methodIt->second(self, args);
+        NativeValueMethod callback;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            auto it = this->mImpl->classes.find(className);
+            if (it == this->mImpl->classes.end())
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
+
+            auto methodIt = it->second.valueMethods.find(sig);
+            if (methodIt == it->second.valueMethods.end())
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
+
+            callback = methodIt->second;
+        }
+
+        auto result = callback(self, args);
         if (!result.has_value())
             return ll::makeStringError("Value method callback threw: " + result.error().message());
 
@@ -923,19 +1078,25 @@ namespace LOICollection::frontend {
         const std::string& className, const std::string& op, const TypedValue& left, const TypedValue& right,
         DiagnosticEngine& diagnostics, const SourceLocation& loc
     ) {
-        auto it = this->mImpl->classes.find(className);
-        if (it == this->mImpl->classes.end()) {
-            diagnostics.addError(loc, "Unknown class in operator overload: " + className);
-            return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
+        NativeOperator callback;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            auto it = this->mImpl->classes.find(className);
+            if (it == this->mImpl->classes.end()) {
+                diagnostics.addError(loc, "Unknown class in operator overload: " + className);
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
+            }
+
+            auto opIt = it->second.operators.find(op);
+            if (opIt == it->second.operators.end()) {
+                diagnostics.addError(loc, "Class '" + className + "' has no overload for operator '" + op + "'");
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
+            }
+
+            callback = opIt->second;
         }
 
-        auto opIt = it->second.operators.find(op);
-        if (opIt == it->second.operators.end()) {
-            diagnostics.addError(loc, "Class '" + className + "' has no overload for operator '" + op + "'");
-            return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
-        }
-
-        auto result = opIt->second(left, right);
+        auto result = callback(left, right);
         if (!result.has_value())
             return ll::makeStringError("Operator callback threw: " + result.error().message());
 
@@ -946,70 +1107,93 @@ namespace LOICollection::frontend {
         const std::string& name, const CallbackTypeValues& args, const CallbackTypePlaces& placeholders,
         NativeConstructorCacheSlot& slot, DiagnosticEngine& diagnostics, const SourceLocation& loc
     ) {
-        if (slot.valid && slot.epoch == this->mImpl->epoch && slot.className == name &&
-            matchesArgTypes(args, slot.argTypes)) {
-            auto result = slot.isCombination
-                ? slot.combination(args, placeholders)
-                : slot.callback(args);
-            if (!result.has_value())
-                return ll::makeStringError("Constructor callback threw: " + result.error().message());
+        if (slot.valid && slot.className == name && matchesArgTypes(args, slot.argTypes)) {
+            bool fresh = false;
+            {
+                std::shared_lock lock(this->mImpl->mMutex);
+                fresh = slot.epoch == this->mImpl->epoch;
+            }
 
-            return result;
+            if (fresh) {
+                auto result = slot.isCombination
+                    ? slot.combination(args, placeholders)
+                    : slot.callback(args);
+                if (!result.has_value())
+                    return ll::makeStringError("Constructor callback threw: " + result.error().message());
+
+                return result;
+            }
         }
 
         slot.valid = false;
 
-        auto it = this->mImpl->classes.find(name);
-        if (it == this->mImpl->classes.end())
-            return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
-
-        auto& info = it->second;
         std::vector<ParamType> argTypes = valuesToTypes(args, diagnostics, loc);
-
         Signature sig{ name, argTypes.size(), argTypes, false };
 
-        auto ctorIt = info.constructors.find(sig);
-        if (ctorIt != info.constructors.end()) {
-            auto result = ctorIt->second(args);
+        NativeConstructor callback;
+        NativeConstructorCombination combination;
+        ObjectRef object;
+        bool hasCallback = false;
+        bool hasCombination = false;
+        uint64_t epoch = 0;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            epoch = this->mImpl->epoch;
+            auto it = this->mImpl->classes.find(name);
+            if (it == this->mImpl->classes.end())
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
+
+            auto& info = it->second;
+            if (auto ctorIt = info.constructors.find(sig); ctorIt != info.constructors.end()) {
+                callback = ctorIt->second;
+                hasCallback = true;
+            } else {
+                sig.isCombination = true;
+                if (auto combIt = info.constructorCombinations.find(sig); combIt != info.constructorCombinations.end()) {
+                    combination = combIt->second;
+                    hasCombination = true;
+                } else if (info.constructors.empty() && info.constructorCombinations.empty() && args.empty()) {
+                    object = Impl::instantiate(name, info);
+                }
+            }
+        }
+
+        if (hasCallback) {
+            auto result = callback(args);
             if (!result.has_value())
                 return ll::makeStringError("Constructor callback threw: " + result.error().message());
 
             if (argTypes.size() == args.size()) {
                 slot.className = name;
                 slot.argTypes = std::move(argTypes);
-                slot.epoch = this->mImpl->epoch;
+                slot.epoch = epoch;
                 slot.isCombination = false;
-                slot.callback = ctorIt->second;
+                slot.callback = callback;
                 slot.valid = true;
             }
 
             return result;
         }
 
-        sig.isCombination = true;
-        auto combIt = info.constructorCombinations.find(sig);
-        if (combIt != info.constructorCombinations.end()) {
-            auto result = combIt->second(args, placeholders);
+        if (hasCombination) {
+            auto result = combination(args, placeholders);
             if (!result.has_value())
                 return ll::makeStringError("Constructor callback threw: " + result.error().message());
 
             if (argTypes.size() == args.size()) {
                 slot.className = name;
                 slot.argTypes = std::move(argTypes);
-                slot.epoch = this->mImpl->epoch;
+                slot.epoch = epoch;
                 slot.isCombination = true;
-                slot.combination = combIt->second;
+                slot.combination = combination;
                 slot.valid = true;
             }
 
             return result;
         }
 
-        if (info.constructors.empty() && info.constructorCombinations.empty() && args.empty()) {
-            auto obj = Impl::instantiate(name, info);
-
-            return obj;
-        }
+        if (object)
+            return object;
 
         return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
     }
@@ -1019,32 +1203,57 @@ namespace LOICollection::frontend {
         const ObjectRef& object, const CallbackTypePlaces& placeholders, NativeMethodCacheSlot& slot,
         DiagnosticEngine& diagnostics, const SourceLocation& loc
     ) {
-        if (slot.valid && slot.epoch == this->mImpl->epoch &&
-            slot.className == className && slot.method == method &&
+        if (slot.valid && slot.className == className && slot.method == method &&
             matchesArgTypes(args, slot.argTypes)) {
-            auto result = slot.isCombination
-                ? slot.combination(object, args, placeholders)
-                : slot.callback(object, args);
-            if (!result.has_value())
-                return ll::makeStringError("Method callback threw: " + result.error().message());
+            bool fresh = false;
+            {
+                std::shared_lock lock(this->mImpl->mMutex);
+                fresh = slot.epoch == this->mImpl->epoch;
+            }
 
-            return result;
+            if (fresh) {
+                auto result = slot.isCombination
+                    ? slot.combination(object, args, placeholders)
+                    : slot.callback(object, args);
+                if (!result.has_value())
+                    return ll::makeStringError("Method callback threw: " + result.error().message());
+
+                return result;
+            }
         }
 
         slot.valid = false;
 
-        auto it = this->mImpl->classes.find(className);
-        if (it == this->mImpl->classes.end())
-            return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
-
-        auto& info = it->second;
         std::vector<ParamType> argTypes = valuesToTypes(args, diagnostics, loc);
-
         Signature sig{ method, argTypes.size(), argTypes, false };
 
-        auto methodIt = info.methods.find(sig);
-        if (methodIt != info.methods.end()) {
-            auto result = methodIt->second(object, args);
+        NativeMethod callback;
+        NativeMethodCombination combination;
+        bool hasCallback = false;
+        bool hasCombination = false;
+        uint64_t epoch = 0;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            epoch = this->mImpl->epoch;
+            auto it = this->mImpl->classes.find(className);
+            if (it == this->mImpl->classes.end())
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
+
+            auto& info = it->second;
+            if (auto methodIt = info.methods.find(sig); methodIt != info.methods.end()) {
+                callback = methodIt->second;
+                hasCallback = true;
+            } else {
+                sig.isCombination = true;
+                if (auto combIt = info.methodCombinations.find(sig); combIt != info.methodCombinations.end()) {
+                    combination = combIt->second;
+                    hasCombination = true;
+                }
+            }
+        }
+
+        if (hasCallback) {
+            auto result = callback(object, args);
             if (!result.has_value())
                 return ll::makeStringError("Method callback threw: " + result.error().message());
 
@@ -1052,19 +1261,17 @@ namespace LOICollection::frontend {
                 slot.className = className;
                 slot.method = method;
                 slot.argTypes = std::move(argTypes);
-                slot.epoch = this->mImpl->epoch;
+                slot.epoch = epoch;
                 slot.isCombination = false;
-                slot.callback = methodIt->second;
+                slot.callback = callback;
                 slot.valid = true;
             }
 
             return result;
         }
 
-        sig.isCombination = true;
-        auto combIt = info.methodCombinations.find(sig);
-        if (combIt != info.methodCombinations.end()) {
-            auto result = combIt->second(object, args, placeholders);
+        if (hasCombination) {
+            auto result = combination(object, args, placeholders);
             if (!result.has_value())
                 return ll::makeStringError("Method callback threw: " + result.error().message());
 
@@ -1072,9 +1279,9 @@ namespace LOICollection::frontend {
                 slot.className = className;
                 slot.method = method;
                 slot.argTypes = std::move(argTypes);
-                slot.epoch = this->mImpl->epoch;
+                slot.epoch = epoch;
                 slot.isCombination = true;
-                slot.combination = combIt->second;
+                slot.combination = combination;
                 slot.valid = true;
             }
 
@@ -1089,32 +1296,57 @@ namespace LOICollection::frontend {
         const CallbackTypePlaces& placeholders, NativeStaticMethodCacheSlot& slot,
         DiagnosticEngine& diagnostics, const SourceLocation& loc
     ) {
-        if (slot.valid && slot.epoch == this->mImpl->epoch &&
-            slot.className == className && slot.method == method &&
+        if (slot.valid && slot.className == className && slot.method == method &&
             matchesArgTypes(args, slot.argTypes)) {
-            auto result = slot.isCombination
-                ? slot.combination(args, placeholders)
-                : slot.callback(args);
-            if (!result.has_value())
-                return ll::makeStringError("Static method callback threw: " + result.error().message());
+            bool fresh = false;
+            {
+                std::shared_lock lock(this->mImpl->mMutex);
+                fresh = slot.epoch == this->mImpl->epoch;
+            }
 
-            return result;
+            if (fresh) {
+                auto result = slot.isCombination
+                    ? slot.combination(args, placeholders)
+                    : slot.callback(args);
+                if (!result.has_value())
+                    return ll::makeStringError("Static method callback threw: " + result.error().message());
+
+                return result;
+            }
         }
 
         slot.valid = false;
 
-        auto it = this->mImpl->classes.find(className);
-        if (it == this->mImpl->classes.end())
-            return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
-
-        auto& info = it->second;
         std::vector<ParamType> argTypes = valuesToTypes(args, diagnostics, loc);
-
         Signature sig{ method, argTypes.size(), argTypes, false };
 
-        auto methodIt = info.staticMethods.find(sig);
-        if (methodIt != info.staticMethods.end()) {
-            auto result = methodIt->second(args);
+        NativeStaticMethod callback;
+        NativeStaticMethodCombination combination;
+        bool hasCallback = false;
+        bool hasCombination = false;
+        uint64_t epoch = 0;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            epoch = this->mImpl->epoch;
+            auto it = this->mImpl->classes.find(className);
+            if (it == this->mImpl->classes.end())
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
+
+            auto& info = it->second;
+            if (auto methodIt = info.staticMethods.find(sig); methodIt != info.staticMethods.end()) {
+                callback = methodIt->second;
+                hasCallback = true;
+            } else {
+                sig.isCombination = true;
+                if (auto combIt = info.staticMethodCombinations.find(sig); combIt != info.staticMethodCombinations.end()) {
+                    combination = combIt->second;
+                    hasCombination = true;
+                }
+            }
+        }
+
+        if (hasCallback) {
+            auto result = callback(args);
             if (!result.has_value())
                 return ll::makeStringError("Static method callback threw: " + result.error().message());
 
@@ -1122,19 +1354,17 @@ namespace LOICollection::frontend {
                 slot.className = className;
                 slot.method = method;
                 slot.argTypes = std::move(argTypes);
-                slot.epoch = this->mImpl->epoch;
+                slot.epoch = epoch;
                 slot.isCombination = false;
-                slot.callback = methodIt->second;
+                slot.callback = callback;
                 slot.valid = true;
             }
 
             return result;
         }
 
-        sig.isCombination = true;
-        auto combIt = info.staticMethodCombinations.find(sig);
-        if (combIt != info.staticMethodCombinations.end()) {
-            auto result = combIt->second(args, placeholders);
+        if (hasCombination) {
+            auto result = combination(args, placeholders);
             if (!result.has_value())
                 return ll::makeStringError("Static method callback threw: " + result.error().message());
 
@@ -1142,9 +1372,9 @@ namespace LOICollection::frontend {
                 slot.className = className;
                 slot.method = method;
                 slot.argTypes = std::move(argTypes);
-                slot.epoch = this->mImpl->epoch;
+                slot.epoch = epoch;
                 slot.isCombination = true;
-                slot.combination = combIt->second;
+                slot.combination = combination;
                 slot.valid = true;
             }
 
@@ -1158,31 +1388,45 @@ namespace LOICollection::frontend {
         const std::string& className, const std::string& method, const TypedValue& self, const CallbackTypeValues& args,
         NativeValueMethodCacheSlot& slot, DiagnosticEngine& diagnostics, const SourceLocation& loc
     ) {
-        if (slot.valid && slot.epoch == this->mImpl->epoch &&
-            slot.className == className && slot.method == method &&
+        if (slot.valid && slot.className == className && slot.method == method &&
             matchesArgTypes(args, slot.argTypes)) {
-            auto result = slot.callback(self, args);
-            if (!result.has_value())
-                return ll::makeStringError("Value method callback threw: " + result.error().message());
+            bool fresh = false;
+            {
+                std::shared_lock lock(this->mImpl->mMutex);
+                fresh = slot.epoch == this->mImpl->epoch;
+            }
 
-            return result;
+            if (fresh) {
+                auto result = slot.callback(self, args);
+                if (!result.has_value())
+                    return ll::makeStringError("Value method callback threw: " + result.error().message());
+
+                return result;
+            }
         }
 
         slot.valid = false;
 
-        auto it = this->mImpl->classes.find(className);
-        if (it == this->mImpl->classes.end())
-            return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
-
-        auto& info = it->second;
         std::vector<ParamType> argTypes = valuesToTypes(args, diagnostics, loc);
-
         Signature sig{ method, argTypes.size(), std::move(argTypes), false };
-        auto methodIt = info.valueMethods.find(sig);
-        if (methodIt == info.valueMethods.end())
-            return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
 
-        auto result = methodIt->second(self, args);
+        NativeValueMethod callback;
+        uint64_t epoch = 0;
+        {
+            std::shared_lock lock(this->mImpl->mMutex);
+            epoch = this->mImpl->epoch;
+            auto it = this->mImpl->classes.find(className);
+            if (it == this->mImpl->classes.end())
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
+
+            auto methodIt = it->second.valueMethods.find(sig);
+            if (methodIt == it->second.valueMethods.end())
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::invalid_argument));
+
+            callback = methodIt->second;
+        }
+
+        auto result = callback(self, args);
         if (!result.has_value())
             return ll::makeStringError("Value method callback threw: " + result.error().message());
 
@@ -1190,8 +1434,8 @@ namespace LOICollection::frontend {
             slot.className = className;
             slot.method = method;
             slot.argTypes = sig.args;
-            slot.epoch = this->mImpl->epoch;
-            slot.callback = methodIt->second;
+            slot.epoch = epoch;
+            slot.callback = callback;
             slot.valid = true;
         }
 

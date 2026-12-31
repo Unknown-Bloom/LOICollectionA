@@ -16,13 +16,15 @@
 #include "LOICollectionA/coro/TimerManager.h"
 
 struct TimerManager::State : std::enable_shared_from_this<State> {
+    using Handle = std::shared_ptr<ll::data::CancellableCallback>;
+
     struct Token {
         std::atomic<bool> cancelled{ false };
         std::size_t running = 0;
     };
 
     struct Entry {
-        std::shared_ptr<ll::data::CancellableCallback> handle;
+        Handle handle;
         std::shared_ptr<Token> token;
         std::uint64_t generation = 0;
     };
@@ -37,6 +39,47 @@ struct TimerManager::State : std::enable_shared_from_this<State> {
         bool repeat,
         ll::coro::Duration delay
     );
+
+    bool install(
+        const std::string& id,
+        const std::shared_ptr<Token>& token,
+        std::uint64_t generation,
+        Handle handle
+    ) {
+        std::lock_guard lock(this->mutex);
+
+        auto it = this->timers.find(id);
+        if (token->cancelled.load(std::memory_order_relaxed)
+            || it == this->timers.end()
+            || it->second.generation != generation
+            || it->second.token != token)
+            return false;
+
+        it->second.handle = std::move(handle);
+
+        return true;
+    }
+
+    void detachAllLocked(std::vector<Handle>& handles) {
+        handles.reserve(this->timers.size());
+        for (auto& [_, entry] : this->timers) {
+            entry.token->cancelled.store(true, std::memory_order_release);
+            if (entry.handle)
+                handles.emplace_back(std::move(entry.handle));
+        }
+
+        this->timers.clear();
+    }
+
+    std::vector<Handle> detachAll() {
+        std::vector<Handle> handles;
+        {
+            std::lock_guard lock(this->mutex);
+            this->detachAllLocked(handles);
+        }
+
+        return handles;
+    }
 
     mutable std::mutex mutex;
     std::condition_variable cv;
@@ -111,21 +154,7 @@ void TimerManager::State::fire(
 
         auto handle = nextExecutor->executeAfter([next]() -> void { (*next)(); }, delay);
 
-        bool keep = false;
-        {
-            std::lock_guard lock(this->mutex);
-
-            auto it = this->timers.find(id);
-            if (!token->cancelled.load(std::memory_order_relaxed)
-                && it != this->timers.end()
-                && it->second.generation == nextGeneration
-                && it->second.token == token) {
-                it->second.handle = handle;
-                keep = true;
-            }
-        }
-
-        if (!keep && handle)
+        if (!this->install(id, token, nextGeneration, handle) && handle)
             handle->cancel();
     }
 
@@ -175,21 +204,7 @@ void TimerManager::startTimer(std::string id, ll::coro::Duration delay, std::fun
         delay
     );
 
-    bool keep = false;
-    {
-        std::lock_guard lock(this->mState->mutex);
-
-        auto it = this->mState->timers.find(id);
-        if (!token->cancelled.load(std::memory_order_relaxed)
-            && it != this->mState->timers.end()
-            && it->second.generation == generation
-            && it->second.token == token) {
-            it->second.handle = handle;
-            keep = true;
-        }
-    }
-
-    if (!keep && handle)
+    if (!this->mState->install(id, token, generation, handle) && handle)
         handle->cancel();
 }
 
@@ -223,29 +238,31 @@ bool TimerManager::cancel(const std::string& id) {
 }
 
 void TimerManager::cancelAndWait(const std::string& id) {
-    (void)this->cancel(id);
-
-    std::unique_lock lock(this->mState->mutex);
-    this->mState->cv.wait(lock, [this]() -> bool { return this->mState->inFlight == 0; });
-}
-
-void TimerManager::cancelAll() {
-    std::vector<std::shared_ptr<ll::data::CancellableCallback>> handles;
+    std::shared_ptr<State::Token> token;
+    std::shared_ptr<ll::data::CancellableCallback> handle;
 
     {
         std::lock_guard lock(this->mState->mutex);
 
-        handles.reserve(this->mState->timers.size());
-        for (auto& [id, entry] : this->mState->timers) {
-            entry.token->cancelled.store(true, std::memory_order_release);
-            if (entry.handle)
-                handles.emplace_back(std::move(entry.handle));
-        }
+        auto it = this->mState->timers.find(id);
+        if (it == this->mState->timers.end())
+            return;
 
-        this->mState->timers.clear();
+        token = it->second.token;
+        token->cancelled.store(true, std::memory_order_release);
+        handle = std::move(it->second.handle);
+        this->mState->timers.erase(it);
     }
 
-    for (auto& handle : handles)
+    if (handle)
+        handle->cancel();
+
+    std::unique_lock lock(this->mState->mutex);
+    this->mState->cv.wait(lock, [&token]() -> bool { return token->running == 0; });
+}
+
+void TimerManager::cancelAll() {
+    for (auto& handle : this->mState->detachAll())
         handle->cancel();
 }
 
@@ -277,14 +294,7 @@ void TimerManager::setExecutor(ll::coro::NonNullExecutorRef executor) {
     {
         std::lock_guard lock(this->mState->mutex);
 
-        handles.reserve(this->mState->timers.size());
-        for (auto& [id, entry] : this->mState->timers) {
-            entry.token->cancelled.store(true, std::memory_order_release);
-            if (entry.handle)
-                handles.emplace_back(std::move(entry.handle));
-        }
-
-        this->mState->timers.clear();
+        this->mState->detachAllLocked(handles);
         this->mState->executor = std::ref(executor);
     }
 

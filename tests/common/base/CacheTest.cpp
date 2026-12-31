@@ -2,6 +2,9 @@
 
 #include <memory>
 #include <string>
+#include <thread>
+#include <vector>
+#include <atomic>
 
 #include "LOICollectionA/base/Cache.h"
 
@@ -248,4 +251,86 @@ TEST_F(LRUKCacheTest, ZeroCapacityNeverPromotes) {
 
     EXPECT_TRUE(cache.caches().empty());
     EXPECT_TRUE(cache.historys().empty());
+}
+
+TEST(LRUCacheTest, ConcurrentAccessKeepsCacheConsistent) {
+    LRUCache<int, int> cache(64);
+    std::atomic<bool> start{ false };
+    std::atomic<int> failures{ 0 };
+    std::vector<std::thread> workers;
+
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&cache, &start, &failures, t]() {
+            while (!start.load(std::memory_order_acquire)) {}
+
+            for (int i = 0; i < 2000; ++i) {
+                int key = (i * 7 + t) % 128;
+                cache.put(key, key);
+
+                if (i % 3 == 0) {
+                    auto value = cache.get(key);
+                    if (value.has_value() && **value != key)
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                }
+
+                if (i % 5 == 0)
+                    cache.erase(key);
+
+                if (i % 7 == 0)
+                    (void)cache.update(key, [key](std::shared_ptr<int>& value) -> void {
+                        if (value)
+                            *value = key;
+                    });
+
+                if (i % 11 == 0)
+                    (void)cache.caches();
+            }
+        });
+    }
+
+    start.store(true, std::memory_order_release);
+
+    for (auto& worker : workers)
+        worker.join();
+
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_LE(cache.size(), 64u);
+}
+
+TEST(LRUKCacheConcurrentTest, ConcurrentAccessKeepsCacheConsistent) {
+    LRUKCache<int, int> cache(32, 32, 2);
+    std::atomic<bool> start{ false };
+    std::atomic<int> failures{ 0 };
+    std::vector<std::thread> workers;
+
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&cache, &start, &failures, t]() {
+            while (!start.load(std::memory_order_acquire)) {}
+
+            for (int i = 0; i < 1500; ++i) {
+                int key = (i * 5 + t) % 96;
+                cache.put(key, key);
+
+                if (i % 4 == 0) {
+                    auto value = cache.get(key);
+                    if (value.has_value() && **value != key)
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                }
+
+                if (i % 9 == 0)
+                    cache.erase(key);
+
+                if (i % 13 == 0)
+                    (void)cache.historys();
+            }
+        });
+    }
+
+    start.store(true, std::memory_order_release);
+
+    for (auto& worker : workers)
+        worker.join();
+
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_FALSE(cache.empty());
 }

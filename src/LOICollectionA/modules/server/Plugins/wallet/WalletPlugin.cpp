@@ -90,9 +90,10 @@ namespace LOICollection::server::Plugins {
         ll::ConcurrentDenseMap<std::string, bool> mSettling;
         ll::ConcurrentDenseMap<std::string, int64_t> mLastTransferTime;
 
-        std::mutex mTransferMutex;
+        std::recursive_mutex mTransferMutex;
 
         std::atomic<bool> mRegistered{ false };
+        std::atomic<bool> mLoaded{ false };
 
         Config::C_Wallet options;
 
@@ -138,7 +139,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool WalletPlugin::isValid() {
-        return this->getLogger() != nullptr && this->mImpl->db != nullptr && this->mImpl->wallet.has_value();
+        return this->mImpl->mLoaded.load(std::memory_order_acquire);
     }
 
     ll::Expected<std::string> WalletPlugin::getPlayerInfo(const std::string& uuid) {
@@ -183,7 +184,7 @@ namespace LOICollection::server::Plugins {
         if (this->mImpl->options.TransferConfirmThreshold > 0 && score > this->mImpl->options.TransferConfirmThreshold && !confirmed)
             return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::ConfirmRequired));
 
-        std::lock_guard<std::mutex> lock(this->mImpl->mTransferMutex);
+        std::lock_guard<std::recursive_mutex> lock(this->mImpl->mTransferMutex);
 
         if (auto verification = this->validateTransfer(player.getUuid().asString(), score); !verification.has_value())
             return ll::Unexpected(verification.error());
@@ -216,6 +217,7 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::Invalid));
 
+        std::lock_guard<std::recursive_mutex> lock(this->mImpl->mTransferMutex);
         const auto& options = this->mImpl->options;
 
         if (options.TransferMinAmount > 0 && spend < options.TransferMinAmount)
@@ -237,6 +239,7 @@ namespace LOICollection::server::Plugins {
     }
 
     void WalletPlugin::updateTransferCooldown(const std::string& uuid) {
+        std::lock_guard<std::recursive_mutex> lock(this->mImpl->mTransferMutex);
         if (this->mImpl->options.TransferCooldownSeconds <= 0)
             return;
 
@@ -247,6 +250,8 @@ namespace LOICollection::server::Plugins {
     ll::Expected<void> WalletPlugin::transfer(const std::string& target, long long score) {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::Invalid));
+
+        std::lock_guard<std::recursive_mutex> lock(this->mImpl->mTransferMutex);
 
         if (Player* mObject = ll::service::getLevel()->getPlayer(mce::UUID::fromString(target)); mObject) {
             ScoreboardUtils::addScore(*mObject, this->mImpl->options.TargetScoreboard, detail::toScore(score));
@@ -656,11 +661,15 @@ namespace LOICollection::server::Plugins {
                         return {};
                     }
 
-                    if (this->mImpl->mSettling.contains(uuid))
-                        return {};
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(this->mImpl->mTransferMutex);
+                        if (this->mImpl->mSettling.contains(uuid))
+                            return {};
 
-                    this->mImpl->mSettling[uuid] = true;
+                        this->mImpl->mSettling[uuid] = true;
+                    }
                     auto guard = make_scope_guard([this, uuid]() -> void {
+                        std::lock_guard<std::recursive_mutex> lock(this->mImpl->mTransferMutex);
                         this->mImpl->mSettling.erase(uuid);
                     });
 
@@ -727,13 +736,28 @@ namespace LOICollection::server::Plugins {
 
     void WalletPlugin::unlistenEvent() {
         ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
-        eventBus.removeListener(this->mImpl->PlayerJoinEventListener);
-        eventBus.removeListener(this->mImpl->PlayerChatEventListener);
-        eventBus.removeListener(this->mImpl->PlayerDisconnectEventListener);
-        eventBus.removeListener(this->mImpl->WalletTransferEventListener);
-        eventBus.removeListener(this->mImpl->RedEnvelopeCompletedEventListener);
+        if (this->mImpl->PlayerJoinEventListener)
+            eventBus.removeListener(this->mImpl->PlayerJoinEventListener);
+        if (this->mImpl->PlayerChatEventListener)
+            eventBus.removeListener(this->mImpl->PlayerChatEventListener);
+        if (this->mImpl->PlayerDisconnectEventListener)
+            eventBus.removeListener(this->mImpl->PlayerDisconnectEventListener);
+        if (this->mImpl->WalletTransferEventListener)
+            eventBus.removeListener(this->mImpl->WalletTransferEventListener);
+        if (this->mImpl->RedEnvelopeCompletedEventListener)
+            eventBus.removeListener(this->mImpl->RedEnvelopeCompletedEventListener);
+
+        this->mImpl->PlayerJoinEventListener = nullptr;
+        this->mImpl->PlayerChatEventListener = nullptr;
+        this->mImpl->PlayerDisconnectEventListener = nullptr;
+        this->mImpl->WalletTransferEventListener = nullptr;
+        this->mImpl->RedEnvelopeCompletedEventListener = nullptr;
 
         this->mImpl->mTimerManager->cancelAndWaitAll();
+
+        std::lock_guard<std::recursive_mutex> lock(this->mImpl->mTransferMutex);
+        this->mImpl->mSettling.clear();
+        this->mImpl->mLastTransferTime.clear();
     }
 
     std::string WalletPlugin::getName() {
@@ -777,6 +801,7 @@ namespace LOICollection::server::Plugins {
             *this->mImpl->mLedger
         );
         this->mImpl->mGui = std::make_unique<WalletGui>();
+        this->mImpl->mLoaded.store(true, std::memory_order_release);
 
         return true;
     }
@@ -785,18 +810,22 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->options.ModuleEnabled)
             return false;
 
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
             this->unlistenEvent();
-        else
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
+        } else {
             this->mImpl->mTimerManager->cancelAndWaitAll();
+            std::lock_guard<std::recursive_mutex> lock(this->mImpl->mTransferMutex);
+            this->mImpl->mSettling.clear();
+            this->mImpl->mLastTransferTime.clear();
+        }
 
-        this->mImpl->mLedger.reset();
-        this->mImpl->mRedEnvelope.reset();
-        this->mImpl->mBank.reset();
+        this->mImpl->mLoaded.store(false, std::memory_order_release);
         this->mImpl->mGui.reset();
-
+        this->mImpl->mBank.reset();
+        this->mImpl->mRedEnvelope.reset();
+        this->mImpl->mLedger.reset();
         this->mImpl->wallet.reset();
-
         this->mImpl->db.reset();
         this->mImpl->logger.reset();
         this->mImpl->options = {};

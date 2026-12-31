@@ -22,10 +22,12 @@ I18nUtils::I18nUtils(const std::string& path) {
 }
 
 void I18nUtils::set(std::string_view local, std::string_view key, std::string_view value) {
+    std::unique_lock lock(this->mMutex);
     this->data[std::string(local)].insert({ std::string(key), std::string(value) });
 }
 
 bool I18nUtils::has(std::string_view local) const {
+    std::shared_lock lock(this->mMutex);
     return this->data.find(local) != this->data.end();
 }
 
@@ -35,8 +37,35 @@ const I18nUtils::Translations* I18nUtils::findTable(std::string_view local) cons
 }
 
 std::string I18nUtils::get(std::string_view local, std::string_view key) const {
+    std::shared_lock lock(this->mMutex);
     if (const Translations* translations = this->findTable(local))
         if (const auto keyIt = translations->find(key); keyIt != translations->end())
+            return keyIt->second;
+
+    return std::string(key);
+}
+
+std::vector<std::string> I18nUtils::locales() const {
+    std::shared_lock lock(this->mMutex);
+    std::vector<std::string> result;
+    result.reserve(this->data.size());
+    for (const auto& [locale, translations] : this->data)
+        result.push_back(locale);
+
+    return result;
+}
+
+std::string I18nUtils::translate(std::string_view local, std::string_view key) const {
+    std::shared_lock lock(this->mMutex);
+    if (const Translations* translations = this->findTable(local)) {
+        if (const auto keyIt = translations->find(key); keyIt != translations->end())
+            return keyIt->second;
+
+        return std::string(key);
+    }
+
+    if (const Translations* fallback = this->findTable(this->defaultLocale))
+        if (const auto keyIt = fallback->find(key); keyIt != fallback->end())
             return keyIt->second;
 
     return std::string(key);

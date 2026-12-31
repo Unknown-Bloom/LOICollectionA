@@ -5,6 +5,9 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
+#include <shared_mutex>
+#include <mutex>
 
 class I18nUtils final {
 public:
@@ -42,27 +45,21 @@ public:
     [[nodiscard]] const Translations* findTable(std::string_view local) const;
 
     [[nodiscard]] std::string get(std::string_view local, std::string_view key) const;
-    
+
+    [[nodiscard]] std::vector<std::string> locales() const;
+
+    [[nodiscard]] std::string translate(std::string_view local, std::string_view key) const;
+
 public:
     Table data;
     std::string defaultLocale{};
+
+private:
+    mutable std::shared_mutex mMutex;
 };
 
 namespace I18nUtilsTools {
     inline std::string tr(std::string_view local, std::string_view key) {
-        const I18nUtils& i18n = *I18nUtils::getInstance();
-
-        if (const I18nUtils::Translations* translations = i18n.findTable(local)) {
-            if (const auto it = translations->find(key); it != translations->end())
-                return it->second;
-
-            return std::string(key);
-        }
-
-        if (const I18nUtils::Translations* fallback = i18n.findTable(i18n.defaultLocale))
-            if (const auto it = fallback->find(key); it != fallback->end())
-                return it->second;
-
-        return std::string(key);
+        return I18nUtils::getInstance()->translate(local, key);
     }
 }

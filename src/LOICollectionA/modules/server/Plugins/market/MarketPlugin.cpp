@@ -1,5 +1,6 @@
 #include <cmath>
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -94,6 +95,7 @@ namespace LOICollection::server::Plugins {
     struct MarketPlugin::Impl {
         std::shared_ptr<TimerManager> mTimerManager;
 
+        mutable std::mutex mTradeMutex;
         ll::ConcurrentDenseMap<std::string, TradeEntry> mTrades;
         ll::ConcurrentDenseMap<std::string, TradeEntry> mTradeRequests;
         ll::ConcurrentDenseMap<std::string, bool> mSettling;
@@ -104,6 +106,7 @@ namespace LOICollection::server::Plugins {
         std::atomic<bool> mTaxRateLoaded{ false };
 
         std::atomic<bool> mRegistered{ false };
+        std::atomic<bool> mLoaded{ false };
 
         Config::C_Market options;
 
@@ -133,6 +136,30 @@ namespace LOICollection::server::Plugins {
 
         Impl() : mTimerManager(std::make_shared<TimerManager>(ll::thread::ServerThreadExecutor::getDefault())),
             BlacklistCache(100, 100) {}
+
+        bool takeTradeRequest(const std::string& key, TradeEntry& entry) {
+            std::lock_guard lock(this->mTradeMutex);
+            auto it = this->mTradeRequests.find(key);
+            if (it == this->mTradeRequests.end())
+                return false;
+
+            entry = it->second;
+            this->mTradeRequests.erase(entry.source);
+            this->mTradeRequests.erase(entry.target);
+            return true;
+        }
+
+        bool takeTrade(const std::string& key, TradeEntry& entry) {
+            std::lock_guard lock(this->mTradeMutex);
+            auto it = this->mTrades.find(key);
+            if (it == this->mTrades.end())
+                return false;
+
+            entry = it->second;
+            this->mTrades.erase(entry.source);
+            this->mTrades.erase(entry.target);
+            return true;
+        }
     };
 
     MarketPlugin::MarketPlugin() : mImpl(std::make_unique<Impl>()) {};
@@ -291,11 +318,15 @@ namespace LOICollection::server::Plugins {
                     if (mScore <= 0)
                         return {};
 
-                    if (this->mImpl->mSettling.contains(uuid))
-                        return {};
+                    {
+                        std::lock_guard lock(this->mImpl->mTradeMutex);
+                        if (this->mImpl->mSettling.contains(uuid))
+                            return {};
 
-                    this->mImpl->mSettling[uuid] = true;
+                        this->mImpl->mSettling[uuid] = true;
+                    }
                     auto guard = make_scope_guard([this, uuid]() -> void {
+                        std::lock_guard lock(this->mImpl->mTradeMutex);
                         this->mImpl->mSettling.erase(uuid);
                     });
 
@@ -327,10 +358,20 @@ namespace LOICollection::server::Plugins {
 
     void MarketPlugin::unlistenEvent() {
         ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
-        eventBus.removeListener(this->mImpl->PlayerJoinEventListener);
-        eventBus.removeListener(this->mImpl->MarketItemSoldEventListener);
+        if (this->mImpl->PlayerJoinEventListener)
+            eventBus.removeListener(this->mImpl->PlayerJoinEventListener);
+        if (this->mImpl->MarketItemSoldEventListener)
+            eventBus.removeListener(this->mImpl->MarketItemSoldEventListener);
+
+        this->mImpl->PlayerJoinEventListener = nullptr;
+        this->mImpl->MarketItemSoldEventListener = nullptr;
 
         this->mImpl->mTimerManager->cancelAndWaitAll();
+
+        std::lock_guard lock(this->mImpl->mTradeMutex);
+        this->mImpl->mTrades.clear();
+        this->mImpl->mTradeRequests.clear();
+        this->mImpl->mSettling.clear();
     }
 
     ll::Expected<bool> MarketPlugin::buyItem(Player& player, const std::string& id) {
@@ -478,10 +519,9 @@ namespace LOICollection::server::Plugins {
             .transform([this, mObject, mTargetObject, mTimestamp, &player]() -> void {
                 this->getLogger()->info(fmt::runtime(LOICollectionAPI::CallbackUtils::getInstance().translate(tr({}, "market.log4"), player)), mTargetObject);
 
-                if (this->mImpl->BlacklistCache.contains(mObject))
-                    this->mImpl->BlacklistCache.update(mObject, [mTimestamp](std::shared_ptr<std::vector<std::string>> mList) -> void {
-                        mList->push_back(mTimestamp);
-                    });
+                this->mImpl->BlacklistCache.update(mObject, [mTimestamp](std::shared_ptr<std::vector<std::string>> mList) -> void {
+                    mList->push_back(mTimestamp);
+                });
             });
     }
 
@@ -585,10 +625,15 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
 
         std::string mObject = player.getUuid().asString();
-        if (!this->mImpl->mTradeRequests.contains(mObject))
-            return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::RequestNotFound));
+        TradeEntry mEntry;
+        {
+            std::lock_guard lock(this->mImpl->mTradeMutex);
+            auto it = this->mImpl->mTradeRequests.find(mObject);
+            if (it == this->mImpl->mTradeRequests.end())
+                return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::RequestNotFound));
 
-        TradeEntry mEntry = this->mImpl->mTradeRequests.at(mObject);
+            mEntry = it->second;
+        }
 
         Player* sourcePlayer = ll::service::getLevel()->getPlayer(mce::UUID::fromString(mEntry.source));
         if (!sourcePlayer) {
@@ -600,30 +645,29 @@ namespace LOICollection::server::Plugins {
                 });
         }
 
+        auto languageResult = LanguagePlugin::getShared()->getLanguage(*sourcePlayer);
+        if (!languageResult.has_value())
+            return ll::Unexpected(languageResult.error());
+
+        sourcePlayer->sendMessage(tr(languageResult.value(), "market.yes.tips"));
+
         auto& mover = (mEntry.type == MarketTradeType::sell) ? player : *sourcePlayer;
+        auto moverLanguage = LanguagePlugin::getShared()->getLanguage(mover);
+        if (!moverLanguage.has_value())
+            return ll::Unexpected(moverLanguage.error());
 
-        return LanguagePlugin::getShared()->getLanguage(*sourcePlayer)
-            .and_then([&sourcePlayer, &mover](const std::string& language) -> ll::Expected<std::string> {
-                sourcePlayer->sendMessage(tr(language, "market.yes.tips"));
+        mover.sendMessage(tr(moverLanguage.value(), "market.tips4"));
 
-                return LanguagePlugin::getShared()->getLanguage(mover);
-            })
-            .and_then([&mover](const std::string& language) -> ll::Expected<void> {
-                mover.sendMessage(tr(language, "market.tips4"));
+        TradeEntry claimed;
+        if (!this->mImpl->takeTradeRequest(mObject, claimed))
+            return false;
 
-                return {};
-            })
-            .and_then([this, &sourcePlayer, &player, type = mEntry.type]() -> ll::Expected<void> { 
-                return this->sendTrade(*sourcePlayer, player, type);
-            })
-            .transform([this, mObject, source = mEntry.source]() -> bool {
-                this->mImpl->mTradeRequests.erase(mObject);
-                this->mImpl->mTradeRequests.erase(source);
+        this->mImpl->mTimerManager->cancel(mEntry.source);
 
-                this->mImpl->mTimerManager->cancel(source);
+        if (auto result = this->sendTrade(*sourcePlayer, player, mEntry.type); !result.has_value())
+            return ll::Unexpected(result.error());
 
-                return true;
-            });
+        return true;
     }
 
     ll::Expected<bool> MarketPlugin::rejectRequest(Player& player) {
@@ -631,10 +675,9 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
 
         std::string mObject = player.getUuid().asString();
-        if (!this->mImpl->mTradeRequests.contains(mObject))
+        TradeEntry mEntry;
+        if (!this->mImpl->takeTradeRequest(mObject, mEntry))
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::RequestNotFound));
-
-        TradeEntry mEntry = this->mImpl->mTradeRequests.at(mObject);
 
         if (Player* sourcePlayer = ll::service::getLevel()->getPlayer(mce::UUID::fromString(mEntry.source)); sourcePlayer) {
             auto language = LanguagePlugin::getShared()->getLanguage(*sourcePlayer);
@@ -643,9 +686,6 @@ namespace LOICollection::server::Plugins {
 
             sourcePlayer->sendMessage(tr(language.value(), "market.no.tips"));
         }
-        
-        this->mImpl->mTradeRequests.erase(mObject);
-        this->mImpl->mTradeRequests.erase(mEntry.source);
 
         this->mImpl->mTimerManager->cancel(mEntry.source);
 
@@ -656,14 +696,9 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
 
-        std::string mObject = player.getUuid().asString();
-        if (!this->mImpl->mTradeRequests.contains(mObject))
+        TradeEntry mEntry;
+        if (!this->mImpl->takeTradeRequest(player.getUuid().asString(), mEntry))
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::RequestNotFound));
-
-        TradeEntry mEntry = this->mImpl->mTradeRequests.at(mObject);
-        
-        this->mImpl->mTradeRequests.erase(mObject);
-        this->mImpl->mTradeRequests.erase(mEntry.target);
 
         this->mImpl->mTimerManager->cancel(mEntry.source);
 
@@ -675,10 +710,15 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
 
         std::string mObject = player.getUuid().asString();
-        if (!this->mImpl->mTrades.contains(mObject))
-            return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::TradeNotFound));
+        TradeEntry mEntry;
+        {
+            std::lock_guard lock(this->mImpl->mTradeMutex);
+            auto it = this->mImpl->mTrades.find(mObject);
+            if (it == this->mImpl->mTrades.end())
+                return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::TradeNotFound));
 
-        TradeEntry mEntry = this->mImpl->mTrades.at(mObject);
+            mEntry = it->second;
+        }
 
         ItemStack mItemStack = player.getInventory().getItem(slot);
         if (!mItemStack || mItemStack.isNull())
@@ -694,6 +734,10 @@ namespace LOICollection::server::Plugins {
         if (ScoreboardUtils::getScore(*mPlayer, this->mImpl->options.TargetScoreboard) < score || score <= 0)
             return false;
 
+        TradeEntry claimed;
+        if (!this->mImpl->takeTrade(mObject, claimed))
+            return false;
+
         player.mInventory->mInventory->removeItem(slot, 64);
         mPlayer->getInventory().addItem(mItemStack);
 
@@ -702,9 +746,6 @@ namespace LOICollection::server::Plugins {
 
         ScoreboardUtils::addScore(player, this->mImpl->options.TargetScoreboard, score);
         ScoreboardUtils::reduceScore(*mPlayer, this->mImpl->options.TargetScoreboard, score);
-
-        this->mImpl->mTrades.erase(mObject);
-        this->mImpl->mTrades.erase(mEntry.target);
 
         this->mImpl->mTimerManager->cancel(mEntry.source + "_trade");
 
@@ -716,10 +757,9 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
 
         std::string mObject = player.getUuid().asString();
-        if (!this->mImpl->mTrades.contains(mObject))
+        TradeEntry mEntry;
+        if (!this->mImpl->takeTrade(mObject, mEntry))
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::TradeNotFound));
-
-        TradeEntry mEntry = this->mImpl->mTrades.at(mObject);
 
         Player* mPlayer = (mEntry.source == mObject) ?
             ll::service::getLevel()->getPlayer(mce::UUID::fromString(mEntry.target)) :
@@ -728,12 +768,9 @@ namespace LOICollection::server::Plugins {
             auto language = LanguagePlugin::getShared()->getLanguage(*mPlayer);
             if (!language.has_value())
                 return ll::Unexpected(language.error());
-            
+
             mPlayer->sendMessage(tr(language.value(), "market.tips6"));
         }
-
-        this->mImpl->mTrades.erase(mEntry.source);
-        this->mImpl->mTrades.erase(mEntry.target);
 
         this->mImpl->mTimerManager->cancel(mEntry.source + "_trade");
 
@@ -750,11 +787,15 @@ namespace LOICollection::server::Plugins {
         std::string mTargetObject = target.getUuid().asString();
 
         TradeEntry mEntry{ mObject, mTargetObject, type };
-        this->mImpl->mTradeRequests[mObject] = mEntry;
-        this->mImpl->mTradeRequests[mTargetObject] = mEntry;
+        {
+            std::lock_guard lock(this->mImpl->mTradeMutex);
+            this->mImpl->mTradeRequests[mObject] = mEntry;
+            this->mImpl->mTradeRequests[mTargetObject] = mEntry;
+        }
 
         this->mImpl->mTimerManager->schedule(mObject, std::chrono::seconds(this->mImpl->options.TradeRequestTimeout), [this, mObject, mTargetObject]() -> void {
-            if (!this->mImpl->mTradeRequests.contains(mObject) || !this->mImpl->mTradeRequests.contains(mTargetObject))
+            TradeEntry entry;
+            if (!this->mImpl->takeTradeRequest(mObject, entry))
                 return;
 
             if (Player* mPlayer = ll::service::getLevel()->getPlayer(mce::UUID::fromString(mObject)); mPlayer) {
@@ -764,7 +805,7 @@ namespace LOICollection::server::Plugins {
                     })
                     .or_else(modules::defaultErrorHandler<MarketPlugin>);
             }
-            
+
             if (Player* mPlayer = ll::service::getLevel()->getPlayer(mce::UUID::fromString(mTargetObject)); mPlayer) {
                 LanguagePlugin::getShared()->getLanguage(*mPlayer)
                     .transform([&mPlayer](const std::string& language) -> void {
@@ -772,9 +813,6 @@ namespace LOICollection::server::Plugins {
                     })
                     .or_else(modules::defaultErrorHandler<MarketPlugin>);
             }
-
-            this->mImpl->mTradeRequests.erase(mObject);
-            this->mImpl->mTradeRequests.erase(mTargetObject);
         });
 
         return LanguagePlugin::getShared()->getLanguage(player)
@@ -793,11 +831,15 @@ namespace LOICollection::server::Plugins {
         std::string mTargetObject = target.getUuid().asString();
 
         TradeEntry mEntry{ mObject, mTargetObject, type };
-        this->mImpl->mTrades[mObject] = mEntry;
-        this->mImpl->mTrades[mTargetObject] = mEntry;
+        {
+            std::lock_guard lock(this->mImpl->mTradeMutex);
+            this->mImpl->mTrades[mObject] = mEntry;
+            this->mImpl->mTrades[mTargetObject] = mEntry;
+        }
 
         this->mImpl->mTimerManager->schedule(mObject + "_trade", std::chrono::seconds(this->mImpl->options.TradeTimeout), [this, mObject, mTargetObject]() -> void {
-            if (!this->mImpl->mTrades.contains(mObject) || !this->mImpl->mTrades.contains(mTargetObject))
+            TradeEntry entry;
+            if (!this->mImpl->takeTrade(mObject, entry))
                 return;
 
             if (Player* mPlayer = ll::service::getLevel()->getPlayer(mce::UUID::fromString(mObject)); mPlayer) {
@@ -807,7 +849,7 @@ namespace LOICollection::server::Plugins {
                     })
                     .or_else(modules::defaultErrorHandler<MarketPlugin>);
             }
-            
+
             if (Player* mPlayer = ll::service::getLevel()->getPlayer(mce::UUID::fromString(mTargetObject)); mPlayer) {
                 LanguagePlugin::getShared()->getLanguage(*mPlayer)
                     .transform([&mPlayer](const std::string& language) -> void {
@@ -815,9 +857,6 @@ namespace LOICollection::server::Plugins {
                     })
                     .or_else(modules::defaultErrorHandler<MarketPlugin>);
             }
-
-            this->mImpl->mTrades.erase(mObject);
-            this->mImpl->mTrades.erase(mTargetObject);
         });
 
         this->getLogger()->info(fmt::runtime(tr({}, "market.log7")), player.getRealName(), target.getRealName());
@@ -829,7 +868,9 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
 
-        return this->mImpl->mTradeRequests.contains(player.getUuid().asString()) || this->mImpl->mTrades.contains(player.getUuid().asString());
+        std::string mObject = player.getUuid().asString();
+        std::lock_guard lock(this->mImpl->mTradeMutex);
+        return this->mImpl->mTradeRequests.contains(mObject) || this->mImpl->mTrades.contains(mObject);
     }
 
     ll::Expected<std::string> MarketPlugin::getBlacklist(Player& player, Player& target) {
@@ -853,8 +894,8 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
 
-        if (this->mImpl->BlacklistCache.contains(target))
-            return *this->mImpl->BlacklistCache.get(target).value();
+        if (auto cached = this->mImpl->BlacklistCache.get(target); cached.has_value())
+            return *cached.value();
 
         return this->mImpl->blacklist->find(FindMode::And, {
             { MarketBlacklistCol::target, target }
@@ -926,10 +967,8 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
 
         std::string mObject = player.getUuid().asString();
-        if (this->mImpl->BlacklistCache.contains(mObject)) {
-            auto mKeys = this->mImpl->BlacklistCache.get(mObject).value();
-            return std::find(mKeys->begin(), mKeys->end(), id) != mKeys->end();
-        }
+        if (auto mKeys = this->mImpl->BlacklistCache.get(mObject); mKeys.has_value())
+            return std::find(mKeys.value()->begin(), mKeys.value()->end(), id) != mKeys.value()->end();
 
         return this->mImpl->blacklist->has(id);
     }
@@ -1291,9 +1330,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool MarketPlugin::isValid() {
-        return this->getLogger() != nullptr && this->mImpl->market.has_value()
-            && this->mImpl->tax.has_value() && this->mImpl->item.has_value()
-            && this->mImpl->blacklist.has_value();
+        return this->mImpl->mLoaded.load(std::memory_order_acquire);
     }
 
     std::vector<std::string> MarketPlugin::getProhibitedItems() {
@@ -1384,6 +1421,7 @@ namespace LOICollection::server::Plugins {
             taxRateProvider
         );
         this->mImpl->mGui = std::make_unique<MarketGui>();
+        this->mImpl->mLoaded.store(true, std::memory_order_release);
 
         return true;
     }
@@ -1392,28 +1430,35 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->options.ModuleEnabled)
             return false;
 
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
             this->unlistenEvent();
-        else
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
+        } else {
             this->mImpl->mTimerManager->cancelAndWaitAll();
+            std::lock_guard lock(this->mImpl->mTradeMutex);
+            this->mImpl->mTrades.clear();
+            this->mImpl->mTradeRequests.clear();
+            this->mImpl->mSettling.clear();
+        }
 
-        this->mImpl->mStore.reset();
-        this->mImpl->mQuote.reset();
-        this->mImpl->mWanted.reset();
-        this->mImpl->mAuction.reset();
+        this->mImpl->mLoaded.store(false, std::memory_order_release);
         this->mImpl->mGui.reset();
-
-        this->mImpl->db.reset();
-        this->mImpl->db2.reset();
-        this->mImpl->market.reset();
-        this->mImpl->tax.reset();
-        this->mImpl->item.reset();
-        this->mImpl->blacklist.reset();
-        this->mImpl->logger.reset();
-        this->mImpl->options = {};
+        this->mImpl->mAuction.reset();
+        this->mImpl->mWanted.reset();
+        this->mImpl->mQuote.reset();
+        this->mImpl->mStore.reset();
 
         this->mImpl->mTaxRate.store(0.0, std::memory_order_relaxed);
         this->mImpl->mTaxRateLoaded.store(false, std::memory_order_release);
+
+        this->mImpl->blacklist.reset();
+        this->mImpl->item.reset();
+        this->mImpl->tax.reset();
+        this->mImpl->market.reset();
+        this->mImpl->db2.reset();
+        this->mImpl->db.reset();
+        this->mImpl->logger.reset();
+        this->mImpl->options = {};
 
         return true;
     }

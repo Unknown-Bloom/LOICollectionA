@@ -77,6 +77,7 @@ namespace LOICollection::server::Plugins {
         LRUKCache<std::string, BlacklistSnapshot> BlacklistCache;
 
         std::atomic<bool> mRegistered{ false };
+        std::atomic<bool> mLoaded{ false };
 
         Config::C_Chat options;
 
@@ -844,8 +845,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool ChatPlugin::isValid() {
-        return this->getLogger() != nullptr && this->mImpl->chat.has_value()
-            && this->mImpl->titles.has_value() && this->mImpl->blacklist.has_value();
+        return this->mImpl->mLoaded.load(std::memory_order_acquire);
     }
 
     int ChatPlugin::getBlacklistUpload() {
@@ -882,17 +882,20 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->options.ModuleEnabled)
             return false;
 
-        this->mImpl->db.reset();
-        this->mImpl->db2.reset();
-        this->mImpl->chat.reset();
-        this->mImpl->titles.reset();
-        this->mImpl->blacklist.reset();
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
+            this->unlistenEvent();
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
+        }
+
+        this->mImpl->mLoaded.store(false, std::memory_order_release);
         this->mImpl->BlacklistCache.clear();
+        this->mImpl->blacklist.reset();
+        this->mImpl->titles.reset();
+        this->mImpl->chat.reset();
+        this->mImpl->db2.reset();
+        this->mImpl->db.reset();
         this->mImpl->logger.reset();
         this->mImpl->options = {};
-
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
-            this->unlistenEvent();
 
         return true;
     }
@@ -915,6 +918,7 @@ namespace LOICollection::server::Plugins {
         if (!blacklist.has_value())
             return ll::Unexpected(blacklist.error());
         this->mImpl->blacklist.emplace(std::move(blacklist.value()));
+        this->mImpl->mLoaded.store(true, std::memory_order_release);
 
         return this->registeryUI()
             .transform([this]() -> bool {

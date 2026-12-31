@@ -17,18 +17,32 @@ class LRUCache {
 private:
     struct CacheEntry {
         std::shared_ptr<Value> mValue;
-        
+
         explicit CacheEntry(std::shared_ptr<Value> val) : mValue(std::move(val)) {}
     };
 
-    using EntryPtr = std::shared_ptr<CacheEntry>;
-    using ListIterator = typename std::list<Key>::iterator;
+    struct Slot {
+        std::shared_ptr<CacheEntry> entry;
+        typename std::list<Key>::iterator position;
+    };
+
+    using Map = std::unordered_map<Key, Slot>;
+    using MapIterator = typename Map::iterator;
 
     std::list<Key> mCaches;
-    std::unordered_map<Key, std::pair<EntryPtr, ListIterator>> mCacheMap;
+    Map mCacheMap;
     size_t mCacheCapacity;
 
     mutable std::shared_mutex mMutex;
+
+    void touch(MapIterator it) {
+        mCaches.splice(mCaches.begin(), mCaches, it->second.position);
+    }
+
+    void evictOldest() {
+        mCacheMap.erase(mCaches.back());
+        mCaches.pop_back();
+    }
 
 public:
     explicit LRUCache(size_t cacheCapacity) : mCacheCapacity(cacheCapacity) {
@@ -37,18 +51,14 @@ public:
 
     std::optional<std::shared_ptr<Value>> get(const Key& key) {
         std::unique_lock lock(mMutex);
-        
-        auto mCacheIt = mCacheMap.find(key);
-        if (mCacheIt != mCacheMap.end()) {
-            mCaches.erase(mCacheIt->second.second);
-            mCaches.push_front(key);
 
-            mCacheIt->second.second = mCaches.begin();
+        auto it = mCacheMap.find(key);
+        if (it == mCacheMap.end())
+            return std::nullopt;
 
-            return mCacheIt->second.first->mValue;
-        }
-        
-        return std::nullopt;
+        this->touch(it);
+
+        return it->second.entry->mValue;
     }
 
     void put(const Key& key, std::shared_ptr<Value> value) {
@@ -57,73 +67,56 @@ public:
         if (mCacheCapacity == 0)
             return;
 
-        auto mCacheIt = mCacheMap.find(key);
-        if (mCacheIt != mCacheMap.end()) {
-            mCacheIt->second.first->mValue =std::move(value);
-            mCaches.erase(mCacheIt->second.second);
-            mCaches.push_front(key);
-
-            mCacheIt->second.second = mCaches.begin();
+        if (auto it = mCacheMap.find(key); it != mCacheMap.end()) {
+            it->second.entry->mValue = std::move(value);
+            this->touch(it);
 
             return;
         }
-        
-        auto entry = std::make_shared<CacheEntry>(std::move(value));
-        
-        if (mCaches.size() >= mCacheCapacity) {
-            Key mLastKey = mCaches.back();
-            mCacheMap.erase(mLastKey);
-            mCaches.pop_back();
-        }
-        
+
+        if (mCaches.size() >= mCacheCapacity)
+            this->evictOldest();
+
         mCaches.push_front(key);
-        mCacheMap[key] = { entry, mCaches.begin() };
+        mCacheMap.emplace(key, Slot{ std::make_shared<CacheEntry>(std::move(value)), mCaches.begin() });
     }
 
     void put(const Key& key, Value value) {
         put(key, std::make_shared<Value>(std::move(value)));
     }
-    
+
     template <typename Modifier>
         requires std::invocable<Modifier&, std::shared_ptr<Value>&>
     bool update(const Key& key, Modifier&& modifier) {
         std::unique_lock lock(mMutex);
 
-        auto mCacheIt = mCacheMap.find(key);
-        if (mCacheIt != mCacheMap.end()) {
-            modifier(mCacheIt->second.first->mValue);
+        auto it = mCacheMap.find(key);
+        if (it == mCacheMap.end())
+            return false;
 
-            mCaches.erase(mCacheIt->second.second);
-            mCaches.push_front(key);
+        modifier(it->second.entry->mValue);
+        this->touch(it);
 
-            mCacheIt->second.second = mCaches.begin();
-
-            return true;
-        }
-
-        return false;
+        return true;
     }
 
     bool contains(const Key& key) const {
         std::shared_lock lock(mMutex);
-        
-        return mCacheMap.find(key) != mCacheMap.end();
+
+        return mCacheMap.contains(key);
     }
 
     bool erase(const Key& key) {
         std::unique_lock lock(mMutex);
-        
-        bool found = false;
-        
-        auto mCacheIt = mCacheMap.find(key);
-        if (mCacheIt != mCacheMap.end()) {
-            mCaches.erase(mCacheIt->second.second);
-            mCacheMap.erase(mCacheIt);
 
-            found = true;
-        }
-        
-        return found;
+        auto it = mCacheMap.find(key);
+        if (it == mCacheMap.end())
+            return false;
+
+        mCaches.erase(it->second.position);
+        mCacheMap.erase(it);
+
+        return true;
     }
 
     void clear() {
@@ -154,26 +147,69 @@ class LRUKCache {
 private:
     struct CacheEntry {
         std::shared_ptr<Value> mValue;
-        
         size_t mAccessCount;
-        
+
         explicit CacheEntry(std::shared_ptr<Value> val) : mValue(std::move(val)), mAccessCount(0) {}
     };
 
-    using EntryPtr = std::shared_ptr<CacheEntry>;
-    using ListIterator = typename std::list<Key>::iterator;
+    struct Slot {
+        std::shared_ptr<CacheEntry> entry;
+        typename std::list<Key>::iterator position;
+    };
+
+    using Map = std::unordered_map<Key, Slot>;
+    using MapIterator = typename Map::iterator;
 
     std::list<Key> mCaches;
-    std::unordered_map<Key, std::pair<EntryPtr, ListIterator>> mCacheMap;
+    Map mCacheMap;
     size_t mCacheCapacity;
 
     std::list<Key> mHistorys;
-    std::unordered_map<Key, std::pair<EntryPtr, ListIterator>> mHistoryMap;
+    Map mHistoryMap;
     size_t mHistoryCapacity;
 
     const size_t mK;
-    
+
     mutable std::shared_mutex mMutex;
+
+    void touchCache(MapIterator it) {
+        mCaches.splice(mCaches.begin(), mCaches, it->second.position);
+    }
+
+    void touchHistory(MapIterator it) {
+        mHistorys.splice(mHistorys.begin(), mHistorys, it->second.position);
+    }
+
+    void promote(const Key& key, MapIterator historyIt) {
+        auto entry = historyIt->second.entry;
+        entry->mAccessCount = 0;
+
+        if (mCacheCapacity == 0) {
+            mHistorys.erase(historyIt->second.position);
+            mHistoryMap.erase(historyIt);
+
+            return;
+        }
+
+        if (mCaches.size() >= mCacheCapacity) {
+            mCacheMap.erase(mCaches.back());
+            mCaches.pop_back();
+        }
+
+        mCaches.splice(mCaches.begin(), mHistorys, historyIt->second.position);
+        mHistoryMap.erase(historyIt);
+        mCacheMap.emplace(key, Slot{ std::move(entry), mCaches.begin() });
+    }
+
+    void accessHistory(const Key& key, MapIterator it) {
+        auto entry = it->second.entry;
+        ++entry->mAccessCount;
+
+        if (entry->mAccessCount >= mK)
+            this->promote(key, it);
+        else
+            this->touchHistory(it);
+    }
 
 public:
     explicit LRUKCache(size_t cacheCapacity, size_t historyCapacity, size_t k = 2)
@@ -187,124 +223,74 @@ public:
 
     std::optional<std::shared_ptr<Value>> get(const Key& key) {
         std::unique_lock lock(mMutex);
-        
-        auto mCacheIt = mCacheMap.find(key);
-        if (mCacheIt != mCacheMap.end()) {
-            mCaches.erase(mCacheIt->second.second);
-            mCaches.push_front(key);
 
-            mCacheIt->second.second = mCaches.begin();
+        if (auto it = mCacheMap.find(key); it != mCacheMap.end()) {
+            this->touchCache(it);
 
-            return mCacheIt->second.first->mValue;
+            return it->second.entry->mValue;
         }
-        
-        auto mHistoryIt = mHistoryMap.find(key);
-        if (mHistoryIt != mHistoryMap.end()) {
-            auto entry = mHistoryIt->second.first;
-            entry->mAccessCount++;
-            
-            if (entry->mAccessCount >= mK) {
-                promote(key, mHistoryIt->second);
-                
-                mHistorys.erase(mHistoryIt->second.second);
-                mHistoryMap.erase(mHistoryIt);
-            } else {
-                mHistorys.erase(mHistoryIt->second.second);
-                mHistorys.push_front(key);
-                mHistoryIt->second.second = mHistorys.begin();
-            }
-            
+
+        if (auto it = mHistoryMap.find(key); it != mHistoryMap.end()) {
+            auto entry = it->second.entry;
+            this->accessHistory(key, it);
+
             return entry->mValue;
         }
-        
+
         return std::nullopt;
     }
 
     void put(const Key& key, std::shared_ptr<Value> value) {
         std::unique_lock lock(mMutex);
-        
-        auto mCacheIt = mCacheMap.find(key);
-        if (mCacheIt != mCacheMap.end()) {
-            mCacheIt->second.first->mValue =std::move(value);
-            mCaches.erase(mCacheIt->second.second);
-            mCaches.push_front(key);
 
-            mCacheIt->second.second = mCaches.begin();
+        if (auto it = mCacheMap.find(key); it != mCacheMap.end()) {
+            it->second.entry->mValue = std::move(value);
+            this->touchCache(it);
 
             return;
         }
-        
-        auto mHistoryIt = mHistoryMap.find(key);
-        if (mHistoryIt != mHistoryMap.end()) {
-            auto entry = mHistoryIt->second.first;
-            entry->mValue = std::move(value);
-            entry->mAccessCount++;
-            
-            if (entry->mAccessCount >= mK) {
-                promote(key, mHistoryIt->second);
 
-                mHistorys.erase(mHistoryIt->second.second);
-                mHistoryMap.erase(mHistoryIt);
-            } else {
-                mHistorys.erase(mHistoryIt->second.second);
-                mHistorys.push_front(key);
-                mHistoryIt->second.second = mHistorys.begin();
-            }
+        if (auto it = mHistoryMap.find(key); it != mHistoryMap.end()) {
+            it->second.entry->mValue = std::move(value);
+            this->accessHistory(key, it);
 
             return;
         }
-        
-        auto entry = std::make_shared<CacheEntry>(std::move(value));
-        entry->mAccessCount = 1;
-        
+
+        if (mHistoryCapacity == 0)
+            return;
+
         if (mHistorys.size() >= mHistoryCapacity) {
-            Key lastKey = mHistorys.back();
-            mHistoryMap.erase(lastKey);
+            mHistoryMap.erase(mHistorys.back());
             mHistorys.pop_back();
         }
-        
+
+        auto entry = std::make_shared<CacheEntry>(std::move(value));
+        entry->mAccessCount = 1;
+
         mHistorys.push_front(key);
-        mHistoryMap[key] = {entry, mHistorys.begin()};
+        mHistoryMap.emplace(key, Slot{ std::move(entry), mHistorys.begin() });
     }
 
     void put(const Key& key, Value value) {
         put(key, std::make_shared<Value>(std::move(value)));
     }
-    
+
     template <typename Modifier>
         requires std::invocable<Modifier&, std::shared_ptr<Value>&>
     bool update(const Key& key, Modifier&& modifier) {
         std::unique_lock lock(mMutex);
 
-        auto mCacheIt = mCacheMap.find(key);
-        if (mCacheIt != mCacheMap.end()) {
-            modifier(mCacheIt->second.first->mValue);
-
-            mCaches.erase(mCacheIt->second.second);
-            mCaches.push_front(key);
-
-            mCacheIt->second.second = mCaches.begin();
+        if (auto it = mCacheMap.find(key); it != mCacheMap.end()) {
+            modifier(it->second.entry->mValue);
+            this->touchCache(it);
 
             return true;
         }
 
-        auto mHistoryIt = mHistoryMap.find(key);
-        if (mHistoryIt != mHistoryMap.end()) {
-            auto entry = mHistoryIt->second.first;
-            entry->mAccessCount++;
-
-            modifier(entry->mValue);
-
-            if (entry->mAccessCount >= mK) {
-                promote(key, mHistoryIt->second);
-
-                mHistorys.erase(mHistoryIt->second.second);
-                mHistoryMap.erase(mHistoryIt);
-            } else {
-                mHistorys.erase(mHistoryIt->second.second);
-                mHistorys.push_front(key);
-                mHistoryIt->second.second = mHistorys.begin();
-            }
+        if (auto it = mHistoryMap.find(key); it != mHistoryMap.end()) {
+            modifier(it->second.entry->mValue);
+            this->accessHistory(key, it);
 
             return true;
         }
@@ -314,31 +300,29 @@ public:
 
     bool contains(const Key& key) const {
         std::shared_lock lock(mMutex);
-        
-        return mCacheMap.find(key) != mCacheMap.end();
+
+        return mCacheMap.contains(key);
     }
 
     bool erase(const Key& key) {
         std::unique_lock lock(mMutex);
-        
+
         bool found = false;
-        
-        auto mCacheIt = mCacheMap.find(key);
-        if (mCacheIt != mCacheMap.end()) {
-            mCaches.erase(mCacheIt->second.second);
-            mCacheMap.erase(mCacheIt);
+
+        if (auto it = mCacheMap.find(key); it != mCacheMap.end()) {
+            mCaches.erase(it->second.position);
+            mCacheMap.erase(it);
 
             found = true;
         }
-        
-        auto mHistoryIt = mHistoryMap.find(key);
-        if (mHistoryIt != mHistoryMap.end()) {
-            mHistorys.erase(mHistoryIt->second.second);
-            mHistoryMap.erase(mHistoryIt);
+
+        if (auto it = mHistoryMap.find(key); it != mHistoryMap.end()) {
+            mHistorys.erase(it->second.position);
+            mHistoryMap.erase(it);
 
             found = true;
         }
-        
+
         return found;
     }
 
@@ -350,7 +334,7 @@ public:
         mHistorys.clear();
         mHistoryMap.clear();
     }
-    
+
     size_t k() const {
         return mK;
     }
@@ -368,22 +352,5 @@ public:
     std::vector<Key> historys() const {
         std::shared_lock lock(mMutex);
         return std::vector<Key>(mHistorys.begin(), mHistorys.end());
-    }
-
-private:
-    void promote(const Key& key, std::pair<EntryPtr, ListIterator>& entryPair) {
-        if (mCacheCapacity == 0)
-            return;
-
-        if (mCaches.size() >= mCacheCapacity) {
-            Key mLastKey = mCaches.back();
-            mCacheMap.erase(mLastKey);
-            mCaches.pop_back();
-        }
-
-        entryPair.first->mAccessCount = 0;
-        
-        mCaches.push_front(key);
-        mCacheMap[key] = { entryPair.first, mCaches.begin() };
     }
 };

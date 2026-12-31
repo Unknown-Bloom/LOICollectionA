@@ -1,6 +1,8 @@
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
+#include <shared_mutex>
 #include <algorithm>
 
 #include "LOICollectionA/include/ModuleBase.h"
@@ -18,6 +20,7 @@ namespace LOICollection::modules {
     };
 
     struct ModManager::Impl {
+        mutable std::shared_mutex mMutex;
         std::vector<Module> mRegistries;
     };
 
@@ -30,47 +33,48 @@ namespace LOICollection::modules {
     }
 
     void ModManager::registry(std::shared_ptr<ModuleBase> modules, const std::string& name, ModulePriority priority) {
-        Module mModule;
-        mModule.name = name;
-        mModule.priority = priority;
-        mModule.registry = std::move(modules);
+        std::unique_lock lock(this->mImpl->mMutex);
 
-        this->mImpl->mRegistries.emplace_back(std::move(mModule));
+        auto position = std::upper_bound(
+            this->mImpl->mRegistries.begin(),
+            this->mImpl->mRegistries.end(),
+            priority,
+            [](ModulePriority value, const Module& module) -> bool {
+                return value < module.priority;
+            }
+        );
 
-        std::sort(this->mImpl->mRegistries.begin(), this->mImpl->mRegistries.end(), [](const Module& a, const Module& b) -> bool {
-            return a.priority < b.priority;
-        });
+        this->mImpl->mRegistries.insert(position, Module{ name, priority, std::move(modules) });
     }
 
     void ModManager::unregistry(const std::string& name) {
-        auto it = std::find_if(this->mImpl->mRegistries.begin(), this->mImpl->mRegistries.end(), [name](const Module& a) -> bool {
+        std::unique_lock lock(this->mImpl->mMutex);
+
+        auto it = std::find_if(this->mImpl->mRegistries.begin(), this->mImpl->mRegistries.end(), [&name](const Module& a) -> bool {
             return a.name == name;
         });
 
         if (it != this->mImpl->mRegistries.end())
             this->mImpl->mRegistries.erase(it);
-
-        std::sort(this->mImpl->mRegistries.begin(), this->mImpl->mRegistries.end(), [](const Module& a, const Module& b) -> bool {
-            return a.priority < b.priority;
-        });
     }
 
     std::shared_ptr<ModuleBase> ModManager::getModule(const std::string& name) const {
-        auto it = std::find_if(this->mImpl->mRegistries.begin(), this->mImpl->mRegistries.end(), [name](const Module& a) -> bool {
+        std::shared_lock lock(this->mImpl->mMutex);
+
+        auto it = std::find_if(this->mImpl->mRegistries.begin(), this->mImpl->mRegistries.end(), [&name](const Module& a) -> bool {
             return a.name == name;
         });
 
-        if (it == this->mImpl->mRegistries.end())
-            return nullptr;
-
-        return it->registry;
+        return it == this->mImpl->mRegistries.end() ? nullptr : it->registry;
     }
 
     std::vector<std::string> ModManager::mods() const {
+        std::shared_lock lock(this->mImpl->mMutex);
+
         std::vector<std::string> mods;
         mods.reserve(this->mImpl->mRegistries.size());
 
-        for (auto& it : this->mImpl->mRegistries)
+        for (const auto& it : this->mImpl->mRegistries)
             mods.push_back(it.name);
 
         return mods;

@@ -46,10 +46,11 @@ namespace LOICollection::server::Plugins {
 
     struct MenuPlugin::Impl {
         std::atomic<bool> mRegistered{ false };
+        std::atomic<bool> mLoaded{ false };
 
         Config::C_Menu options;
 
-        bool ModuleEnabled = false;
+        std::atomic<bool> ModuleEnabled{ false };
 
         std::shared_ptr<ll::io::Logger> logger;
 
@@ -169,8 +170,13 @@ namespace LOICollection::server::Plugins {
 
     void MenuPlugin::unlistenEvent() {
         ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
-        eventBus.removeListener(this->mImpl->PlayerUseItemEventListener);
-        eventBus.removeListener(this->mImpl->PlayerJoinEventListener);
+        if (this->mImpl->PlayerUseItemEventListener)
+            eventBus.removeListener(this->mImpl->PlayerUseItemEventListener);
+        if (this->mImpl->PlayerJoinEventListener)
+            eventBus.removeListener(this->mImpl->PlayerJoinEventListener);
+
+        this->mImpl->PlayerUseItemEventListener = nullptr;
+        this->mImpl->PlayerJoinEventListener = nullptr;
     }
 
     ll::Expected<MenuActionResult> MenuPlugin::handleAction(Player& player, const MenuItemData& action, [[maybe_unused]] const MenuData& original) {
@@ -200,7 +206,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool MenuPlugin::isValid() {
-        return this->getLogger() != nullptr && this->mImpl->ModuleEnabled;
+        return this->mImpl->mLoaded.load(std::memory_order_acquire);
     }
 
     std::string MenuPlugin::getName() {
@@ -220,6 +226,7 @@ namespace LOICollection::server::Plugins {
         this->mImpl->ModuleEnabled = true;
         this->mImpl->mConfigPath = std::filesystem::path(ServiceProvider::getInstance().getService<std::string>("ConfigPath")->data());
         this->mImpl->mGuiFile = this->mImpl->options.GuiPath;
+        this->mImpl->mLoaded.store(true, std::memory_order_release);
 
         return true;
     }
@@ -228,6 +235,12 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->options.ModuleEnabled)
             return false;
 
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
+            this->unlistenEvent();
+            this->mImpl->mRegistered.store(false, std::memory_order_release);
+        }
+
+        this->mImpl->mLoaded.store(false, std::memory_order_release);
         this->mImpl->logger.reset();
         this->mImpl->options = {};
         this->mImpl->ModuleEnabled = false;
