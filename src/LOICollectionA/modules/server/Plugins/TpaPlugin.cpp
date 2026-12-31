@@ -712,7 +712,10 @@ namespace LOICollection::server::Plugins {
                         if (!named.has_value())
                             return named;
 
-                        return this->mImpl->tpa->set(uuid, TpaCol::invite, false);
+                        return this->mImpl->tpa->set(uuid, TpaCol::invite, false)
+                            .transform([this, uuid]() -> void {
+                                this->mImpl->InviteCache.put(uuid, false);
+                            });
                     }
 
                     return {};
@@ -740,7 +743,12 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::Invalid));
 
-        return this->mImpl->tpa->set(player.getUuid().asString(), TpaCol::invite, invite);
+        std::string uuid = player.getUuid().asString();
+
+        return this->mImpl->tpa->set(uuid, TpaCol::invite, invite)
+            .transform([this, uuid, invite]() -> void {
+                this->mImpl->InviteCache.put(uuid, invite);
+            });
     }
 
     ll::Expected<void> TpaPlugin::addBlacklist(Player& player, Player& target) {

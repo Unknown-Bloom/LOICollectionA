@@ -510,7 +510,10 @@ namespace LOICollection::server::Plugins {
                         if (!named.has_value())
                             return named;
 
-                        return this->mImpl->notice->set(uuid, "close", false);
+                        return this->mImpl->notice->set(uuid, "close", false)
+                            .transform([this, uuid]() -> void {
+                                this->mImpl->CloseCache.put(uuid, false);
+                            });
                     }
 
                     return {};
@@ -576,7 +579,12 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(NoticePluginErrorCode::Invalid));
 
-        return this->mImpl->notice->set(player.getUuid().asString(), "close", enable);
+        std::string uuid = player.getUuid().asString();
+
+        return this->mImpl->notice->set(uuid, "close", enable)
+            .transform([this, uuid, enable]() -> void {
+                this->mImpl->CloseCache.put(uuid, enable);
+            });
     }
 
     ll::Expected<bool> NoticePlugin::has(const std::string& id) {
