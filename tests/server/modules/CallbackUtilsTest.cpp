@@ -1,11 +1,14 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <string>
 
 #include <ll/api/service/Bedrock.h>
 
 #include <mc/world/level/Level.h>
 #include <mc/world/actor/player/Player.h>
+
+#include "common/TestSupport.h"
 
 #include "LOICollectionA/include/CallbackUtils.h"
 
@@ -58,4 +61,47 @@ TEST(CallbackUtilsTest, TranslateString) {
     EXPECT_EQ(CallbackUtils::getInstance().translate("'Test ' + {test_var_one} + ' ' + {test_var_two}", *player), "Test test_value_one test_value_two_test_player");
 
     EXPECT_EQ(CallbackUtils::getInstance().translate("'Hello ' + {player_realname}", *player), "Hello test_player");
+}
+
+TEST(CallbackUtilsTest, ConcurrentRegistrationAndLookupStayConsistent) {
+    auto& utils = CallbackUtils::getInstance();
+
+    utils.registerVariable("conc_shared_var", []() -> std::string {
+        return "shared";
+    });
+
+    std::atomic<int> failures{ 0 };
+
+    test_support::runConcurrently(6, [&](std::size_t thread) {
+        if (thread < 2) {
+            for (int i = 0; i < 200; ++i) {
+                std::string name = "conc_var_" + std::to_string(thread) + "_" + std::to_string(i);
+                utils.registerVariable(name, [i]() -> std::string {
+                    return std::to_string(i);
+                });
+            }
+            return;
+        }
+
+        for (int i = 0; i < 300; ++i) {
+            auto shared = utils.getValueForVariable("conc_shared_var");
+            if (!shared.has_value() || std::get<std::string>(shared.value()) != "shared") {
+                failures.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+
+            if (utils.translate("'V:' + {conc_shared_var}") != "V:shared")
+                failures.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    EXPECT_EQ(failures.load(), 0);
+
+    for (int thread = 0; thread < 2; ++thread) {
+        for (int i = 0; i < 200; ++i) {
+            auto result = utils.getValueForVariable("conc_var_" + std::to_string(thread) + "_" + std::to_string(i));
+            ASSERT_TRUE(result.has_value());
+            EXPECT_EQ(std::get<std::string>(result.value()), std::to_string(i));
+        }
+    }
 }

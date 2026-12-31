@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -9,6 +10,8 @@
 #include <algorithm>
 
 #include <ll/api/Expected.h>
+
+#include "common/TestSupport.h"
 
 #include "LOICollectionA/include/ModManager.h"
 #include "LOICollectionA/include/ModuleBase.h"
@@ -135,4 +138,58 @@ TEST_F(ModManagerTest, UnregistryRemovesExactlyOneModuleAndKeepsOrder) {
 
     ModManager::getInstance().unregistry("ModManagerTestFakeUnknown");
     EXPECT_EQ(ModManager::getInstance().getModule("ModManagerTestFakeHighest"), highest);
+}
+
+TEST_F(ModManagerTest, ConcurrentRegistryQueriesAndUnregistryStayConsistent) {
+    constexpr int kWorkers = 4;
+    constexpr int kModulesPerWorker = 25;
+
+    std::string prefix = "ModManagerTestConc_";
+
+    for (int thread = 0; thread < kWorkers; ++thread)
+        for (int i = 0; i < kModulesPerWorker; ++i)
+            this->mRegistered.push_back(prefix + std::to_string(thread) + "_" + std::to_string(i));
+
+    std::atomic<int> failures{ 0 };
+
+    test_support::runConcurrently(kWorkers * 2, [&](std::size_t thread) {
+        if (thread < kWorkers) {
+            for (int i = 0; i < kModulesPerWorker; ++i) {
+                const std::string name = prefix + std::to_string(thread) + "_" + std::to_string(i);
+                const auto priority = static_cast<ModulePriority>(i % 5);
+                auto module = std::make_shared<ModManagerTestFakeModule>(name, priority);
+
+                ModManager::getInstance().registry(module, name, priority);
+
+                if (ModManager::getInstance().getModule(name) != module)
+                    failures.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+
+        for (int i = 0; i < 500; ++i) {
+            (void)ModManager::getInstance().mods();
+            (void)ModManager::getInstance().getModule(prefix + "0_0");
+        }
+    });
+
+    EXPECT_EQ(failures.load(), 0);
+
+    std::vector<std::string> mods = ModManager::getInstance().mods();
+
+    for (const std::string& name : this->mRegistered)
+        EXPECT_NE(std::find(mods.begin(), mods.end(), name), mods.end());
+
+    test_support::runConcurrently(kWorkers, [&](std::size_t thread) {
+        for (int i = 0; i < kModulesPerWorker; ++i) {
+            const std::string name = prefix + std::to_string(thread) + "_" + std::to_string(i);
+
+            ModManager::getInstance().unregistry(name);
+
+            if (ModManager::getInstance().getModule(name) != nullptr)
+                failures.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    EXPECT_EQ(failures.load(), 0);
 }

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <functional>
 
@@ -24,5 +25,6 @@ public:
 private:
     TimePoint mNow;
 
+    mutable std::mutex mMutex;
     mutable std::vector<std::pair<TimePoint, std::shared_ptr<ll::data::CancellableCallback>>> mPending;
 };

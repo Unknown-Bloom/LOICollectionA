@@ -1,4 +1,5 @@
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <algorithm>
 #include <functional>
@@ -15,28 +16,35 @@ void MockExecutor::execute(std::function<void()> fn) const {
 }
 
 std::shared_ptr<ll::data::CancellableCallback> MockExecutor::executeAfter(std::function<void()> fn, Duration delay) const {
-    auto expire = this->mNow + delay;
     auto cb = std::make_shared<ll::data::CancellableCallback>(std::move(fn));
 
-    this->mPending.emplace_back(expire, cb);
+    {
+        std::lock_guard lock(this->mMutex);
+        this->mPending.emplace_back(this->mNow + delay, cb);
+    }
+
     return cb;
 }
 
 void MockExecutor::advanceTime(Duration delta) {
-    this->mNow += delta;
-
     std::vector<std::shared_ptr<ll::data::CancellableCallback>> ready;
-    this->mPending.erase(
-        std::remove_if(this->mPending.begin(), this->mPending.end(),
-            [&](const auto& item) {
-                if (item.first <= this->mNow) {
-                    ready.push_back(std::move(item.second));
 
-                    return true;
-                }
-                return false;
-            }),
-        this->mPending.end());
+    {
+        std::lock_guard lock(this->mMutex);
+        this->mNow += delta;
+
+        this->mPending.erase(
+            std::remove_if(this->mPending.begin(), this->mPending.end(),
+                [&](auto& item) {
+                    if (item.first <= this->mNow) {
+                        ready.push_back(item.second);
+
+                        return true;
+                    }
+                    return false;
+                }),
+            this->mPending.end());
+    }
 
     for (auto& cb : ready)
         cb->call();

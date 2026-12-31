@@ -1,9 +1,14 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <memory>
 #include <string>
+#include <vector>
 #include <fstream>
 #include <filesystem>
+
+#include "common/TestSupport.h"
 
 #include "LOICollectionA/utils/I18nUtils.h"
 
@@ -105,4 +110,63 @@ TEST_F(I18nUtilsTest, FindTableExposesLocale) {
     EXPECT_EQ(zh->at("greeting"), "你好");
 
     EXPECT_EQ(this->i18n->findTable("fr-FR"), nullptr);
+}
+
+TEST_F(I18nUtilsTest, LocalesListsLoadedLocales) {
+    auto locales = this->i18n->locales();
+
+    ASSERT_EQ(locales.size(), 2u);
+    EXPECT_NE(std::find(locales.begin(), locales.end(), "zh-CN"), locales.end());
+    EXPECT_NE(std::find(locales.begin(), locales.end(), "en-US"), locales.end());
+}
+
+TEST_F(I18nUtilsTest, ConcurrentLookupsAndInsertsStayConsistent) {
+    this->i18n->defaultLocale = "en-US";
+
+    std::atomic<int> failures{ 0 };
+
+    test_support::runConcurrently(8, [&](std::size_t thread) {
+        if (thread == 0) {
+            for (int i = 0; i < 1000; ++i)
+                this->i18n->set("zh-CN", "concurrent_key_" + std::to_string(i), "值");
+            return;
+        }
+
+        for (int i = 0; i < 2000; ++i) {
+            if (this->tr("zh-CN", "greeting") != "你好")
+                failures.fetch_add(1, std::memory_order_relaxed);
+
+            if (this->tr("fr-FR", "greeting") != "Hello")
+                failures.fetch_add(1, std::memory_order_relaxed);
+
+            if (this->i18n->get("en-US", "greeting") != "Hello")
+                failures.fetch_add(1, std::memory_order_relaxed);
+
+            if (!this->i18n->has("zh-CN"))
+                failures.fetch_add(1, std::memory_order_relaxed);
+
+            if (this->i18n->locales().size() < 2)
+                failures.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_EQ(this->i18n->locales().size(), 2u);
+    EXPECT_EQ(this->i18n->get("zh-CN", "concurrent_key_999"), "值");
+}
+
+TEST_F(I18nUtilsTest, BenchmarkTrAndGet) {
+    std::size_t hits = 0;
+
+    test_support::benchmark("I18nUtils.tr", 100'000, [&](std::size_t) {
+        if (this->tr("zh-CN", "greeting") == "你好")
+            ++hits;
+    });
+
+    test_support::benchmark("I18nUtils.get", 100'000, [&](std::size_t) {
+        if (this->i18n->get("zh-CN", "greeting") == "你好")
+            ++hits;
+    });
+
+    EXPECT_EQ(hits, 200'000u);
 }
