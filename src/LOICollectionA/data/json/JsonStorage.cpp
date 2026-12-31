@@ -184,5 +184,5 @@ ll::Expected<void> JsonStorage::save() const {
             return ll::forwardError(written.error());
     }
 
-    return LOICollection::data::sync::jsonhook::onSave(const_cast<JsonStorage*>(this));
+    return LOICollection::data::sync::jsonhook::onSave(const_cast<JsonStorage&>(*this));
 }

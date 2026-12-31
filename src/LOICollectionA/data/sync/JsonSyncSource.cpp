@@ -95,7 +95,7 @@ namespace LOICollection::data::sync {
             std::string val;
         };
 
-        BlockProp intCell(std::int32_t key, std::int64_t value) {
+        BlockProp slotIntCell(std::int32_t key, std::int64_t value) {
             BlockProp cell;
             cell.key = key;
             cell.type = PayloadType::Int;
@@ -103,7 +103,7 @@ namespace LOICollection::data::sync {
             return cell;
         }
 
-        BlockProp textCell(std::int32_t key, std::string value) {
+        BlockProp slotTextCell(std::int32_t key, std::string value) {
             BlockProp cell;
             cell.key = key;
             cell.type = PayloadType::Text;
@@ -1107,8 +1107,8 @@ namespace LOICollection::data::sync {
                         clean.table = parsed->tbl;
                         clean.key = parsed->key;
                         clean.kind = ChangeKind::Upsert;
-                        clean.cells.push_back(intCell(0, parsed->tag));
-                        clean.cells.push_back(textCell(1, parsed->tag <= kTagSetMember ? parsed->val : std::string{}));
+                        clean.cells.push_back(slotIntCell(0, parsed->tag));
+                        clean.cells.push_back(slotTextCell(1, parsed->tag <= kTagSetMember ? parsed->val : std::string{}));
                         cleanRows.push_back(std::move(clean));
                     }
                     valid.push_back(std::move(*parsed));
@@ -1234,8 +1234,8 @@ namespace LOICollection::data::sync {
                             row.kind = ChangeKind::Delete;
                         } else {
                             row.kind = ChangeKind::Upsert;
-                            row.cells.push_back(intCell(0, tag));
-                            row.cells.push_back(textCell(1, tag <= kTagSetMember ? std::move(val) : std::string{}));
+                            row.cells.push_back(slotIntCell(0, tag));
+                            row.cells.push_back(slotTextCell(1, tag <= kTagSetMember ? std::move(val) : std::string{}));
                         }
                         out.push_back(std::move(row));
                     }
@@ -1409,8 +1409,8 @@ namespace LOICollection::data::sync {
                 row.table = tbl;
                 row.key = key;
                 row.kind = ChangeKind::Upsert;
-                row.cells.push_back(intCell(0, tag));
-                row.cells.push_back(textCell(1, tag <= kTagSetMember ? val : std::string{}));
+                row.cells.push_back(slotIntCell(0, tag));
+                row.cells.push_back(slotTextCell(1, tag <= kTagSetMember ? val : std::string{}));
                 return row;
             }
 

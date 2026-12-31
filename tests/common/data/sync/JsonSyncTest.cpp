@@ -215,7 +215,7 @@ TEST(JsonDatasetSyncTest, CdkLocalDiffAndJournalTrim) {
     auto snap = env.source->snapshot(*ds);
     ASSERT_TRUE(snap.has_value());
     bool foundTombstone = false;
-    for (auto const& row : snap->value())
+    for (auto const& row : *snap)
         if (row.kind == ChangeKind::Delete)
             foundTombstone = true;
     EXPECT_TRUE(foundTombstone);
@@ -299,7 +299,7 @@ TEST(JsonDatasetSyncTest, InvalidRowsSkippedWithoutBlockingSeq) {
     mixed.push_back(jsUpsertRow("notice.json", std::string("bad\0key", 7), 0, "1"));
     mixed.push_back(jsUpsertRow("notice.json", "/badtag", 99, "1"));
     mixed.push_back(jsUpsertRow("notice.json", "/badjson", 0, "{not-json"));
-    mixed.push_back(jsUpsertRow("notice.json", "/huge", 0, std::string(2u << 20, 'x')));
+    mixed.push_back(jsUpsertRow("notice.json", "/huge", 0, std::string(static_cast<std::size_t>(2u << 20), 'x')));
     mixed.push_back(jsUpsertRow("notice.json", "/ok", 0, nlohmann::ordered_json(42).dump()));
 
     auto cs1 = jsMakeChangeSet(2, 1, 5000, mixed);
@@ -454,7 +454,7 @@ TEST(JsonDatasetSyncTest, PlayerDataStashClaimAndFallbackMigration) {
     auto snap = env.source->snapshot(*ds);
     ASSERT_TRUE(snap.has_value());
     bool foundCanonicalM = false;
-    for (auto const& row : snap->value()) {
+    for (auto const& row : *snap) {
         if (row.kind == ChangeKind::Upsert && row.table == "playerdata/x-67890/script-l.json")
             foundCanonicalM = true;
     }
