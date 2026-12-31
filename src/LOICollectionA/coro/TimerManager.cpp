@@ -95,7 +95,7 @@ void TimerManager::State::fire(
                 nextExecutor = &this->executor.get();
 
                 it->second.generation = nextGeneration;
-            } else if (!repeat) {
+            } else {
                 this->timers.erase(it);
             }
         }
@@ -250,10 +250,15 @@ void TimerManager::cancelAll() {
 }
 
 void TimerManager::cancelAndWaitAll() {
-    this->cancelAll();
+    for (;;) {
+        this->cancelAll();
 
-    std::unique_lock lock(this->mState->mutex);
-    this->mState->cv.wait(lock, [this]() -> bool { return this->mState->inFlight == 0; });
+        std::unique_lock lock(this->mState->mutex);
+        this->mState->cv.wait(lock, [this]() -> bool { return this->mState->inFlight == 0; });
+
+        if (this->mState->timers.empty())
+            return;
+    }
 }
 
 bool TimerManager::has(const std::string& id) const {

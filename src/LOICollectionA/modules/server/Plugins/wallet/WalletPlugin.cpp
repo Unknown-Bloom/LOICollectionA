@@ -733,7 +733,7 @@ namespace LOICollection::server::Plugins {
         eventBus.removeListener(this->mImpl->WalletTransferEventListener);
         eventBus.removeListener(this->mImpl->RedEnvelopeCompletedEventListener);
 
-        this->mImpl->mTimerManager->cancelAll();
+        this->mImpl->mTimerManager->cancelAndWaitAll();
     }
 
     std::string WalletPlugin::getName() {
@@ -785,6 +785,11 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->options.ModuleEnabled)
             return false;
 
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
+            this->unlistenEvent();
+        else
+            this->mImpl->mTimerManager->cancelAndWaitAll();
+
         this->mImpl->mLedger.reset();
         this->mImpl->mRedEnvelope.reset();
         this->mImpl->mBank.reset();
@@ -795,9 +800,6 @@ namespace LOICollection::server::Plugins {
         this->mImpl->db.reset();
         this->mImpl->logger.reset();
         this->mImpl->options = {};
-
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
-            this->unlistenEvent();
 
         return true;
     }

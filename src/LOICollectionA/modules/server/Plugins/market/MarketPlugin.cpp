@@ -330,7 +330,7 @@ namespace LOICollection::server::Plugins {
         eventBus.removeListener(this->mImpl->PlayerJoinEventListener);
         eventBus.removeListener(this->mImpl->MarketItemSoldEventListener);
 
-        this->mImpl->mTimerManager->cancelAll();
+        this->mImpl->mTimerManager->cancelAndWaitAll();
     }
 
     ll::Expected<bool> MarketPlugin::buyItem(Player& player, const std::string& id) {
@@ -1392,6 +1392,11 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->options.ModuleEnabled)
             return false;
 
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
+            this->unlistenEvent();
+        else
+            this->mImpl->mTimerManager->cancelAndWaitAll();
+
         this->mImpl->mStore.reset();
         this->mImpl->mQuote.reset();
         this->mImpl->mWanted.reset();
@@ -1409,9 +1414,6 @@ namespace LOICollection::server::Plugins {
 
         this->mImpl->mTaxRate.store(0.0, std::memory_order_relaxed);
         this->mImpl->mTaxRateLoaded.store(false, std::memory_order_release);
-
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
-            this->unlistenEvent();
 
         return true;
     }

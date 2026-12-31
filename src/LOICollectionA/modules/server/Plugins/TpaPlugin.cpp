@@ -702,7 +702,7 @@ namespace LOICollection::server::Plugins {
         ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
         eventBus.removeListener(this->mImpl->PlayerJoinEventListener);
 
-        this->mImpl->mTimerManager->cancelAll();
+        this->mImpl->mTimerManager->cancelAndWaitAll();
     }
 
     ll::Expected<void> TpaPlugin::setInvite(Player& player, bool invite) {
@@ -1112,15 +1112,17 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->options.ModuleEnabled)
             return false;
 
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
+            this->unlistenEvent();
+        else
+            this->mImpl->mTimerManager->cancelAndWaitAll();
+
         this->mImpl->db.reset();
         this->mImpl->db2.reset();
         this->mImpl->tpa.reset();
         this->mImpl->blacklist.reset();
         this->mImpl->logger.reset();
         this->mImpl->options = {};
-
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
-            this->unlistenEvent();
 
         return true;
     }

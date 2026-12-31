@@ -1189,7 +1189,7 @@ namespace LOICollection::server::Plugins {
         auto logger = this->getLogger();
         auto token = this->mImpl->mBacktrackToken;
 
-        this->mImpl->mExecutor.execute([log = std::move(log), logger = std::move(logger), query = std::move(query)]() mutable {
+        this->mImpl->mExecutor.execute([log = std::move(log), logger = std::move(logger), query = std::move(query), token = std::move(token)]() mutable {
             auto prepared = BehaviorEventBacktrack::prepare(*log, query, logger);
             if (!prepared.has_value()) {
                 logger->error("BehavorEventPlugin read ordered events failed: {}", prepared.error().message());
