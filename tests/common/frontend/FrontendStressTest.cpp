@@ -23,27 +23,28 @@ using namespace LOICollection::frontend;
 namespace frontend_stress_test {
     sandbox::SandboxBudget largeBudget() {
         sandbox::SandboxBudget budget;
-        budget.maxInstructions  = 100'000'000;
-        budget.maxWallTime      = std::chrono::milliseconds(30'000);
-        budget.maxFrames        = 100'000;
-        budget.maxObjectCount   = 1'000'000;
+        budget.maxInstructions = 100'000'000;
+        budget.maxWallTime = std::chrono::milliseconds(30'000);
+        budget.maxFrames = 100'000;
+        budget.maxObjectCount = 1'000'000;
         budget.maxArrayElements = 1'000'000;
-        budget.maxStringBytes   = 16 << 20;
-        budget.maxTotalBytes    = 256 << 20;
+        budget.maxStringBytes = 16 << 20;
+        budget.maxTotalBytes = 256 << 20;
         return budget;
     }
 
     std::shared_ptr<ir::Chunk> compileProgram(const std::string& source, bool optimize = true) {
         DiagnosticEngine diagnostics;
 
-        Lexer  lexer(source, diagnostics);
+        Lexer lexer(source, diagnostics);
         Parser parser(lexer, diagnostics);
 
         auto ast = parser.parse();
         if (diagnostics.hasErrors() || !ast || ast->getType() != ASTNode::Type::Program)
             return nullptr;
 
-        if (!ComponentExpander::expand(static_cast<ProgramNode&>(*ast), diagnostics) || diagnostics.hasErrors())
+        if (!ComponentExpander::expand(static_cast<ProgramNode&>(*ast), diagnostics)
+            || diagnostics.hasErrors())
             return nullptr;
 
         SemanticAnalyzer analyzer(diagnostics);
@@ -85,11 +86,13 @@ namespace frontend_stress_test {
         return source;
     }
 
-    int generatedResult(int index) { return index % 7 + 3 * index + 10; }
+    int generatedResult(int index) {
+        return index % 7 + 3 * index + 10;
+    }
 
     std::string manyLocalsProgram(int count) {
-        std::string source  = "func many(n: int) -> int {\n";
-        source             += "    let v0 = n;\n";
+        std::string source = "func many(n: int) -> int {\n";
+        source += "    let v0 = n;\n";
 
         for (int i = 1; i < count; ++i)
             source += "    let v" + std::to_string(i) + " = v" + std::to_string(i - 1) + " + 1;\n";
@@ -125,8 +128,8 @@ namespace frontend_stress_test {
 
         for (int i = 0; i < n; ++i) {
             const int middle = 2 * i + 2;
-            const int text   = 1;
-            int       digits = 0;
+            const int text = 1;
+            int digits = 0;
             for (int value = middle; value > 0; value /= 10)
                 ++digits;
             if (middle == 0)
@@ -141,24 +144,29 @@ namespace frontend_stress_test {
 
 TEST(FrontendStressTest, LargeProgramCompilesOptimizesAndRuns) {
     constexpr int kFunctions = 600;
-    auto          chunk      = frontend_stress_test::compileProgram(frontend_stress_test::generatedProgram(kFunctions));
+    auto chunk = frontend_stress_test::compileProgram(frontend_stress_test::generatedProgram(kFunctions));
     ASSERT_NE(chunk, nullptr);
 
     DiagnosticEngine diagnostics;
-    ir::VM           vm(diagnostics);
+    ir::VM vm(diagnostics);
     vm.setBudget(frontend_stress_test::largeBudget());
 
     auto result = vm.run(chunk, {});
     ASSERT_FALSE(diagnostics.hasErrors()) << diagnostics.getErrorMessage();
-    EXPECT_EQ(ir::VM::valueToString(result), std::to_string(frontend_stress_test::generatedResult(kFunctions - 1)));
+    EXPECT_EQ(
+        ir::VM::valueToString(result),
+        std::to_string(frontend_stress_test::generatedResult(kFunctions - 1))
+    );
 }
 
 TEST(FrontendStressTest, ManyLocalsInOneFunctionCompileAndRun) {
-    auto chunk = frontend_stress_test::compileProgram(frontend_stress_test::manyLocalsProgram(200));
+    auto chunk = frontend_stress_test::compileProgram(
+        frontend_stress_test::manyLocalsProgram(200)
+    );
     ASSERT_NE(chunk, nullptr);
 
     DiagnosticEngine diagnostics;
-    ir::VM           vm(diagnostics);
+    ir::VM vm(diagnostics);
     vm.setBudget(frontend_stress_test::largeBudget());
 
     auto result = vm.run(chunk, {});
@@ -167,20 +175,24 @@ TEST(FrontendStressTest, ManyLocalsInOneFunctionCompileAndRun) {
 }
 
 TEST(VMStressTest, InfiniteLoopStopsAtInstructionLimit) {
-    auto chunk = frontend_stress_test::compileProgram("while (true) [ let x = 1 + 1; ]", false);
+    auto chunk = frontend_stress_test::compileProgram(
+        "while (true) [ let x = 1 + 1; ]",
+        false
+    );
     ASSERT_NE(chunk, nullptr);
 
     DiagnosticEngine diagnostics;
-    ir::VM           vm(diagnostics);
+    ir::VM vm(diagnostics);
 
     sandbox::SandboxBudget budget = frontend_stress_test::largeBudget();
-    budget.maxInstructions        = 5'000;
+    budget.maxInstructions = 5'000;
     vm.setBudget(budget);
 
     [[maybe_unused]] auto result = vm.run(chunk, {});
 
     ASSERT_TRUE(diagnostics.hasErrors());
-    EXPECT_NE(diagnostics.getErrorMessage().find("Execution budget exhausted"), std::string::npos) << diagnostics.getErrorMessage();
+    EXPECT_NE(diagnostics.getErrorMessage().find("Execution budget exhausted"), std::string::npos)
+        << diagnostics.getErrorMessage();
 }
 
 TEST(VMStressTest, UnboundedRecursionStopsAtFrameLimit) {
@@ -192,16 +204,17 @@ TEST(VMStressTest, UnboundedRecursionStopsAtFrameLimit) {
     ASSERT_NE(chunk, nullptr);
 
     DiagnosticEngine diagnostics;
-    ir::VM           vm(diagnostics);
+    ir::VM vm(diagnostics);
 
     sandbox::SandboxBudget budget = frontend_stress_test::largeBudget();
-    budget.maxFrames              = 64;
+    budget.maxFrames = 64;
     vm.setBudget(budget);
 
     [[maybe_unused]] auto result = vm.run(chunk, {});
 
     ASSERT_TRUE(diagnostics.hasErrors());
-    EXPECT_NE(diagnostics.getErrorMessage().find("Call stack depth limit exceeded"), std::string::npos) << diagnostics.getErrorMessage();
+    EXPECT_NE(diagnostics.getErrorMessage().find("Call stack depth limit exceeded"), std::string::npos)
+        << diagnostics.getErrorMessage();
 }
 
 TEST(VMStressTest, AllocationChurnCompletesWithinBudget) {
@@ -209,7 +222,7 @@ TEST(VMStressTest, AllocationChurnCompletesWithinBudget) {
     ASSERT_NE(chunk, nullptr);
 
     DiagnosticEngine diagnostics;
-    ir::VM           vm(diagnostics);
+    ir::VM vm(diagnostics);
     vm.setBudget(frontend_stress_test::largeBudget());
 
     auto result = vm.run(chunk, {});
@@ -219,18 +232,20 @@ TEST(VMStressTest, AllocationChurnCompletesWithinBudget) {
 }
 
 TEST(VMStressTest, RepeatedRunsStayDeterministic) {
-    auto chunk = frontend_stress_test::compileProgram("let limit = 150;\n"
-                                                      "func work(n: int) -> int {\n"
-                                                      "    let s = 0;\n"
-                                                      "    let i = 0;\n"
-                                                      "    while (i < n) [ s = s + i * 2 + 1; i = i + 1; ]\n"
-                                                      "    return s;\n"
-                                                      "}\n"
-                                                      "work(limit)\n");
+    auto chunk = frontend_stress_test::compileProgram(
+        "let limit = 150;\n"
+        "func work(n: int) -> int {\n"
+        "    let s = 0;\n"
+        "    let i = 0;\n"
+        "    while (i < n) [ s = s + i * 2 + 1; i = i + 1; ]\n"
+        "    return s;\n"
+        "}\n"
+        "work(limit)\n"
+    );
     ASSERT_NE(chunk, nullptr);
 
     DiagnosticEngine diagnostics;
-    ir::VM           vm(diagnostics);
+    ir::VM vm(diagnostics);
     vm.setBudget(frontend_stress_test::largeBudget());
 
     std::string expected;

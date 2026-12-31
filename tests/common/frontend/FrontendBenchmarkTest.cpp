@@ -32,7 +32,7 @@ namespace frontend_benchmark_test {
     std::shared_ptr<ir::Chunk> compileProgram(const std::string& source, bool optimize = true) {
         DiagnosticEngine diagnostics;
 
-        Lexer  lexer(source, diagnostics);
+        Lexer lexer(source, diagnostics);
         Parser parser(lexer, diagnostics);
 
         auto ast = parser.parse();
@@ -61,19 +61,19 @@ namespace frontend_benchmark_test {
 
     sandbox::SandboxBudget largeBudget() {
         sandbox::SandboxBudget budget;
-        budget.maxInstructions  = 100'000'000;
-        budget.maxWallTime      = std::chrono::milliseconds(30'000);
-        budget.maxFrames        = 100'000;
-        budget.maxObjectCount   = 1'000'000;
+        budget.maxInstructions = 100'000'000;
+        budget.maxWallTime = std::chrono::milliseconds(30'000);
+        budget.maxFrames = 100'000;
+        budget.maxObjectCount = 1'000'000;
         budget.maxArrayElements = 1'000'000;
-        budget.maxStringBytes   = 16 << 20;
-        budget.maxTotalBytes    = 256 << 20;
+        budget.maxStringBytes = 16 << 20;
+        budget.maxTotalBytes = 256 << 20;
         return budget;
     }
 
     std::string runChunk(const std::shared_ptr<ir::Chunk>& chunk) {
         DiagnosticEngine diagnostics;
-        ir::VM           vm(diagnostics);
+        ir::VM vm(diagnostics);
         vm.setBudget(largeBudget());
 
         auto result = vm.run(chunk, {});
@@ -217,7 +217,7 @@ TEST(LexerBenchmarkTest, LexGeneratedProgram) {
 
     test_support::benchmark("Lexer.lexProgram", 20, [&](std::size_t) {
         DiagnosticEngine diagnostics;
-        Lexer            lexer(source, diagnostics);
+        Lexer lexer(source, diagnostics);
 
         for (;;) {
             auto token = lexer.getNextToken();
@@ -237,8 +237,8 @@ TEST(ParserBenchmarkTest, ParseGeneratedProgram) {
 
     test_support::benchmark("Parser.parseProgram", 10, [&](std::size_t) {
         DiagnosticEngine diagnostics;
-        Lexer            lexer(source, diagnostics);
-        Parser           parser(lexer, diagnostics);
+        Lexer lexer(source, diagnostics);
+        Parser parser(lexer, diagnostics);
 
         auto ast = parser.parse();
         if (!diagnostics.hasErrors() && ast)
@@ -280,7 +280,7 @@ TEST(OptimizerBenchmarkTest, OptimizeGeneratedProgram) {
     });
 
     DiagnosticEngine diagnostics;
-    ir::VM           vm(diagnostics);
+    ir::VM vm(diagnostics);
     vm.setBudget(frontend_benchmark_test::largeBudget());
 
     auto result = vm.run(chunks.back(), {});
@@ -296,7 +296,7 @@ TEST(VMBenchmarkTest, ArithmeticLoop) {
     ASSERT_FALSE(expected.rfind("ERROR", 0) == 0) << expected;
 
     DiagnosticEngine diagnostics;
-    ir::VM           vm(diagnostics);
+    ir::VM vm(diagnostics);
     vm.setBudget(frontend_benchmark_test::largeBudget());
 
     std::size_t failures = 0;
@@ -318,7 +318,7 @@ TEST(VMBenchmarkTest, ObjectMethodCalls) {
     ASSERT_FALSE(expected.rfind("ERROR", 0) == 0) << expected;
 
     DiagnosticEngine diagnostics;
-    ir::VM           vm(diagnostics);
+    ir::VM vm(diagnostics);
     vm.setBudget(frontend_benchmark_test::largeBudget());
 
     std::size_t failures = 0;
@@ -340,7 +340,7 @@ TEST(VMBenchmarkTest, ArrayAndStringChurn) {
     ASSERT_FALSE(expected.rfind("ERROR", 0) == 0) << expected;
 
     DiagnosticEngine diagnostics;
-    ir::VM           vm(diagnostics);
+    ir::VM vm(diagnostics);
     vm.setBudget(frontend_benchmark_test::largeBudget());
 
     std::size_t failures = 0;
@@ -362,7 +362,7 @@ TEST(VMBenchmarkTest, RecursiveCalls) {
     ASSERT_EQ(expected, "2584");
 
     DiagnosticEngine diagnostics;
-    ir::VM           vm(diagnostics);
+    ir::VM vm(diagnostics);
     vm.setBudget(frontend_benchmark_test::largeBudget());
 
     std::size_t failures = 0;
@@ -381,7 +381,7 @@ TEST(ChunkSerializerBenchmarkTest, SerializeAndDeserialize) {
     ASSERT_NE(chunk, nullptr);
 
     ir::ChunkSerializer::Header header;
-    header.scriptId       = "benchmark.script";
+    header.scriptId = "benchmark.script";
     header.abiFingerprint = std::string(32, 'A');
 
     auto blob = ir::ChunkSerializer::serialize(*chunk, header);
@@ -406,12 +406,15 @@ TEST(ChunkSerializerBenchmarkTest, SerializeAndDeserialize) {
     ASSERT_TRUE(restored.has_value());
 
     auto restoredChunk = std::make_shared<ir::Chunk>(std::move(*restored));
-    EXPECT_EQ(frontend_benchmark_test::runChunk(restoredChunk), frontend_benchmark_test::runChunk(chunk));
+    EXPECT_EQ(
+        frontend_benchmark_test::runChunk(restoredChunk),
+        frontend_benchmark_test::runChunk(chunk)
+    );
 }
 
 TEST(CycleCollectorBenchmarkTest, CollectCyclicGraphs) {
     constexpr std::size_t kCollectors = 40;
-    constexpr std::size_t kPairs      = 64;
+    constexpr std::size_t kPairs = 64;
 
     std::vector<std::unique_ptr<ir::CycleCollector>> collectors;
     collectors.reserve(kCollectors);
@@ -420,7 +423,7 @@ TEST(CycleCollectorBenchmarkTest, CollectCyclicGraphs) {
         auto collector = std::make_unique<ir::CycleCollector>();
 
         for (std::size_t i = 0; i < kPairs; ++i) {
-            auto first  = std::make_shared<Object>();
+            auto first = std::make_shared<Object>();
             auto second = std::make_shared<Object>();
 
             first->addField("next", second);
@@ -436,13 +439,16 @@ TEST(CycleCollectorBenchmarkTest, CollectCyclicGraphs) {
 
     std::size_t reclaimed = 0;
 
-    test_support::benchmark("CycleCollector.collectPairs", kCollectors, [&](std::size_t i) { reclaimed += collectors[i]->collect(); });
+    test_support::benchmark("CycleCollector.collectPairs", kCollectors, [&](std::size_t i) {
+        reclaimed += collectors[i]->collect();
+    });
 
     EXPECT_EQ(reclaimed, kCollectors * kPairs * 2);
 }
 
 TEST(ScriptStorageBenchmarkTest, GetSetAndHas) {
-    const std::filesystem::path root = std::filesystem::temp_directory_path() / "loicollectiona-benchmark-script-storage";
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / "loicollectiona-benchmark-script-storage";
     std::filesystem::remove_all(root);
 
     {

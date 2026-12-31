@@ -26,15 +26,13 @@ using storage_test_support::payloadText;
 using storage_test_support::tempDb;
 
 namespace storage_stress_test {
-    enum class StressCol {
-        name,
-        level,
-        muted
-    };
+    enum class StressCol { name, level, muted };
 
     using StressTable = LOICollection::data::TypedTable<StressCol, 1>;
 
-    bool isSeedPayload(std::string const& text) { return text.rfind("seed-", 0) == 0; }
+    bool isSeedPayload(std::string const& text) {
+        return text.rfind("seed-", 0) == 0;
+    }
 
     bool isWriterPayload(std::string const& text, std::size_t threads) {
         for (std::size_t thread = 0; thread < threads; ++thread)
@@ -49,7 +47,9 @@ namespace LOICollection::data {
     template <>
     struct TypedIndexPolicy<storage_stress_test::StressCol> {
         static constexpr auto kIndexed =
-            makeIndexed<storage_stress_test::StressCol, storage_stress_test::StressCol::muted, storage_stress_test::StressCol::level>();
+            makeIndexed<storage_stress_test::StressCol,
+                        storage_stress_test::StressCol::muted,
+                        storage_stress_test::StressCol::level>();
     };
 }
 
@@ -90,7 +90,7 @@ TEST(ConnectionPoolStressTest, WriteLockNeverAdmitsTwoHolders) {
         auto pool = ConnectionPool::create(path.string(), 2);
         ASSERT_TRUE(pool.has_value()) << pool.error().message();
 
-        std::atomic<int> holders  = 0;
+        std::atomic<int> holders = 0;
         std::atomic<int> overlaps = 0;
         std::atomic<int> failures = 0;
         std::atomic<int> acquired = 0;
@@ -149,7 +149,8 @@ TEST(ConnectionPoolStressTest, ExhaustedPoolTimesOutAndRecovers) {
 
             auto& err = conn.error();
             timedOut.store(
-                err.isA<ll::ErrorCodeError>() && err.as<ll::ErrorCodeError>().ec == BlockError::makeErrorCode(BlockError::BlockErrorCode::PoolTimeout),
+                err.isA<ll::ErrorCodeError>()
+                    && err.as<ll::ErrorCodeError>().ec == BlockError::makeErrorCode(BlockError::BlockErrorCode::PoolTimeout),
                 std::memory_order_relaxed
             );
         });
@@ -182,22 +183,22 @@ protected:
         dropDb(this->path);
     }
 
-    std::filesystem::path            path;
+    std::filesystem::path path;
     std::shared_ptr<BlockRepository> repository;
 };
 
 TEST_F(BlockStoreStressTest, ConcurrentMixedWorkloadStaysConsistent) {
     auto& store = this->repository->store();
 
-    constexpr int            kBlocks = 48;
-    std::vector<BlockId>     ids;
+    constexpr int kBlocks = 48;
+    std::vector<BlockId> ids;
     std::vector<std::string> seeds;
     ids.reserve(kBlocks);
     seeds.reserve(kBlocks);
 
     for (int i = 0; i < kBlocks; ++i) {
         auto seed = "seed-" + std::to_string(i);
-        auto id   = store.createBlock(0, 2, "mix-" + std::to_string(i), seed);
+        auto id = store.createBlock(0, 2, "mix-" + std::to_string(i), seed);
         ASSERT_TRUE(id.has_value()) << id.error().message();
 
         ASSERT_TRUE(store.setProp(*id, 3, static_cast<std::int64_t>(i)).has_value());
@@ -233,7 +234,8 @@ TEST_F(BlockStoreStressTest, ConcurrentMixedWorkloadStaysConsistent) {
                         }
 
                         auto text = payloadText(record->payload);
-                        if (!storage_stress_test::isSeedPayload(text) && !storage_stress_test::isWriterPayload(text, 4))
+                        if (!storage_stress_test::isSeedPayload(text)
+                            && !storage_stress_test::isWriterPayload(text, 4))
                             failures.fetch_add(1, std::memory_order_relaxed);
                         break;
                     }
@@ -244,8 +246,8 @@ TEST_F(BlockStoreStressTest, ConcurrentMixedWorkloadStaysConsistent) {
         }
 
         for (int i = 0; i < 300; ++i) {
-            const BlockId id     = ids[(thread * 13 + i * 5) % kBlocks];
-            auto          record = store.load(id);
+            const BlockId id = ids[(thread * 13 + i * 5) % kBlocks];
+            auto record = store.load(id);
 
             if (!record) {
                 failures.fetch_add(1, std::memory_order_relaxed);
@@ -253,7 +255,8 @@ TEST_F(BlockStoreStressTest, ConcurrentMixedWorkloadStaysConsistent) {
             }
 
             auto text = payloadText(record->payload);
-            if (!storage_stress_test::isSeedPayload(text) && !storage_stress_test::isWriterPayload(text, 4))
+            if (!storage_stress_test::isSeedPayload(text)
+                && !storage_stress_test::isWriterPayload(text, 4))
                 failures.fetch_add(1, std::memory_order_relaxed);
 
             if (i % 10 == 0) {
@@ -286,15 +289,15 @@ TEST_F(BlockStoreStressTest, ConcurrentMixedWorkloadStaysConsistent) {
 TEST_F(BlockStoreStressTest, ConcurrentInvalidationChurnKeepsCachedReadsCorrect) {
     auto& store = this->repository->store();
 
-    constexpr int            kBlocks = 32;
-    std::vector<BlockId>     ids;
+    constexpr int kBlocks = 32;
+    std::vector<BlockId> ids;
     std::vector<std::string> names;
     ids.reserve(kBlocks);
     names.reserve(kBlocks);
 
     for (int i = 0; i < kBlocks; ++i) {
         auto name = "inv-" + std::to_string(i);
-        auto id   = store.createBlock(0, 6, name, "seed-" + std::to_string(i));
+        auto id = store.createBlock(0, 6, name, "seed-" + std::to_string(i));
         ASSERT_TRUE(id.has_value()) << id.error().message();
 
         ids.push_back(*id);
@@ -332,8 +335,8 @@ TEST_F(BlockStoreStressTest, ConcurrentInvalidationChurnKeepsCachedReadsCorrect)
         }
 
         for (int i = 0; i < 400; ++i) {
-            const std::size_t index  = (thread * 11 + i) % kBlocks;
-            auto              record = store.load(ids[index]);
+            const std::size_t index = (thread * 11 + i) % kBlocks;
+            auto record = store.load(ids[index]);
 
             if (!record) {
                 failures.fetch_add(1, std::memory_order_relaxed);
@@ -341,7 +344,8 @@ TEST_F(BlockStoreStressTest, ConcurrentInvalidationChurnKeepsCachedReadsCorrect)
             }
 
             auto text = payloadText(record->payload);
-            if (!storage_stress_test::isSeedPayload(text) && !storage_stress_test::isWriterPayload(text, 6))
+            if (!storage_stress_test::isSeedPayload(text)
+                && !storage_stress_test::isWriterPayload(text, 6))
                 failures.fetch_add(1, std::memory_order_relaxed);
 
             if (i % 20 == 0) {
@@ -364,7 +368,7 @@ TEST_F(BlockStoreStressTest, ConcurrentWriteBatchesSerializeWithoutLoss) {
 
     constexpr int kThreads = 4;
     constexpr int kBatches = 10;
-    constexpr int kRows    = 20;
+    constexpr int kRows = 20;
 
     std::atomic<int> failures = 0;
 
@@ -377,7 +381,12 @@ TEST_F(BlockStoreStressTest, ConcurrentWriteBatchesSerializeWithoutLoss) {
             }
 
             for (int row = 0; row < kRows; ++row) {
-                auto id = (*batch)->append(0, 7, "stress-wb-" + std::to_string(thread) + "-" + std::to_string(batchIndex) + "-" + std::to_string(row), "p");
+                auto id = (*batch)->append(
+                    0, 7,
+                    "stress-wb-" + std::to_string(thread) + "-"
+                        + std::to_string(batchIndex) + "-" + std::to_string(row),
+                    "p"
+                );
 
                 if (!id)
                     failures.fetch_add(1, std::memory_order_relaxed);
@@ -399,7 +408,8 @@ TEST_F(BlockStoreStressTest, ConcurrentWriteBatchesSerializeWithoutLoss) {
     for (std::size_t thread = 0; thread < kThreads; ++thread) {
         for (int batchIndex = 0; batchIndex < kBatches; ++batchIndex) {
             for (int row = 0; row < kRows; ++row) {
-                auto name   = "stress-wb-" + std::to_string(thread) + "-" + std::to_string(batchIndex) + "-" + std::to_string(row);
+                auto name = "stress-wb-" + std::to_string(thread) + "-"
+                    + std::to_string(batchIndex) + "-" + std::to_string(row);
                 auto record = store.load(0, name);
                 if (!record) {
                     failures.fetch_add(1, std::memory_order_relaxed);
@@ -416,7 +426,8 @@ TEST_F(BlockStoreStressTest, ConcurrentWriteBatchesSerializeWithoutLoss) {
 }
 
 TEST(JsonStorageStressTest, ConcurrentReadsWritesAndSavesStayValid) {
-    const std::filesystem::path root = std::filesystem::temp_directory_path() / "loicollectiona-stress-json";
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / "loicollectiona-stress-json";
     std::filesystem::remove_all(root);
 
     {
@@ -429,7 +440,8 @@ TEST(JsonStorageStressTest, ConcurrentReadsWritesAndSavesStayValid) {
         test_support::runConcurrently(8, [&](std::size_t thread) {
             if (thread % 2 == 0) {
                 for (int i = 0; i < 200; ++i) {
-                    const std::string key = "t" + std::to_string(thread) + "_" + std::to_string(i % 32);
+                    const std::string key =
+                        "t" + std::to_string(thread) + "_" + std::to_string(i % 32);
 
                     storage.set(key, i);
                     storage.set("shared", i);
@@ -486,7 +498,7 @@ TEST(TypedTableStressTest, ConcurrentCellWritesAndQueriesKeepRowsVisible) {
         ASSERT_TRUE(opened.has_value()) << opened.error().message();
         auto& table = *opened;
 
-        constexpr int            kRows = 64;
+        constexpr int kRows = 64;
         std::vector<std::string> rows;
         rows.reserve(kRows);
 
@@ -513,10 +525,7 @@ TEST(TypedTableStressTest, ConcurrentCellWritesAndQueriesKeepRowsVisible) {
 
             for (int i = 0; i < 80; ++i) {
                 auto found = table.find(
-                    FindMode::And,
-                    {
-                        { StressTable::Key{ StressCol::muted }, "1" }
-                }
+                    FindMode::And, { { StressTable::Key{ StressCol::muted }, "1" } }
                 );
                 if (!found || found->size() != kRows)
                     failures.fetch_add(1, std::memory_order_relaxed);

@@ -27,7 +27,8 @@ namespace scheduler_stress_test {
         static const std::string directory = [] {
             std::vector<std::filesystem::path> candidates;
 
-            const std::filesystem::path modDir = LOICollection::A::getInstance().getSelf().getModDir();
+            const std::filesystem::path modDir =
+                LOICollection::A::getInstance().getSelf().getModDir();
             if (!modDir.empty()) {
                 candidates.push_back(modDir / "std");
                 candidates.push_back(modDir / "assets" / "common" / "std");
@@ -36,11 +37,11 @@ namespace scheduler_stress_test {
             candidates.push_back(std::filesystem::path(LOICOLLECTION_A_STD_DIR));
 #endif
             for (const char* candidate : {
-                     "assets/common/std",
-                     "../assets/common/std",
-                     "../../assets/common/std",
-                     "../../../assets/common/std",
-                 }) {
+                "assets/common/std",
+                "../assets/common/std",
+                "../../assets/common/std",
+                "../../../assets/common/std",
+            }) {
                 candidates.push_back(std::filesystem::path(candidate));
             }
 
@@ -78,7 +79,7 @@ namespace scheduler_stress_test {
         };
 
         DiagnosticEngine diagnostics;
-        auto             loaded = ScriptLoader::load("/main.lcui", "/", reader, diagnostics);
+        auto loaded = ScriptLoader::load("/main.lcui", "/", reader, diagnostics);
         if (!loaded)
             throw std::runtime_error(diagnostics.getErrorMessage());
 
@@ -88,7 +89,7 @@ namespace scheduler_stress_test {
             throw std::runtime_error(diagnostics.getErrorMessage());
 
         ir::Compiler compiler(diagnostics);
-        auto         chunk = std::make_shared<ir::Chunk>(compiler.compile(*loaded->program));
+        auto chunk = std::make_shared<ir::Chunk>(compiler.compile(*loaded->program));
         if (diagnostics.hasErrors())
             throw std::runtime_error(diagnostics.getErrorMessage());
 
@@ -96,7 +97,7 @@ namespace scheduler_stress_test {
         optimizer.optimize(*chunk);
 
         ir::VM vm(diagnostics);
-        auto   result = vm.run(chunk, {});
+        auto result = vm.run(chunk, {});
         if (diagnostics.hasErrors())
             throw std::runtime_error(diagnostics.getErrorMessage());
 
@@ -106,7 +107,9 @@ namespace scheduler_stress_test {
 
 class SchedulerStressTest : public testing::Test {
 protected:
-    void SetUp() override { ProcScheduler::getInstance().reset(); }
+    void SetUp() override {
+        ProcScheduler::getInstance().reset();
+    }
 
     void TearDown() override {
         auto& scheduler = ProcScheduler::getInstance();
@@ -116,65 +119,73 @@ protected:
 };
 
 TEST_F(SchedulerStressTest, ManyTasksWithMailboxTrafficComplete) {
-    const std::string result = scheduler_stress_test::evalProc("import \"/proc.lcui\";"
-                                                               "let i = 0;"
-                                                               "let last = 0;"
-                                                               "while (i < 200) ["
-                                                               "  last = spawn(func() {"
-                                                               "    let sum = 0;"
-                                                               "    let k = 0;"
-                                                               "    while (k < 3) [ sum = sum + recv(); k = k + 1; ]"
-                                                               "    return sum;"
-                                                               "  });"
-                                                               "  let j = 0;"
-                                                               "  while (j < 3) [ send(last, i + j); j = j + 1; ]"
-                                                               "  i = i + 1;"
-                                                               "]"
-                                                               "join(last)");
+    const std::string result = scheduler_stress_test::evalProc(
+        "import \"/proc.lcui\";"
+        "let i = 0;"
+        "let last = 0;"
+        "while (i < 200) ["
+        "  last = spawn(func() {"
+        "    let sum = 0;"
+        "    let k = 0;"
+        "    while (k < 3) [ sum = sum + recv(); k = k + 1; ]"
+        "    return sum;"
+        "  });"
+        "  let j = 0;"
+        "  while (j < 3) [ send(last, i + j); j = j + 1; ]"
+        "  i = i + 1;"
+        "]"
+        "join(last)"
+    );
 
     EXPECT_EQ(result, "600");
     EXPECT_EQ(ProcScheduler::getInstance().taskCount(), 200u);
 }
 
 TEST_F(SchedulerStressTest, SmallSliceCompletesLongTask) {
-    auto& scheduler          = ProcScheduler::getInstance();
-    auto  config             = scheduler.config();
+    auto& scheduler = ProcScheduler::getInstance();
+    auto config = scheduler.config();
     config.sliceInstructions = 16;
     scheduler.setConfig(config);
 
-    const std::string result = scheduler_stress_test::evalProc("import \"/proc.lcui\";"
-                                                               "let worker = spawn(func() {"
-                                                               "  let s = 0;"
-                                                               "  let i = 0;"
-                                                               "  while (i < 2000) [ s = s + i; i = i + 1; ]"
-                                                               "  return s;"
-                                                               "});"
-                                                               "join(worker)");
+    const std::string result = scheduler_stress_test::evalProc(
+        "import \"/proc.lcui\";"
+        "let worker = spawn(func() {"
+        "  let s = 0;"
+        "  let i = 0;"
+        "  while (i < 2000) [ s = s + i; i = i + 1; ]"
+        "  return s;"
+        "});"
+        "join(worker)"
+    );
 
     EXPECT_EQ(result, "1999000");
     EXPECT_TRUE(scheduler.isDone(1));
 }
 
 TEST_F(SchedulerStressTest, CancelStormLeavesSchedulerUsable) {
-    const std::string cancelled = scheduler_stress_test::evalProc("import \"/proc.lcui\";"
-                                                                  "let i = 0;"
-                                                                  "let last = 0;"
-                                                                  "while (i < 100) ["
-                                                                  "  last = spawn(func() { while (true) [ yield(); ] return 0; });"
-                                                                  "  i = i + 1;"
-                                                                  "]"
-                                                                  "i = 1;"
-                                                                  "while (i <= 100) [ cancel(i); i = i + 1; ]"
-                                                                  "join(last)");
+    const std::string cancelled = scheduler_stress_test::evalProc(
+        "import \"/proc.lcui\";"
+        "let i = 0;"
+        "let last = 0;"
+        "while (i < 100) ["
+        "  last = spawn(func() { while (true) [ yield(); ] return 0; });"
+        "  i = i + 1;"
+        "]"
+        "i = 1;"
+        "while (i <= 100) [ cancel(i); i = i + 1; ]"
+        "join(last)"
+    );
 
     EXPECT_EQ(cancelled, "task cancelled");
     EXPECT_EQ(ProcScheduler::getInstance().taskCount(), 100u);
 
     ProcScheduler::getInstance().reset();
 
-    const std::string recovered = scheduler_stress_test::evalProc("import \"/proc.lcui\";"
-                                                                  "let id = spawn(func() { return 7; });"
-                                                                  "join(id)");
+    const std::string recovered = scheduler_stress_test::evalProc(
+        "import \"/proc.lcui\";"
+        "let id = spawn(func() { return 7; });"
+        "join(id)"
+    );
 
     EXPECT_EQ(recovered, "7");
     EXPECT_TRUE(ProcScheduler::getInstance().isDone(1));

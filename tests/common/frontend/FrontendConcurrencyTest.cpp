@@ -41,8 +41,7 @@ namespace frontend_concurrency_test {
                "    ]\n"
                "    return s;\n"
                "}\n"
-               "compute("
-             + std::to_string(n) + ")\n";
+               "compute(" + std::to_string(n) + ")\n";
     }
 
     std::string classUsageProgram(int n) {
@@ -63,20 +62,20 @@ namespace frontend_concurrency_test {
                "    ]\n"
                "    return total;\n"
                "}\n"
-               "run("
-             + std::to_string(n) + ")\n";
+               "run(" + std::to_string(n) + ")\n";
     }
 
     std::string execute(const std::string& source) {
         DiagnosticEngine diagnostics;
 
-        Lexer  lexer(source, diagnostics);
+        Lexer lexer(source, diagnostics);
         Parser parser(lexer, diagnostics);
-        auto   ast = parser.parse();
+        auto ast = parser.parse();
         if (diagnostics.hasErrors() || !ast || ast->getType() != ASTNode::Type::Program)
             return "COMPILE ERROR: " + diagnostics.getErrorMessage();
 
-        if (!ComponentExpander::expand(static_cast<ProgramNode&>(*ast), diagnostics) || diagnostics.hasErrors())
+        if (!ComponentExpander::expand(static_cast<ProgramNode&>(*ast), diagnostics)
+            || diagnostics.hasErrors())
             return "COMPILE ERROR: " + diagnostics.getErrorMessage();
 
         SemanticAnalyzer analyzer(diagnostics);
@@ -92,7 +91,7 @@ namespace frontend_concurrency_test {
         optimizer.optimize(*chunk);
 
         ir::VM vm(diagnostics);
-        auto   result = vm.run(chunk, {});
+        auto result = vm.run(chunk, {});
         if (diagnostics.hasErrors())
             return "RUNTIME ERROR: " + diagnostics.getErrorMessage();
 
@@ -104,9 +103,9 @@ TEST(ScriptVMRegistryConcurrencyTest, ConcurrentLookupCreatesOneInstancePerOwner
     auto& registry = runtime::ScriptVMRegistry::getInstance();
     registry.releaseAll();
 
-    constexpr std::size_t           kThreads = 8;
+    constexpr std::size_t kThreads = 8;
     std::vector<runtime::ScriptVM*> seen(kThreads, nullptr);
-    std::atomic<int>                failures = 0;
+    std::atomic<int> failures = 0;
 
     test_support::runConcurrently(kThreads, [&](std::size_t thread) {
         for (int i = 0; i < 100; ++i) {
@@ -146,7 +145,7 @@ TEST(ScriptVMRegistryConcurrencyTest, ConcurrentReleaseAndLookupStayConsistent) 
 
     test_support::runConcurrently(8, [&](std::size_t thread) {
         const std::string scriptId = "conc.script." + std::to_string(thread % 3);
-        const std::string ownerId  = "conc.owner." + std::to_string(thread % 4);
+        const std::string ownerId = "conc.owner." + std::to_string(thread % 4);
 
         for (int i = 0; i < 400; ++i) {
             if (thread == 5) {
@@ -185,9 +184,9 @@ TEST(ScriptHeapRegistryConcurrencyTest, ConcurrentLookupSharesOneHeapPerScript) 
     auto& registry = runtime::ScriptHeapRegistry::getInstance();
     registry.releaseAll();
 
-    constexpr std::size_t                            kThreads = 8;
+    constexpr std::size_t kThreads = 8;
     std::vector<std::shared_ptr<ir::CycleCollector>> seen(kThreads);
-    std::atomic<int>                                 failures = 0;
+    std::atomic<int> failures = 0;
 
     test_support::runConcurrently(kThreads, [&](std::size_t thread) {
         for (int i = 0; i < 100; ++i) {
@@ -236,12 +235,12 @@ TEST(ScriptHeapRegistryConcurrencyTest, SharedHeapTracksFromMultipleThreads) {
     auto heap = registry.forScript("conc.track");
     ASSERT_NE(heap, nullptr);
 
-    constexpr std::size_t kThreads        = 4;
-    constexpr int         kPairsPerThread = 100;
+    constexpr std::size_t kThreads = 4;
+    constexpr int kPairsPerThread = 100;
 
     test_support::runConcurrently(kThreads, [&](std::size_t) {
         for (int i = 0; i < kPairsPerThread; ++i) {
-            auto first  = std::make_shared<Object>();
+            auto first = std::make_shared<Object>();
             auto second = std::make_shared<Object>();
 
             first->addField("next", second);
@@ -265,10 +264,10 @@ TEST(ChunkCacheRegistryConcurrencyTest, ConcurrentLookupAndReleaseStaySafe) {
     auto& registry = ir::ChunkCacheRegistry::getInstance();
     registry.releaseAll();
 
-    constexpr std::size_t                        kThreads = 8;
-    auto                                         shared   = std::make_shared<ir::Chunk>();
+    constexpr std::size_t kThreads = 8;
+    auto shared = std::make_shared<ir::Chunk>();
     std::vector<std::shared_ptr<ir::ChunkCache>> seen(kThreads);
-    std::atomic<int>                             failures = 0;
+    std::atomic<int> failures = 0;
 
     test_support::runConcurrently(kThreads, [&](std::size_t thread) {
         for (int i = 0; i < 100; ++i) {
@@ -309,12 +308,13 @@ TEST(ChunkCacheRegistryConcurrencyTest, ConcurrentLookupAndReleaseStaySafe) {
 }
 
 TEST(ScriptStorageConcurrencyTest, ConcurrentReadsWritesAndReloadsStayValid) {
-    const std::filesystem::path root = std::filesystem::temp_directory_path() / "loicollectiona-concurrency-script-storage";
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / "loicollectiona-concurrency-script-storage";
     std::filesystem::remove_all(root);
 
     {
         storage::ScriptStorage storage(root);
-        std::atomic<int>       failures = 0;
+        std::atomic<int> failures = 0;
 
         test_support::runConcurrently(8, [&](std::size_t thread) {
             const std::string scriptId = "script" + std::to_string(thread % 4);
@@ -359,8 +359,8 @@ TEST(ScriptStorageConcurrencyTest, ConcurrentReadsWritesAndReloadsStayValid) {
             const std::string playerId = "player" + std::to_string(thread % 3);
 
             for (int i = 0; i < 4; ++i) {
-                const std::string key   = "key" + std::to_string(thread) + "_" + std::to_string(i);
-                auto              value = storage.get(scriptId, key);
+                const std::string key = "key" + std::to_string(thread) + "_" + std::to_string(i);
+                auto value = storage.get(scriptId, key);
                 ASSERT_TRUE(value.has_value());
                 EXPECT_TRUE(std::holds_alternative<int>(*value));
 
@@ -397,16 +397,18 @@ TEST(ScriptStorageConcurrencyTest, ConcurrentReadsWritesAndReloadsStayValid) {
 
 TEST(FrontendConcurrencyTest, ParallelPipelinesStayIsolated) {
     constexpr std::size_t kThreads = 6;
-    constexpr int         kRounds  = 15;
+    constexpr int kRounds = 15;
 
     std::atomic<int> failures = 0;
 
     test_support::runConcurrently(kThreads, [&](std::size_t thread) {
         for (int round = 0; round < kRounds; ++round) {
-            const int n        = static_cast<int>(thread) + 10 + (round % 3);
+            const int n = static_cast<int>(thread) + 10 + (round % 3);
             const int expected = n * (n - 1) / 2;
 
-            const std::string actual = frontend_concurrency_test::execute(frontend_concurrency_test::expectedSumProgram(n));
+            const std::string actual = frontend_concurrency_test::execute(
+                frontend_concurrency_test::expectedSumProgram(n)
+            );
 
             if (actual != std::to_string(expected))
                 failures.fetch_add(1, std::memory_order_relaxed);
@@ -418,16 +420,18 @@ TEST(FrontendConcurrencyTest, ParallelPipelinesStayIsolated) {
 
 TEST(FrontendConcurrencyTest, ParallelNativeCallbackUsageStaysConsistent) {
     constexpr std::size_t kThreads = 6;
-    constexpr int         kRounds  = 10;
+    constexpr int kRounds = 10;
 
     std::atomic<int> failures = 0;
 
     test_support::runConcurrently(kThreads, [&](std::size_t thread) {
         for (int round = 0; round < kRounds; ++round) {
-            const int n        = 8 + static_cast<int>(thread) + round;
+            const int n = 8 + static_cast<int>(thread) + round;
             const int expected = n * (n + 1) / 2 + 2 * n;
 
-            const std::string actual = frontend_concurrency_test::execute(frontend_concurrency_test::classUsageProgram(n));
+            const std::string actual = frontend_concurrency_test::execute(
+                frontend_concurrency_test::classUsageProgram(n)
+            );
 
             if (actual != std::to_string(expected))
                 failures.fetch_add(1, std::memory_order_relaxed);

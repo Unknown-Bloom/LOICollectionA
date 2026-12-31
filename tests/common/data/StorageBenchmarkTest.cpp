@@ -21,16 +21,13 @@ using storage_test_support::dropDb;
 using storage_test_support::tempDb;
 
 namespace storage_benchmark_test {
-    enum class BenchCol {
-        name,
-        level,
-        muted
-    };
+    enum class BenchCol { name, level, muted };
 
     using BenchTable = LOICollection::data::TypedTable<BenchCol, 1>;
 
     std::string storagePathTag(std::string_view tag) {
-        auto base = std::filesystem::temp_directory_path() / ("loicollectiona-benchmark-" + std::string(tag));
+        auto base = std::filesystem::temp_directory_path()
+            / ("loicollectiona-benchmark-" + std::string(tag));
         std::filesystem::remove_all(base);
         return base.string();
     }
@@ -40,7 +37,9 @@ namespace LOICollection::data {
     template <>
     struct TypedIndexPolicy<storage_benchmark_test::BenchCol> {
         static constexpr auto kIndexed =
-            makeIndexed<storage_benchmark_test::BenchCol, storage_benchmark_test::BenchCol::muted, storage_benchmark_test::BenchCol::level>();
+            makeIndexed<storage_benchmark_test::BenchCol,
+                        storage_benchmark_test::BenchCol::muted,
+                        storage_benchmark_test::BenchCol::level>();
     };
 }
 
@@ -61,7 +60,9 @@ TEST(JsonStorageBenchmarkTest, SetGetHasAndKeys) {
 
     std::size_t hits = 0;
 
-    test_support::benchmark("JsonStorage.set", 20'000, [&](std::size_t i) { storage.set("counter", static_cast<int>(i)); });
+    test_support::benchmark("JsonStorage.set", 20'000, [&](std::size_t i) {
+        storage.set("counter", static_cast<int>(i));
+    });
 
     test_support::benchmark("JsonStorage.get", 20'000, [&](std::size_t) {
         auto value = storage.get<int>("counter");
@@ -180,7 +181,7 @@ protected:
         dropDb(this->path);
     }
 
-    std::filesystem::path            path;
+    std::filesystem::path path;
     std::shared_ptr<BlockRepository> repository;
 };
 
@@ -201,14 +202,14 @@ TEST_F(BlockStoreBenchmarkTest, CreateBlock) {
 TEST_F(BlockStoreBenchmarkTest, LoadCachedAndAfterInvalidate) {
     auto& store = this->repository->store();
 
-    std::vector<BlockId>     ids;
+    std::vector<BlockId> ids;
     std::vector<std::string> names;
     ids.reserve(64);
     names.reserve(64);
 
     for (int i = 0; i < 64; ++i) {
         auto name = "bench-load-" + std::to_string(i);
-        auto id   = store.createBlock(0, 2, name, "payload-" + std::to_string(i));
+        auto id = store.createBlock(0, 2, name, "payload-" + std::to_string(i));
         ASSERT_TRUE(id.has_value()) << id.error().message();
         ids.push_back(*id);
         names.push_back(std::move(name));
@@ -220,8 +221,8 @@ TEST_F(BlockStoreBenchmarkTest, LoadCachedAndAfterInvalidate) {
     std::size_t failures = 0;
 
     test_support::benchmark("BlockStore.loadCached", 10'000, [&](std::size_t i) {
-        const std::size_t index  = i % ids.size();
-        auto              record = store.load(ids[index]);
+        const std::size_t index = i % ids.size();
+        auto record = store.load(ids[index]);
         if (!record || record->name != names[index])
             ++failures;
     });
@@ -315,7 +316,11 @@ TEST(WriteBatchBenchmarkTest, AppendAndCommit) {
             }
 
             for (int i = 0; i < 100; ++i) {
-                auto id = (*batch)->append(0, 5, "bench-batch-" + std::to_string(batchIndex) + "-" + std::to_string(i), "p");
+                auto id = (*batch)->append(
+                    0, 5,
+                    "bench-batch-" + std::to_string(batchIndex) + "-" + std::to_string(i),
+                    "p"
+                );
                 if (!id)
                     ++failures;
             }
@@ -375,12 +380,7 @@ TEST(TypedTableBenchmarkTest, SetGetFindAndList) {
         });
 
         test_support::benchmark("TypedTable.find", 100, [&](std::size_t) {
-            auto rows = table.find(
-                FindMode::And,
-                {
-                    { BenchTable::Key{ BenchCol::muted }, "1" }
-            }
-            );
+            auto rows = table.find(FindMode::And, { { BenchTable::Key{ BenchCol::muted }, "1" } });
             if (!rows || rows->size() != 256)
                 ++failures;
         });
