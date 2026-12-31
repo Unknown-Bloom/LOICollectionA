@@ -22,6 +22,32 @@ namespace LOICollection::data::sync {
         [[nodiscard]] ll::Expected<void> apply(
             std::string_view dataset, ChangeSet const& changeSet
         ) override;
+
+        LOICOLLECTION_A_NDAPI ll::Expected<Seq> readApplied(
+            DatasetState& dataset, OriginId origin
+        ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<std::vector<std::pair<OriginId, Seq>>> listApplied(
+            DatasetState& dataset
+        ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<void> writeAppliedBatch(
+            DatasetState& dataset, std::vector<std::pair<OriginId, Seq>> const& applied
+        ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<std::vector<ChangeSet>> readJournal(
+            DatasetState& dataset, OriginId origin, Seq fromSeq, Seq toSeq, std::size_t limit
+        ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<std::vector<JournalExtent>> journalExtents(
+            DatasetState& dataset
+        ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<void> trimJournal(
+            DatasetState& dataset, OriginId origin, Seq upTo
+        ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<void> applyBatch(
+            DatasetState& dataset, ChangeSet const& changeSet,
+            bool writeJournal, bool updateApplied
+        ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<std::vector<RowChange>> snapshot(
+            DatasetState& dataset
+        ) override;
     };
 
     namespace source {

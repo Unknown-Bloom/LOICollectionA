@@ -25,6 +25,8 @@ public:
 
     LOICOLLECTION_A_API   void write(const nlohmann::ordered_json& json);
 
+    LOICOLLECTION_A_NDAPI ll::Expected<void> writeSynced(const nlohmann::ordered_json& json);
+
     LOICOLLECTION_A_API   void remove(std::string_view key);
     LOICOLLECTION_A_API   void remove_ptr(std::string_view ptr);
 

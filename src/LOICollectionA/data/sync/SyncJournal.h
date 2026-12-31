@@ -16,11 +16,7 @@ class BlockStore;
 class SQLiteConnection;
 
 namespace LOICollection::data::sync::journal {
-    struct JournalExtent {
-        OriginId origin = 0;
-        Seq minSeq = 0;
-        Seq maxSeq = 0;
-    };
+    using LOICollection::data::sync::JournalExtent;
 
     LOICOLLECTION_A_NDAPI ll::Expected<void> ensureTables(BlockStore& store);
 

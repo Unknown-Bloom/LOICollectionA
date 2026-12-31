@@ -617,7 +617,8 @@ namespace LOICollection::data::sync {
     ll::Expected<std::vector<std::string>> SqliteSyncSource::datasets() {
         std::vector<std::string> out;
         for (auto* dataset : SyncRuntime::getInstance().datasets())
-            out.push_back(dataset->name);
+            if (dataset != nullptr && dataset->store != nullptr)
+                out.push_back(dataset->name);
         return out;
     }
 
@@ -626,6 +627,114 @@ namespace LOICollection::data::sync {
         if (dataset == nullptr)
             return ll::makeStringError("sync dataset is not mounted: " + std::string(datasetName));
         return source::applyChangeSet(*dataset, changeSet, true, true);
+    }
+
+    ll::Expected<Seq> SqliteSyncSource::readApplied(DatasetState& dataset, OriginId origin) {
+        if (dataset.store == nullptr)
+            return ll::makeStringError("sync dataset store is missing");
+        return journal::readApplied(*dataset.store, origin);
+    }
+
+    ll::Expected<std::vector<std::pair<OriginId, Seq>>> SqliteSyncSource::listApplied(
+        DatasetState& dataset
+    ) {
+        if (dataset.store == nullptr)
+            return ll::makeStringError("sync dataset store is missing");
+        return journal::listApplied(*dataset.store);
+    }
+
+    ll::Expected<void> SqliteSyncSource::writeAppliedBatch(
+        DatasetState& dataset, std::vector<std::pair<OriginId, Seq>> const& applied
+    ) {
+        if (dataset.store == nullptr)
+            return ll::makeStringError("sync dataset store is missing");
+        auto batch = WriteBatch::begin(*dataset.store);
+        if (!batch.has_value())
+            return ll::forwardError(batch.error());
+        auto& conn = (*batch)->connection();
+        for (auto const& [origin, seq] : applied) {
+            auto written = journal::writeApplied(conn, origin, seq);
+            if (!written.has_value()) {
+                (void)(*batch)->rollback();
+                return ll::forwardError(written.error());
+            }
+        }
+        auto committed = (*batch)->commit();
+        if (!committed.has_value())
+            return ll::forwardError(committed.error());
+        return {};
+    }
+
+    ll::Expected<std::vector<ChangeSet>> SqliteSyncSource::readJournal(
+        DatasetState& dataset, OriginId origin, Seq fromSeq, Seq toSeq, std::size_t limit
+    ) {
+        if (dataset.store == nullptr)
+            return ll::makeStringError("sync dataset store is missing");
+        return journal::readJournal(*dataset.store, origin, fromSeq, toSeq, limit);
+    }
+
+    ll::Expected<std::vector<JournalExtent>> SqliteSyncSource::journalExtents(
+        DatasetState& dataset
+    ) {
+        if (dataset.store == nullptr)
+            return ll::makeStringError("sync dataset store is missing");
+        return journal::journalExtents(*dataset.store);
+    }
+
+    ll::Expected<void> SqliteSyncSource::trimJournal(
+        DatasetState& dataset, OriginId origin, Seq upTo
+    ) {
+        if (dataset.store == nullptr)
+            return ll::makeStringError("sync dataset store is missing");
+        auto batch = WriteBatch::begin(*dataset.store);
+        if (!batch.has_value())
+            return ll::forwardError(batch.error());
+        auto trimmed = journal::trimJournal((*batch)->connection(), origin, upTo);
+        if (!trimmed.has_value()) {
+            (void)(*batch)->rollback();
+            return ll::forwardError(trimmed.error());
+        }
+        auto committed = (*batch)->commit();
+        if (!committed.has_value())
+            return ll::forwardError(committed.error());
+        return {};
+    }
+
+    ll::Expected<void> SqliteSyncSource::applyBatch(
+        DatasetState& dataset, ChangeSet const& changeSet,
+        bool writeJournal, bool updateApplied
+    ) {
+        return source::applyChangeSet(dataset, changeSet, writeJournal, updateApplied);
+    }
+
+    ll::Expected<std::vector<RowChange>> SqliteSyncSource::snapshot(DatasetState& dataset) {
+        std::vector<RowChange> out;
+        if (dataset.store == nullptr)
+            return ll::makeStringError("sync dataset store is missing");
+
+        std::vector<std::string> tableNames;
+        for (auto const& [tableName, schema] : SyncRuntime::getInstance().tableList(dataset.name))
+            tableNames.push_back(tableName);
+        auto storedSchemas = journal::listSchemas(*dataset.store);
+        if (storedSchemas.has_value()) {
+            for (auto const& schema : storedSchemas.value()) {
+                if (std::find(tableNames.begin(), tableNames.end(), schema.name) == tableNames.end())
+                    tableNames.push_back(schema.name);
+            }
+        }
+
+        for (auto const& tableName : tableNames) {
+            auto rows = source::snapshotTable(dataset, tableName);
+            if (!rows.has_value()) {
+                SyncRuntime::getInstance().logWarn(
+                    "DatabaseSync snapshot table '" + tableName + "' failed: " + rows.error().message()
+                );
+                continue;
+            }
+            for (auto& row : *rows)
+                out.push_back(std::move(row));
+        }
+        return out;
     }
 
     namespace source {

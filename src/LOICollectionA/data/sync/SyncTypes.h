@@ -98,6 +98,12 @@ namespace LOICollection::data::sync {
         [[nodiscard]] bool timeFold() const noexcept;
     };
 
+    struct JournalExtent {
+        OriginId origin = 0;
+        Seq minSeq = 0;
+        Seq maxSeq = 0;
+    };
+
     inline constexpr std::string_view kTimeFoldPrefix = "@timefold:";
 
     LOICOLLECTION_A_NDAPI bool isTimeFoldTable(std::string_view table) noexcept;

@@ -1,12 +1,67 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <string_view>
 #include <utility>
 
 #include "LOICollectionA/data/sync/SyncSource.h"
 
 namespace LOICollection::data::sync {
+    namespace source_detail_ns {
+        ll::Unexpected unsupported() {
+            return ll::makeStringError("sync source does not support this operation");
+        }
+    }
+
+    ll::Expected<void> ISyncSource::initialize(DatasetState&) {
+        return {};
+    }
+
+    ll::Expected<void> ISyncSource::claim(
+        DatasetState&, std::string const&, std::string const&
+    ) {
+        return {};
+    }
+
+    void ISyncSource::shutdown() {}
+
+    ll::Expected<Seq> ISyncSource::readApplied(DatasetState&, OriginId) {
+        return source_detail_ns::unsupported();
+    }
+
+    ll::Expected<std::vector<std::pair<OriginId, Seq>>> ISyncSource::listApplied(DatasetState&) {
+        return source_detail_ns::unsupported();
+    }
+
+    ll::Expected<void> ISyncSource::writeAppliedBatch(
+        DatasetState&, std::vector<std::pair<OriginId, Seq>> const&
+    ) {
+        return source_detail_ns::unsupported();
+    }
+
+    ll::Expected<std::vector<ChangeSet>> ISyncSource::readJournal(
+        DatasetState&, OriginId, Seq, Seq, std::size_t
+    ) {
+        return source_detail_ns::unsupported();
+    }
+
+    ll::Expected<std::vector<JournalExtent>> ISyncSource::journalExtents(DatasetState&) {
+        return source_detail_ns::unsupported();
+    }
+
+    ll::Expected<void> ISyncSource::trimJournal(DatasetState&, OriginId, Seq) {
+        return source_detail_ns::unsupported();
+    }
+
+    ll::Expected<void> ISyncSource::applyBatch(
+        DatasetState&, ChangeSet const&, bool, bool
+    ) {
+        return source_detail_ns::unsupported();
+    }
+
+    ll::Expected<std::vector<RowChange>> ISyncSource::snapshot(DatasetState&) {
+        return source_detail_ns::unsupported();
+    }
+
     SyncSourceRegistry& SyncSourceRegistry::getInstance() {
         static SyncSourceRegistry instance;
         return instance;

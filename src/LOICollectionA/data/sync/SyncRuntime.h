@@ -31,6 +31,7 @@ namespace LOICollection::data::sync {
 
     struct DatasetState {
         std::string name;
+        std::string kind = "sqlite";
         BlockStore* store = nullptr;
         HlcClock hlc;
         Seq lastSeq = 0;

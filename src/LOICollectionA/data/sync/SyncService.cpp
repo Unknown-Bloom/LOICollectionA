@@ -40,6 +40,7 @@
 #include "LOICollectionA/data/sync/SyncProtocol.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
 #include "LOICollectionA/data/sync/SyncService.h"
+#include "LOICollectionA/data/sync/SyncSource.h"
 
 namespace LOICollection::data::sync {
     struct Connection;
@@ -616,6 +617,11 @@ namespace LOICollection::data::sync {
                 this->sendMessage(conn, MessageType::SchemaList, message);
         }
 
+        std::shared_ptr<ISyncSource> sourceFor(DatasetState const& dataset) {
+            std::string_view kind = dataset.kind.empty() ? std::string_view("sqlite") : std::string_view(dataset.kind);
+            return SyncSourceRegistry::getInstance().source(kind);
+        }
+
         void sendVectors(std::shared_ptr<Connection> const& conn, DatasetState& dataset) {
             SyncMessage message;
             message.dataset = dataset.name;
@@ -627,11 +633,15 @@ namespace LOICollection::data::sync {
                 message.leaderId = this->leaderId;
             }
 
-            auto applied = journal::listApplied(*dataset.store);
+            auto src = this->sourceFor(dataset);
+            if (!src)
+                return;
+
+            auto applied = src->listApplied(dataset);
             if (applied.has_value())
                 message.applied = std::move(*applied);
 
-            auto extents = journal::journalExtents(*dataset.store);
+            auto extents = src->journalExtents(dataset);
             if (extents.has_value()) {
                 message.extents.reserve(extents->size());
                 for (auto const& extent : extents.value()) {
@@ -662,7 +672,10 @@ namespace LOICollection::data::sync {
                 message.epoch = this->epoch;
                 message.leaderId = this->leaderId;
             }
-            auto applied = journal::listApplied(*dataset.store);
+            auto src = this->sourceFor(dataset);
+            if (!src)
+                return;
+            auto applied = src->listApplied(dataset);
             if (applied.has_value())
                 message.applied = std::move(*applied);
             this->sendMessage(conn, MessageType::Ack, std::move(message));
@@ -1052,7 +1065,7 @@ namespace LOICollection::data::sync {
                 }
 
                 auto* dataset = this->runtime.dataset(schema.dataset);
-                if (dataset == nullptr || dataset->store == nullptr)
+                if (dataset == nullptr || dataset->store == nullptr || dataset->kind != "sqlite")
                     continue;
                 auto written = journal::writeSchema(*dataset->store, schema);
                 if (!written.has_value())
@@ -1118,8 +1131,12 @@ namespace LOICollection::data::sync {
             if (changeSet.origin == 0 || changeSet.seq == 0)
                 return;
 
+            auto src = this->sourceFor(dataset);
+            if (!src)
+                return;
+
             std::lock_guard applyLock(this->applyMutex);
-            auto applied = journal::readApplied(*dataset.store, changeSet.origin);
+            auto applied = src->readApplied(dataset, changeSet.origin);
             if (!applied.has_value())
                 return;
             Seq current = applied.value();
@@ -1127,7 +1144,7 @@ namespace LOICollection::data::sync {
                 return;
 
             if (changeSet.seq == current + 1) {
-                auto result = source::applyChangeSet(dataset, changeSet, true, true);
+                auto result = src->applyBatch(dataset, changeSet, true, true);
                 if (!result.has_value()) {
                     this->runtime.logWarn(
                         "DatabaseSync apply failed for " + dataset.name + " origin "
@@ -1171,7 +1188,10 @@ namespace LOICollection::data::sync {
             if (originIt == datasetIt->second.end())
                 return;
 
-            auto applied = journal::readApplied(*dataset.store, origin);
+            auto src = this->sourceFor(dataset);
+            if (!src)
+                return;
+            auto applied = src->readApplied(dataset, origin);
             if (!applied.has_value())
                 return;
             Seq current = std::max(applied.value(), fromSeq);
@@ -1182,7 +1202,7 @@ namespace LOICollection::data::sync {
                     break;
                 ChangeSet ready = std::move(next->second);
                 map.erase(next);
-                auto result = source::applyChangeSet(dataset, ready, true, true);
+                auto result = src->applyBatch(dataset, ready, true, true);
                 if (!result.has_value())
                     break;
                 current = ready.seq;
@@ -1198,7 +1218,10 @@ namespace LOICollection::data::sync {
 
             Seq from = message.fromSeq;
             Seq to = message.toSeq >= from ? message.toSeq : from;
-            auto changes = journal::readJournal(*dataset->store, message.origin, from, to, 128);
+            auto src = this->sourceFor(*dataset);
+            if (!src)
+                return;
+            auto changes = src->readJournal(*dataset, message.origin, from, to, 128);
             if (!changes.has_value()) {
                 this->runtime.logWarn("DatabaseSync read journal failed: " + changes.error().message());
                 return;
@@ -1223,7 +1246,7 @@ namespace LOICollection::data::sync {
 
         void handleSnapshotRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
             auto* dataset = this->runtime.dataset(message.dataset);
-            if (dataset == nullptr || dataset->store == nullptr) {
+            if (dataset == nullptr) {
                 SyncMessage error;
                 error.dataset = message.dataset;
                 error.nodeId = this->config.nodeId;
@@ -1232,8 +1255,12 @@ namespace LOICollection::data::sync {
                 return;
             }
 
+            auto src = this->sourceFor(*dataset);
+            if (!src)
+                return;
+
             std::vector<std::pair<OriginId, Seq>> appliedAtStart;
-            auto appliedSnapshot = journal::listApplied(*dataset->store);
+            auto appliedSnapshot = src->listApplied(*dataset);
             if (appliedSnapshot.has_value())
                 appliedAtStart = std::move(appliedSnapshot.value());
 
@@ -1253,53 +1280,40 @@ namespace LOICollection::data::sync {
                 + "' to node " + std::to_string(conn->nodeId)
             );
 
-            std::vector<std::string> tableNames;
-            for (auto const& [tableName, schema] : this->runtime.tableList(dataset->name))
-                tableNames.push_back(tableName);
-            auto storedSchemas = journal::listSchemas(*dataset->store);
-            if (storedSchemas.has_value()) {
-                for (auto const& schema : storedSchemas.value()) {
-                    if (std::find(tableNames.begin(), tableNames.end(), schema.name) == tableNames.end())
-                        tableNames.push_back(schema.name);
-                }
+            auto rows = src->snapshot(*dataset);
+            if (!rows.has_value()) {
+                this->runtime.logWarn(
+                    "DatabaseSync snapshot for '" + dataset->name + "' failed: " + rows.error().message()
+                );
+                return;
             }
 
-            for (auto const& tableName : tableNames) {
-                auto rows = source::snapshotTable(*dataset, tableName);
-                if (!rows.has_value()) {
-                    this->runtime.logWarn(
-                        "DatabaseSync snapshot table '" + tableName + "' failed: " + rows.error().message()
-                    );
-                    continue;
+            std::size_t offset = 0;
+            while (offset < rows->size()) {
+                ChangeSet chunk;
+                chunk.origin = this->config.nodeId;
+                chunk.seq = 0;
+                chunk.hlc = this->runtime.nextHlc(dataset->name);
+                std::size_t bytes = 0;
+                while (offset < rows->size()
+                       && chunk.rows.size() < kSnapshotRowsPerChunk
+                       && bytes < kSnapshotChunkBytes) {
+                    bytes += approximateRowBytes((*rows)[offset]);
+                    chunk.rows.push_back(std::move((*rows)[offset]));
+                    ++offset;
                 }
 
-                std::size_t offset = 0;
-                while (offset < rows->size()) {
-                    ChangeSet chunk;
-                    chunk.origin = this->config.nodeId;
-                    chunk.seq = 0;
-                    chunk.hlc = this->runtime.nextHlc(dataset->name);
-                    std::size_t bytes = 0;
-                    while (offset < rows->size()
-                           && chunk.rows.size() < kSnapshotRowsPerChunk
-                           && bytes < kSnapshotChunkBytes) {
-                        bytes += approximateRowBytes((*rows)[offset]);
-                        chunk.rows.push_back(std::move((*rows)[offset]));
-                        ++offset;
-                    }
-
-                    SyncMessage chunkMessage;
-                    chunkMessage.dataset = dataset->name;
-                    chunkMessage.nodeId = this->config.nodeId;
-                    {
-                        std::lock_guard lock(this->controlMutex);
-                        chunkMessage.term = this->term;
-                        chunkMessage.epoch = this->epoch;
-                        chunkMessage.leaderId = this->leaderId;
-                    }
-                    chunkMessage.changeSets.push_back(std::move(chunk));
-                    this->sendMessage(conn, MessageType::SnapshotChunk, std::move(chunkMessage));
+                SyncMessage chunkMessage;
+                chunkMessage.dataset = dataset->name;
+                chunkMessage.nodeId = this->config.nodeId;
+                {
+                    std::lock_guard lock(this->controlMutex);
+                    chunkMessage.term = this->term;
+                    chunkMessage.epoch = this->epoch;
+                    chunkMessage.leaderId = this->leaderId;
                 }
+                chunkMessage.changeSets.push_back(std::move(chunk));
+                this->sendMessage(conn, MessageType::SnapshotChunk, std::move(chunkMessage));
             }
 
             SyncMessage end;
@@ -1320,9 +1334,12 @@ namespace LOICollection::data::sync {
             if (dataset == nullptr)
                 return;
 
+            auto src = this->sourceFor(*dataset);
+            if (!src)
+                return;
             std::lock_guard applyLock(this->applyMutex);
             for (auto const& changeSet : message.changeSets) {
-                auto result = source::applyChangeSet(*dataset, changeSet, false, false);
+                auto result = src->applyBatch(*dataset, changeSet, false, false);
                 if (!result.has_value())
                     this->runtime.logWarn(
                         "DatabaseSync snapshot chunk apply failed for " + dataset->name + ": "
@@ -1336,32 +1353,17 @@ namespace LOICollection::data::sync {
             if (dataset == nullptr)
                 return;
 
+            auto src = this->sourceFor(*dataset);
+            if (!src)
+                return;
+
             {
                 std::lock_guard applyLock(this->applyMutex);
                 ApplyGuard guard;
-                auto batch = WriteBatch::begin(*dataset->store);
-                if (!batch.has_value()) {
+                auto written = src->writeAppliedBatch(*dataset, message.applied);
+                if (!written.has_value()) {
                     this->runtime.logWarn(
-                        "DatabaseSync snapshot finalize failed: " + batch.error().message()
-                    );
-                    return;
-                }
-
-                auto& connection = (*batch)->connection();
-                for (auto const& [origin, seq] : message.applied) {
-                    auto written = journal::writeApplied(connection, origin, seq);
-                    if (!written.has_value()) {
-                        this->runtime.logWarn(
-                            "DatabaseSync snapshot applied update failed: " + written.error().message()
-                        );
-                        return;
-                    }
-                }
-
-                auto committed = (*batch)->commit();
-                if (!committed.has_value()) {
-                    this->runtime.logWarn(
-                        "DatabaseSync snapshot finalize commit failed: " + committed.error().message()
+                        "DatabaseSync snapshot finalize failed: " + written.error().message()
                     );
                     return;
                 }
@@ -1384,7 +1386,10 @@ namespace LOICollection::data::sync {
                     return;
             }
 
-            auto extents = journal::journalExtents(*dataset.store);
+            auto src = this->sourceFor(dataset);
+            if (!src)
+                return;
+            auto extents = src->journalExtents(dataset);
             if (!extents.has_value() || extents->empty())
                 return;
 
@@ -1411,7 +1416,7 @@ namespace LOICollection::data::sync {
             }
 
             for (auto const& [origin, from, to] : ranges) {
-                auto changes = journal::readJournal(*dataset.store, origin, from, to, kChangeBatchRows);
+                auto changes = src->readJournal(dataset, origin, from, to, kChangeBatchRows);
                 if (!changes.has_value() || changes->empty()) {
                     std::lock_guard lock(conn->dataMutex);
                     auto& sent = conn->sentMax[dataset.name];
@@ -1450,7 +1455,10 @@ namespace LOICollection::data::sync {
             if (extents.empty())
                 return;
 
-            auto appliedList = journal::listApplied(*dataset.store);
+            auto src = this->sourceFor(dataset);
+            if (!src)
+                return;
+            auto appliedList = src->listApplied(dataset);
             if (!appliedList.has_value())
                 return;
             std::unordered_map<OriginId, Seq> applied;
@@ -1520,7 +1528,7 @@ namespace LOICollection::data::sync {
                 return;
 
             for (auto* dataset : this->runtime.datasets()) {
-                if (dataset == nullptr || dataset->store == nullptr)
+                if (dataset == nullptr)
                     continue;
 
                 for (auto const& conn : targets) {
@@ -1557,14 +1565,17 @@ namespace LOICollection::data::sync {
                 byNode[conn->nodeId] = conn;
 
             for (auto* dataset : this->runtime.datasets()) {
-                if (dataset == nullptr || dataset->store == nullptr)
+                if (dataset == nullptr)
                     continue;
 
-                auto extents = journal::journalExtents(*dataset->store);
+                auto src = this->sourceFor(*dataset);
+                if (!src)
+                    continue;
+                auto extents = src->journalExtents(*dataset);
                 if (!extents.has_value() || extents->empty())
                     continue;
 
-                auto appliedList = journal::listApplied(*dataset->store);
+                auto appliedList = src->listApplied(*dataset);
                 if (!appliedList.has_value())
                     continue;
                 std::unordered_map<OriginId, Seq> selfApplied;
@@ -1595,16 +1606,9 @@ namespace LOICollection::data::sync {
                     if (!known || safe < extent.minSeq)
                         continue;
 
-                    ApplyGuard guard;
-                    auto batch = WriteBatch::begin(*dataset->store);
-                    if (!batch.has_value())
+                    auto trimmed = src->trimJournal(*dataset, extent.origin, safe);
+                    if (!trimmed.has_value())
                         continue;
-                    auto trimmed = journal::trimJournal((*batch)->connection(), extent.origin, safe);
-                    if (!trimmed.has_value()) {
-                        (void)(*batch)->rollback();
-                        continue;
-                    }
-                    (void)(*batch)->commit();
                 }
             }
         }

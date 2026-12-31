@@ -174,7 +174,7 @@ Every method returns `ll::Expected<T>` so errors compose via `and_then` / `trans
 
 ### Multi-Server Sync Layer
 
-Since 1.19.0, `data/sync/` adds optional multi-server database synchronization on top of the data layer (controlled by `ServerConfig.DatabaseSync`, disabled by default). `BlockRepository::open` mounts sync state for databases matching `Datasets` and creates the `_sync_*` system tables; `TypedTable` / `WriteBatch` / `TimeFold` capture logical row changes on commit into `_sync_journal`, and nodes converge through Raft-lite election and tree distribution; player-related tables append optional `xuid` / `*_xuid` columns at the end of their enums as cross-server identity. See [Database Sync Across Servers](./sync.md).
+Since 1.19.0, `data/sync/` adds optional multi-server database synchronization on top of the data layer (controlled by `ServerConfig.DatabaseSync`, disabled by default). `BlockRepository::open` mounts sync state for SQLite databases matching `Datasets` and creates the `_sync_*` system tables; `TypedTable` / `WriteBatch` / `TimeFold` capture logical row changes on commit into `_sync_journal`, and nodes converge through Raft-lite election and tree distribution; player-related tables append optional `xuid` / `*_xuid` columns at the end of their enums as cross-server identity. `json:cdk` / `json:notice` / `json:script` / `json:playerdata` are synced by `JsonSyncSource` via JSON Pointer slot LWW (state in `data/sync/json_sync.db`), with `player_xuid` as CDK's second identity and `playerdata` keyed by xuid and merged into local `uuid` folders on player claim. See [Database Sync Across Servers](./sync.md).
 
 > [!NOTE]
 > The full data-layer API, schema definition, conditional queries, transactions, and error-code reference are in the [SQLite Layer Tutorial](./sqlite.md).
@@ -195,6 +195,7 @@ Since 1.19.0, `data/sync/` adds optional multi-server database synchronization o
 | `data/tpa.db` | Tpa | teleport requests |
 | `data/behaviorevent.db` | BehaviorEvent | behavior event logs (`Identity`-mode typed table; block and entity restoration data is stored as binary NBT in the `block` / `entity` `Blob` columns, while legacy text rows remain readable) |
 | `data/sync/identity.db` | global (local only) | local identity map: `uuid <-> xuid` and player names; never synchronized |
+| `data/sync/json_sync.db` | global (JSON sync state) | JSON dataset slot LWW, change journal, applied watermarks, and baseline flags |
 
 `Config`, `Notice` (`notice.json`) and `Cdk` (`cdk.json`) do not use block storage; they still use `JsonStorage` and can be edited directly.
 

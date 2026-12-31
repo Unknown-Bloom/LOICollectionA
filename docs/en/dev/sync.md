@@ -1,7 +1,7 @@
 # Database Sync Across Servers
 
 > [!NOTE]
-> This article describes the SQLite multi-server synchronization (`DatabaseSync`) introduced in LOICollectionA 1.19.0. This version synchronizes only SQLite datasets backed by `BlockStore`; `JsonStorage` is not wired in yet, and only the `json:` data-source prefix is reserved.
+> This article describes multi-server database synchronization (`DatabaseSync`) introduced in LOICollectionA 1.19.0. It supports both SQLite datasets backed by `BlockStore` and four JSON datasets backed by `JsonStorage` (`json:cdk`, `json:notice`, `json:script`, `json:playerdata`).
 
 `DatabaseSync` turns the databases of several servers into a **decentralized-write, eventually consistent** cluster: every node reads and writes locally, the control plane elects a leader through a Raft-like process, and the data plane distributes logical changes hop by hop along a dynamically built tree. It combines streamlined parts of three mature techniques:
 
@@ -23,7 +23,7 @@
 Boundaries:
 
 - The `behaviorevent` dataset does not participate in synchronization (event logs are large and strongly local); it is skipped with a warning if configured;
-- Datasets prefixed with `json:` only produce a "not enabled yet" warning in this version;
+- JSON datasets use the `json:` prefix and must be listed explicitly in `Datasets` (they are not in the default list); unsupported `json:*` names are skipped with a warning;
 - The member list is **static configuration**: every node lists all members (including itself) in `Nodes`; runtime membership changes are not supported;
 - Synchronization is asynchronous and eventually consistent: local writes take effect immediately and other nodes converge after receiving changes; cross-server linearizable reads are not provided.
 
@@ -175,7 +175,7 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 | `BindAddress` / `Port` | `127.0.0.1` / `24457` | Listen address and port of this node |
 | `Secret` | empty | Pre-shared key (PSK); at least 32 bytes when enabled and identical on all nodes |
 | `Nodes` | `[]` | Static cluster membership; each entry has `NodeId`, `Address`, `Port`; must include this node |
-| `Datasets` | seven built-in databases | Names of datasets to synchronize, i.e. database file names without `.db` (`settings` maps to `settings.db`) |
+| `Datasets` | seven built-in databases | Dataset names to synchronize: SQLite datasets by file name without `.db` (e.g. `settings`), JSON datasets as `json:cdk` / `json:notice` / `json:script` / `json:playerdata` (must be added explicitly; not in defaults) |
 | `PlayerShards` | `64` | Number of player lease shards; `xuid` is hashed into a shard |
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | Maximum depth of the distribution tree and maximum children per node |
 | `Election.HeartbeatMs` | `500` | Leader heartbeat interval (milliseconds) |
@@ -190,8 +190,31 @@ Deployment requirements:
 
 1. All nodes must share the same `Secret` and `Nodes` list, with unique `NodeId` values and listening ports;
 2. TCP ports must be reachable between nodes; binding `BindAddress` to an internal address or restricting sources with a firewall is recommended;
-3. Keep the same `datasets` list on all nodes; an odd number of voters is recommended;
+3. Keep the same `datasets` list (including enabled `json:*` datasets) on all nodes; an odd number of voters is recommended;
 4. Back up the `data` directory before enabling it for the first time. Existing data on each node is merged by cell-level LWW through journals or snapshots during the first sync, so whole databases are not wiped.
+
+### 5.1 JSON Dataset Synchronization
+
+The four JSON datasets reuse the same election, tree distribution, anti-echo, snapshot, and watermark protocols (`ChangeSet` / `RowChange`). `JsonSyncSource` (`kind = "json"`) handles persistence and merging, storing its state in a separate `data/sync/json_sync.db` without changing the original JSON files or adding reserved keys:
+
+| Dataset | Logical file | Source | Player identity rules |
+| --- | --- | --- | --- |
+| `json:cdk` | `cdk.json` | CDK plugin (`ConfigPath/cdk.json`) | New parallel array `player_xuid`; redemption deduplication checks both `player` (uuid) and `player_xuid` (xuid); legacy entries without `player_xuid` keep working |
+| `json:notice` | `notice.json` | Notice plugin content (`ConfigPath/notice.json`) | Content has no player identity; per-player "close" flags live in `NoticeTable` in the `settings` dataset (already has `xuid` and syncs with `settings`) |
+| `json:script` | `storage/script-<script id>.json` | Script `storage` namespace (`data/script/storage/`) | Isolated per script; no player identity |
+| `json:playerdata` | `playerdata/<owner>/script-<script id>.json` | Script `playerdata` namespace (`data/script/playerdata/`) | `<owner>` is `x-<xuid>` (when xuid is known) or `l-<nodeId>-<uuid>` (local fallback); local folder name `player-<uuid>` is unchanged |
+
+Merge and conflict rules:
+
+- **JSON Pointer slots + LWW**: JSON is flattened into slots keyed by JSON Pointer (RFC 6901, `~` escaped as `~0` and `/` as `~1`). Plain objects recurse per field; plain arrays treat each direct element as an atomic slot; scalars and empty containers are leaf slots. `save()` only emits `Upsert` / `Delete` for slots that differ from the local baseline with contiguous `seq` and HLC values, so untouched keys do not refresh timestamps.
+- **Deterministic materialization (no tombstone residue)**: reads and materialization depend only on the final per-slot LWW state in `js_cells` (ordered by `wall, logic, node`). Subtrees shadowed by tombstones or scalars never appear, and neither `null` holes nor tombstone keys leak into files. Changes commit in a single SQLite transaction and split into batches with strictly contiguous `seq` (at most 256 rows and 1 MiB each).
+- **CDK redemption set union**: `player` and `player_xuid` arrays under each top-level CDK entry are treated as **sets**, stored as independent percent-encoded member slots (`tag=2`). When two players redeem the same non-personal CDK concurrently on different servers, both `player` and `player_xuid` entries are preserved rather than overwriting each other (materialized arrays are deduplicated and sorted by element dump).
+- **playerdata stashing and claiming (optional xuid second identity)**:
+  - Data for a known `xuid` is keyed by `x-<xuid>`. When `IdentityStore` knows the matching local `uuid`, it is materialized immediately into `data/script/playerdata/player-<uuid>/script-*.json` and live `JsonStorage` instances are updated.
+  - If no `xuid → uuid` mapping is known yet, rows stay in the slot table of `json_sync.db` (logical staging, no extra player directories). On player join (`claimPlayer`), staged `x-<xuid>` data merges with existing files in `player-<uuid>` and any local fallback `l-<nodeId>-<uuid>` data (remote top-level keys override same-named keys; local-only keys are kept), the merged result is broadcast as a local change, and local fallback keys are cleaned up.
+  - Players without a recorded `xuid` sync under `l-<nodeId>-<uuid>` without requiring `xuid`; once an `xuid` is recorded and claimed, data migrates to the canonical `x-<xuid>` key.
+- **Write-back and anti-echo**: applying remote changes writes through `JsonStorage::writeSynced` (atomic file replace plus in-memory update, without firing the `save()` capture hook) and refreshes the baseline so incoming state is never re-broadcast as a local edit. `JsonStorage` saves use temp-file + atomic rename.
+- **Validation and bad-row isolation**: rows are validated per row inside the transaction (dataset name, logical-file whitelist shape, pointer length/depth, `tag` range, per-value size ≤ 1 MiB, JSON validity). **Invalid rows are logged and skipped**, while the `origin`'s `seq` and watermarks still advance (forwarded as filtered/empty-row journal entries), so a single bad row never blocks subsequent changes from that origin. Only SQLite IO/transaction errors return failure for retry.
 
 ## 6. Code Entry Points and Integration
 
@@ -203,7 +226,8 @@ The sync layer lives in `src/LOICollectionA/data/sync/`; modules need no busines
 - `TimeFold::open`: registers the `@timefold:<name>` table;
 - Write paths: single-row writes in `TypedTable`, `TypedTableBatch`, `TimeFold`, and `clearTypedTable` all go through `WriteBatch` capture and produce `_sync_journal` entries;
 - `SyncRuntime::start()` / `stop()` / `shutdown()`: driven by the plugin in the `enable`, `disable`, and `unload` stages;
-- `SyncSourceRegistry`: registers `SyncSource` implementations by data-source type; `sqlite` is provided today. Future JSON sync only needs to implement the same interface and register a new prefix.
+- `ISyncSource` / `SyncSourceRegistry`: registers sync sources by kind. `sqlite` (`SqliteSyncSource`) and `json` (`JsonSyncSource`) share `SyncService` election, distribution, snapshot, and watermark flows;
+- JSON hooks: `ScriptStorage::store` calls `jsonhook::trackScript` for `storage` / `playerdata` files; `CdkPlugin` and `NoticePlugin` call `jsonhook::trackFile` for `cdk.json` / `notice.json` before `load()`; `JsonStorage::load` / `save` / destructor fire `onLoad` / `onSave` / `onDestroy` after releasing the file mutex.
 
 ## 7. Secure Transport
 
@@ -224,6 +248,8 @@ Each dataset with sync enabled creates five internal sync tables (no manual main
 | `_sync_schema` | Table schema fingerprints and column descriptors |
 | `_sync_state` | Dataset-level sync state (HLC, baseline marker, etc.) |
 
+JSON datasets do not add these tables to business databases; they live in `data/sync/json_sync.db`: `js_cells` (slot LWW versions and tombstones), `js_journal` (change journal), `js_applied` (per-origin watermarks), and `js_state` (HLC and baseline flags).
+
 Key log lines:
 
 - `DatabaseSync node <id> became leader at term <term>`: this node became leader;
@@ -241,6 +267,8 @@ Common issues:
 | A table never converges | Make sure the table has been opened and registered via `TypedTable::open`; check that both sides use the same table version and type name |
 | No leader for a long time after the leader dies | Check whether surviving nodes still form a majority; inconsistent membership causes split votes |
 | Snapshots keep triggering | A node has been offline for a long time or catches up too slowly, so required journal entries were trimmed; this is expected self-healing behavior |
+| `json:*` data does not sync | Ensure every node explicitly lists the matching `json:cdk` / `json:notice` / `json:script` / `json:playerdata` in `Datasets` (absent by default) and `DatabaseSync.Enabled` is `true` |
+| Remote `playerdata` not written to disk | This node has no `xuid → uuid` mapping for that player yet. Data is staged safely in `json_sync.db` and merges into `player-<uuid>` when the player joins and `claimPlayer` runs |
 
 ## 9. Tests
 
@@ -249,6 +277,8 @@ Common issues:
 - `SyncCryptoTest`: standard vectors for SHA-256, HMAC-SHA256, and ChaCha20;
 - `SyncProtocolTest`: `ChangeSet` / `SyncMessage` encode-decode round trips, `SecureSession` rejection of tampered frames and replays;
 - `SyncStorageTest`: outer transaction merging nested savepoints and discarding on rollback, convergence between two databases and player claiming, absolute-value capture and application for TimeFold.
+
+`tests/common/data/sync/JsonSyncTest.cpp` covers JSON sync paths: local diff and journal trimming, CDK `player` / `player_xuid` concurrent union and idempotent replay, skipping invalid rows without blocking `seq`, journal convergence matching snapshots with monotonic watermarks, and `playerdata` stashing, claiming, and fallback-key migration.
 
 Build the server target in debug mode as described in the [Testing Guide](./testing.md); the tests run automatically when the server starts:
 

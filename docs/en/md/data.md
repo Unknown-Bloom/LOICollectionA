@@ -277,7 +277,7 @@ When you upgrade the plugin version, newly added configuration items are automat
                     "Port": 24457 // Node port
                 }
             ],
-            "Datasets": [ // Datasets to synchronize (database file names under data without .db)
+            "Datasets": [ // Datasets to synchronize (SQLite db file names under data without .db; json:cdk etc. may also be added explicitly)
                 "settings",
                 "blacklist",
                 "mute",
@@ -381,6 +381,7 @@ Since 1.17.0 module data is stored through exactly two carriers:
 | `tpa.db` | Tpa (teleport requests) |
 | `behaviorevent.db` | BehaviorEvent (behavior event logs; restoration data is stored as binary NBT) |
 | `sync/identity.db` | local identity map (`uuid <-> xuid` and player names; local only, never synchronized) |
+| `sync/json_sync.db` | slot state, change journal, and watermarks for JSON datasets (`json:*`); created automatically when JSON sync is enabled |
 
 > [!WARNING]
 > 1.17.0 moves the data layer to block storage, and the plugin does **not** replay old data at start-up. To keep it, run `scripts/migrate/migrate_block.py` by hand; back up `plugins/LOICollectionA/data` first and follow [Data Migration](../course/migrate.md) for the full procedure.
@@ -390,7 +391,7 @@ Since 1.17.0 module data is stored through exactly two carriers:
 
 ### Database Sync Across Servers (DatabaseSync)
 
-Since 1.19.0, multiple server instances can form a cluster through `ServerConfig.DatabaseSync` so that SQLite datasets converge automatically across nodes. The feature is disabled by default and synchronizes only the SQLite databases listed in `Datasets`; `behaviorevent` is excluded, and the `json:` data-source prefix is reserved but inactive in this version.
+Since 1.19.0, multiple server instances can form a cluster through `ServerConfig.DatabaseSync` so that SQLite datasets and `JsonStorage` JSON datasets converge automatically across nodes. The feature is disabled by default and synchronizes only the datasets listed in `Datasets`; `behaviorevent` is excluded. Supported JSON datasets are `json:cdk` (CDK codes), `json:notice` (notice content), `json:script` (script `storage`), and `json:playerdata` (script `playerdata`), and **must be added to `Datasets` explicitly** (absent from the default seven databases).
 
 | Field | Default | Description |
 | ---- | ---- | ---- |
@@ -399,7 +400,7 @@ Since 1.19.0, multiple server instances can form a cluster through `ServerConfig
 | `BindAddress` / `Port` | `127.0.0.1` / `24457` | Listen address and port of this node; nodes must be able to reach each other |
 | `Secret` | empty | Pre-shared key; at least 32 bytes when enabled and identical on all nodes |
 | `Nodes` | `[]` | Static cluster member list (`NodeId`, `Address`, `Port`); must include this node |
-| `Datasets` | seven built-in databases | Database names to synchronize (without `.db`); keep them consistent across nodes |
+| `Datasets` | seven built-in databases | Dataset names to synchronize: SQLite database names (without `.db`) or `json:cdk` / `json:notice` / `json:script` / `json:playerdata`; keep them consistent across nodes |
 | `PlayerShards` | `64` | Number of player shards hashed by `xuid` |
 | `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | Maximum depth of the hierarchical distribution tree and maximum children per node |
 | `Election.*` | see example | Heartbeat interval, election timeout bounds, leader lease and tree broadcast period |
@@ -413,7 +414,14 @@ Enabling steps:
 3. Set `Enabled` to `true` and restart the servers; an odd number of voting nodes is recommended;
 4. Back up the `data` directory before enabling it for the first time. Existing data on each node is merged by cell-level LWW during the first sync, and whole databases are not deleted.
 
-Each synchronized database gains five internal tables: `_sync_journal`, `_sync_cells`, `_sync_applied`, `_sync_schema`, and `_sync_state`; `data/sync/identity.db` stores each server's own `uuid <-> xuid` mapping and is never synchronized. See [Database Sync Across Servers](../dev/sync.md) for details on the design, identity rules, and troubleshooting.
+Each synchronized SQLite database gains five internal tables: `_sync_journal`, `_sync_cells`, `_sync_applied`, `_sync_schema`, and `_sync_state`. JSON sync state is stored separately in `data/sync/json_sync.db` without changing the layout of the original JSON files. `data/sync/identity.db` stores each server's own `uuid <-> xuid` mapping and is never synchronized.
+
+Key points for JSON sync and player identity:
+
+- CDK gains an optional parallel array `player_xuid` recording the redeemer's xuid. Deduplication checks both `player` (uuid) and `player_xuid` (xuid), so legacy entries without `player_xuid` keep working. Concurrent redemptions of the same non-personal CDK on two servers merge as a set union on both sides.
+- `playerdata` syncs under the logical key `x-<xuid>` when `xuid` is known (the local folder stays `player-<uuid>` and is never renamed). If this node does not know the local `uuid` for that `xuid` yet, data is staged in `json_sync.db` and merged into `player-<uuid>` automatically when the player joins. Players without a recorded `xuid` sync under the local fallback key `l-<nodeId>-<uuid>` and migrate to `x-<xuid>` once an `xuid` is recorded.
+
+See [Database Sync Across Servers](../dev/sync.md) for details on the design, identity rules, and troubleshooting.
 
 ### permission.json (gui directory)
 
@@ -527,6 +535,8 @@ Scope and on-disk paths:
 | `playerdata` | current player + current script | `script/playerdata/player-<player id>/script-<script id>.json` |
 
 Bytes outside `[A-Za-z0-9_-]` in script and player ids are percent-encoded to prevent path traversal. `storage` requires a script context; `playerdata` also requires a player context. Missing contexts fail the call instead of falling back to global storage.
+
+When `json:script` / `json:playerdata` are listed in `DatabaseSync.Datasets`, the corresponding files participate in multi-server synchronization automatically (otherwise they remain purely local). `playerdata` uses `xuid` as an optional second identity: `x-<xuid>` logical keys when available, a local `uuid` fallback key otherwise, while the on-disk directory always stays `player-<uuid>`.
 
 Capabilities and limits:
 

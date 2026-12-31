@@ -36,6 +36,7 @@
 #include "LOICollectionA/utils/core/SystemUtils.h"
 
 #include "LOICollectionA/data/json/JsonStorage.h"
+#include "LOICollectionA/data/sync/JsonSyncSource.h"
 #include "LOICollectionA/data/sqlite/block/BlockRepository.h"
 #include "LOICollectionA/include/server/Plugins/types/notice/NoticeSchema.h"
 
@@ -655,6 +656,7 @@ namespace LOICollection::server::Plugins {
         auto mDataPath = std::filesystem::path(ServiceProvider::getInstance().getService<std::string>("ConfigPath")->data());
 
         this->mImpl->db = std::make_shared<JsonStorage>(mDataPath / "notice.json");
+        LOICollection::data::sync::jsonhook::trackFile(this->mImpl->db.get(), "json:notice", "notice.json");
         this->mImpl->db2 = ServiceProvider::getInstance().getService<BlockRepository>("SettingsDB");
         this->mImpl->logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
         this->mImpl->ModuleEnabled = true;

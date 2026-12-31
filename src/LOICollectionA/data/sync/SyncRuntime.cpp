@@ -15,6 +15,7 @@
 #include "LOICollectionA/data/sqlite/block/BlockStore.h"
 
 #include "LOICollectionA/data/sync/IdentityStore.h"
+#include "LOICollectionA/data/sync/JsonSyncSource.h"
 #include "LOICollectionA/data/sync/SqliteSyncSource.h"
 #include "LOICollectionA/data/sync/SyncJournal.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
@@ -74,12 +75,18 @@ namespace LOICollection::data::sync {
         }
 
         std::vector<std::string> datasets;
+        std::vector<std::string> jsonDatasets;
         datasets.reserve(config.datasets.size());
         for (auto const& item : config.datasets) {
             if (item.empty())
                 continue;
             if (item.starts_with("json:")) {
-                detail::syncLogger()->warn("DatabaseSync dataset '{}' uses json source, ignored in this version", item);
+                if (JsonSyncSource::isSupportedDataset(item)) {
+                    if (std::find(jsonDatasets.begin(), jsonDatasets.end(), item) == jsonDatasets.end())
+                        jsonDatasets.push_back(item);
+                } else {
+                    detail::syncLogger()->warn("DatabaseSync unknown json dataset '{}', ignored", item);
+                }
                 continue;
             }
             if (item == "behaviorevent") {
@@ -90,22 +97,56 @@ namespace LOICollection::data::sync {
                 datasets.push_back(item);
         }
 
+        std::shared_ptr<JsonSyncSource> jsonSource;
+        if (!jsonDatasets.empty()) {
+            jsonSource = std::make_shared<JsonSyncSource>();
+            auto opened = jsonSource->open(dataDir / "sync" / "json_sync.db");
+            if (!opened.has_value()) {
+                this->logError("Failed to open json sync store: " + opened.error().message());
+                jsonSource->closeEngine();
+                jsonSource.reset();
+            }
+        }
+
         SyncConfig effective = config;
-        effective.datasets = std::move(datasets);
+        effective.datasets = datasets;
+        if (jsonSource) {
+            for (auto const& item : jsonDatasets)
+                effective.datasets.push_back(item);
+        }
 
         auto identity = IdentityStore::getInstance().open(dataDir / "sync" / "identity.db");
-        if (!identity.has_value())
+        if (!identity.has_value()) {
+            if (jsonSource)
+                jsonSource->closeEngine();
             return ll::forwardError(identity.error());
+        }
 
         SyncSourceRegistry::getInstance().registerSource(
             "sqlite", std::make_shared<SqliteSyncSource>()
         );
+        if (jsonSource)
+            SyncSourceRegistry::getInstance().registerSource("json", jsonSource);
+
+        std::vector<std::unique_ptr<DatasetState>> jsonStates;
+        if (jsonSource) {
+            for (auto const& item : jsonDatasets) {
+                auto state = std::make_unique<DatasetState>();
+                state->name = item;
+                state->kind = "json";
+                state->store = nullptr;
+                jsonSource->prepareDataset(*state);
+                jsonStates.push_back(std::move(state));
+            }
+        }
 
         {
             std::lock_guard lock(this->mMutex);
             this->mConfig = std::move(effective);
             this->mDataDir = dataDir;
             this->mConfigured = true;
+            for (auto& state : jsonStates)
+                this->mDatasets[state->name] = std::move(state);
         }
 
         if (this->mConfig.nodes.size() % 2 == 0)
@@ -127,6 +168,9 @@ namespace LOICollection::data::sync {
             service->stop();
             service.reset();
         }
+
+        if (auto jsonSrc = SyncSourceRegistry::getInstance().source("json"))
+            jsonSrc->shutdown();
 
         std::unordered_map<std::string, std::unique_ptr<DatasetState>> datasets;
         {
@@ -226,6 +270,15 @@ namespace LOICollection::data::sync {
             return;
 
         for (auto* dataset : this->datasets()) {
+            if (dataset == nullptr)
+                continue;
+            if (dataset->store == nullptr) {
+                if (auto src = SyncSourceRegistry::getInstance().source(dataset->kind)) {
+                    if (auto claimed = src->claim(*dataset, xuid, localUuid); !claimed.has_value())
+                        this->logWarn("Failed to claim json dataset '" + dataset->name + "': " + claimed.error().message());
+                }
+                continue;
+            }
             std::vector<std::string> tables;
             {
                 std::lock_guard lock(dataset->mutex);
@@ -357,6 +410,16 @@ namespace LOICollection::data::sync {
             return {};
 
         for (auto* dataset : this->datasets()) {
+            if (dataset == nullptr)
+                continue;
+            if (dataset->store == nullptr) {
+                if (auto src = SyncSourceRegistry::getInstance().source(dataset->kind)) {
+                    auto initialized = src->initialize(*dataset);
+                    if (!initialized.has_value())
+                        this->logWarn("Baseline json dataset '" + dataset->name + "' failed: " + initialized.error().message());
+                }
+                continue;
+            }
             std::vector<std::pair<std::string, bool>> tables;
             {
                 std::lock_guard lock(dataset->mutex);

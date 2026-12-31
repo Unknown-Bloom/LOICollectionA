@@ -1,5 +1,8 @@
 #include <vector>
 #include <string>
+#include <atomic>
+#include <cstdint>
+#include <system_error>
 #include <fstream>
 #include <filesystem>
 #include <string_view>
@@ -10,44 +13,112 @@
 #include <ll/api/Expected.h>
 
 #include "LOICollectionA/data/json/JsonStorage.h"
+#include "LOICollectionA/data/sync/JsonSyncSource.h"
 
-JsonStorage::JsonStorage(std::filesystem::path path) : mPath(std::move(path)){}
-JsonStorage::~JsonStorage() = default;
+namespace LOICollection::data::json_storage_detail {
+    ll::Expected<void> writeFileAtomic(std::filesystem::path const& path, std::string_view content) {
+        static std::atomic<std::uint64_t> sequence{ 0 };
 
-ll::Expected<void> JsonStorage::load() {
-    std::unique_lock lock(this->mMutex);
-
-    std::error_code ec;
-    if (!std::filesystem::exists(mPath, ec)) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
         if (ec)
             return ll::makeErrorCodeError(ec);
 
-        std::error_code dir_ec;
-        std::filesystem::create_directories(mPath.parent_path(), dir_ec);
-        if (dir_ec)
-            return ll::makeErrorCodeError(dir_ec);
+        auto tmp = path;
+        tmp += ".tmp";
+        tmp += std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
 
-        this->mJson = nlohmann::ordered_json::object();
+        {
+            std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
+            if (!file.is_open())
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::permission_denied));
 
-        std::ofstream file(this->mPath, std::ios::binary | std::ios::trunc);
-        if (!file.is_open())
-            return ll::makeErrorCodeError(std::make_error_code(std::errc::permission_denied));
+            file.write(content.data(), static_cast<std::streamsize>(content.size()));
+            file.flush();
+            if (!file.good()) {
+                file.close();
+                std::error_code cleanEc;
+                std::filesystem::remove(tmp, cleanEc);
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::io_error));
+            }
+        }
 
-        file << this->mJson.dump(4);
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            std::error_code removeEc;
+            std::filesystem::remove(path, removeEc);
+            ec.clear();
+            std::filesystem::rename(tmp, path, ec);
+            if (ec) {
+                std::error_code cleanEc;
+                std::filesystem::remove(tmp, cleanEc);
+                return ll::makeErrorCodeError(ec);
+            }
+        }
 
         return {};
     }
 
-    std::ifstream file(mPath, std::ios::binary);
-    if (!file.is_open())
-        return ll::makeErrorCodeError(std::make_error_code(std::errc::permission_denied));
+    ll::Expected<void> writeJsonAtomic(std::filesystem::path const& path, nlohmann::ordered_json const& json) {
+        std::string text;
+        try {
+            text = json.dump(4);
+        } catch (const std::exception& e) {
+            return ll::makeStringError(std::string("json serialize failed: ") + e.what());
+        }
+        return writeFileAtomic(path, text);
+    }
+}
 
-    try {
-        file >> this->mJson;
-    } catch (const nlohmann::json::parse_error& e) {
-        return ll::makeExceptionError(std::make_exception_ptr(e));
+JsonStorage::JsonStorage(std::filesystem::path path) : mPath(std::move(path)){}
+JsonStorage::~JsonStorage() {
+    LOICollection::data::sync::jsonhook::onDestroy(this);
+}
+
+ll::Expected<void> JsonStorage::load() {
+    {
+        std::unique_lock lock(this->mMutex);
+
+        std::error_code ec;
+        if (!std::filesystem::exists(mPath, ec)) {
+            if (ec)
+                return ll::makeErrorCodeError(ec);
+
+            this->mJson = nlohmann::ordered_json::object();
+            auto written = LOICollection::data::json_storage_detail::writeJsonAtomic(this->mPath, this->mJson);
+            if (!written.has_value())
+                return ll::forwardError(written.error());
+        } else {
+            std::ifstream file(mPath, std::ios::binary);
+            if (!file.is_open())
+                return ll::makeErrorCodeError(std::make_error_code(std::errc::permission_denied));
+
+            try {
+                file >> this->mJson;
+            } catch (const nlohmann::json::parse_error& e) {
+                return ll::makeExceptionError(std::make_exception_ptr(e));
+            }
+        }
     }
 
+    LOICollection::data::sync::jsonhook::onLoad(this);
+    return {};
+}
+
+ll::Expected<void> JsonStorage::writeSynced(const nlohmann::ordered_json& json) {
+    std::string text;
+    try {
+        text = json.dump(4);
+    } catch (const std::exception& e) {
+        return ll::makeStringError(std::string("json serialize failed: ") + e.what());
+    }
+
+    std::unique_lock lock(this->mMutex);
+    auto written = LOICollection::data::json_storage_detail::writeFileAtomic(this->mPath, text);
+    if (!written.has_value())
+        return ll::forwardError(written.error());
+
+    this->mJson = json;
     return {};
 }
 
@@ -106,18 +177,12 @@ std::vector<std::string> JsonStorage::keys() const {
 }
 
 ll::Expected<void> JsonStorage::save() const {
-    std::unique_lock lock(this->mMutex);
+    {
+        std::unique_lock lock(this->mMutex);
+        auto written = LOICollection::data::json_storage_detail::writeJsonAtomic(this->mPath, this->mJson);
+        if (!written.has_value())
+            return ll::forwardError(written.error());
+    }
 
-    std::error_code ec;
-    std::filesystem::create_directories(this->mPath.parent_path(), ec);
-    if (ec)
-        return ll::makeErrorCodeError(ec);
-
-    std::ofstream file(this->mPath, std::ios::binary | std::ios::trunc);
-    if (!file.is_open())
-        return ll::makeErrorCodeError(std::make_error_code(std::errc::permission_denied));
-
-    file << this->mJson.dump(4);
-
-    return {};
+    return LOICollection::data::sync::jsonhook::onSave(const_cast<JsonStorage*>(this));
 }

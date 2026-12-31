@@ -13,6 +13,7 @@
 #include <ll/api/Expected.h>
 
 #include "LOICollectionA/data/json/JsonStorage.h"
+#include "LOICollectionA/data/sync/JsonSyncSource.h"
 
 #include "LOICollectionA/frontend/storage/ScriptStorage.h"
 
@@ -320,6 +321,7 @@ namespace LOICollection::frontend::storage {
         }
 
         auto storage = std::make_shared<JsonStorage>(path);
+        LOICollection::data::sync::jsonhook::trackScript(storage.get(), relative);
         if (auto loaded = storage->load(); !loaded)
             return ll::makeStringError("Failed to load script storage: " + loaded.error().message());
 

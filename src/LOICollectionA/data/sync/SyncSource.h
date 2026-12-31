@@ -1,10 +1,12 @@
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <ll/api/Expected.h>
@@ -13,6 +15,8 @@
 #include "LOICollectionA/data/sync/SyncTypes.h"
 
 namespace LOICollection::data::sync {
+    struct DatasetState;
+
     class ISyncSource {
     public:
         virtual ~ISyncSource() = default;
@@ -22,6 +26,38 @@ namespace LOICollection::data::sync {
         [[nodiscard]] virtual ll::Expected<void> apply(
             std::string_view dataset, ChangeSet const& changeSet
         ) = 0;
+
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<void> initialize(DatasetState& dataset);
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<void> claim(
+            DatasetState& dataset, std::string const& xuid, std::string const& localUuid
+        );
+        LOICOLLECTION_A_API virtual void shutdown();
+
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<Seq> readApplied(
+            DatasetState& dataset, OriginId origin
+        );
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<std::vector<std::pair<OriginId, Seq>>> listApplied(
+            DatasetState& dataset
+        );
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<void> writeAppliedBatch(
+            DatasetState& dataset, std::vector<std::pair<OriginId, Seq>> const& applied
+        );
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<std::vector<ChangeSet>> readJournal(
+            DatasetState& dataset, OriginId origin, Seq fromSeq, Seq toSeq, std::size_t limit
+        );
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<std::vector<JournalExtent>> journalExtents(
+            DatasetState& dataset
+        );
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<void> trimJournal(
+            DatasetState& dataset, OriginId origin, Seq upTo
+        );
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<void> applyBatch(
+            DatasetState& dataset, ChangeSet const& changeSet,
+            bool writeJournal, bool updateApplied
+        );
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<std::vector<RowChange>> snapshot(
+            DatasetState& dataset
+        );
     };
 
     class SyncSourceRegistry {

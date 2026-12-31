@@ -44,6 +44,7 @@
 #include "LOICollectionA/utils/core/SystemUtils.h"
 
 #include "LOICollectionA/data/json/JsonStorage.h"
+#include "LOICollectionA/data/sync/JsonSyncSource.h"
 
 #include "LOICollectionA/base/Wrapper.h"
 #include "LOICollectionA/base/ServiceProvider.h"
@@ -539,6 +540,7 @@ namespace LOICollection::server::Plugins {
         nlohmann::ordered_json data = {
             { "personal", personal },
             { "player", nlohmann::ordered_json::array() },
+            { "player_xuid", nlohmann::ordered_json::array() },
             { "scores", nlohmann::ordered_json::object() },
             { "item", nlohmann::ordered_json::array() },
             { "title", nlohmann::ordered_json::object() },
@@ -582,7 +584,13 @@ namespace LOICollection::server::Plugins {
                         }
 
                         std::string mUuid = player.getUuid().asString();
-                        if (auto it = data.value<nlohmann::ordered_json>("player", {}); std::find(it.begin(), it.end(), mUuid) != it.end()) {
+                        std::string mXuid(player.getXuid());
+                        auto mPlayers = data.value<nlohmann::ordered_json>("player", nlohmann::ordered_json::array());
+                        auto mXuids = data.value<nlohmann::ordered_json>("player_xuid", nlohmann::ordered_json::array());
+                        bool mReceived = mPlayers.is_array() && std::find(mPlayers.begin(), mPlayers.end(), mUuid) != mPlayers.end();
+                        if (!mReceived && !mXuid.empty() && mXuids.is_array())
+                            mReceived = std::find(mXuids.begin(), mXuids.end(), mXuid) != mXuids.end();
+                        if (mReceived) {
                             player.sendMessage(tr(language, "cdk.convert.tips2"));
 
                             return ll::makeErrorCodeError(makeErrorCode(CdkPluginErrorCode::Received));
@@ -620,7 +628,9 @@ namespace LOICollection::server::Plugins {
                         if (data.value("personal", false))
                             this->getDatabase()->remove(id);
                         else {
-                            data.at("player").push_back(mUuid);
+                            data["player"].push_back(mUuid);
+                            if (!mXuid.empty())
+                                data["player_xuid"].push_back(mXuid);
 
                             this->getDatabase()->set(id, data);
                         }
@@ -666,6 +676,7 @@ namespace LOICollection::server::Plugins {
         auto mDataPath = std::filesystem::path(ServiceProvider::getInstance().getService<std::string>("ConfigPath")->data());
 
         this->mImpl->db = std::make_shared<JsonStorage>(mDataPath / "cdk.json");
+        LOICollection::data::sync::jsonhook::trackFile(this->mImpl->db.get(), "json:cdk", "cdk.json");
         this->mImpl->logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
         this->mImpl->ModuleEnabled = true;
         this->mImpl->mGuiPath = (std::filesystem::path(ServiceProvider::getInstance().getService<std::string>("GuiPath")->data()) / "cdk.lcui").string();

@@ -277,7 +277,7 @@
                     "Port": 24457 // 节点端口
                 }
             ],
-            "Datasets": [ // 参与同步的数据集（对应 data 目录下的数据库文件名，不含 .db）
+            "Datasets": [ // 参与同步的数据集（SQLite 填 data 下数据库文件名不含 .db；也可显式加入 json:cdk 等 JSON 数据集）
                 "settings",
                 "blacklist",
                 "mute",
@@ -382,6 +382,7 @@
 | `tpa.db` | Tpa（传送请求） |
 | `behaviorevent.db` | BehaviorEvent（行为事件日志；恢复数据以二进制 NBT 存储） |
 | `sync/identity.db` | 本地身份映射（`uuid ↔ xuid` 与玩家名，仅本机使用，不参与同步） |
+| `sync/json_sync.db` | JSON 数据集（`json:*`）的槽位状态、变更日志与同步水位（启用 JSON 同步时自动创建） |
 
 > [!WARNING]
 > 1.17.0 把数据层换成了块存储，插件**不会**在启动时重放旧数据。需要保留旧数据时，请手动运行 `scripts/migrate/migrate_block.py`；升级前请先备份 `plugins/LOICollectionA/data` 目录，完整步骤见 [数据迁移](../course/migrate.md)。
@@ -391,7 +392,7 @@
 
 ### 数据库多服同步（DatabaseSync）
 
-自 1.19.0 起，多个服务端实例可以通过 `ServerConfig.DatabaseSync` 组成集群，让 SQLite 数据集在节点间自动收敛。该功能默认关闭，只同步 `Datasets` 中列出的 SQLite 数据库；`behaviorevent` 不参与同步，`json:` 前缀的数据源在当前版本仅保留接口、不会生效。
+自 1.19.0 起，多个服务端实例可以通过 `ServerConfig.DatabaseSync` 组成集群，让 SQLite 数据集与 `JsonStorage` JSON 数据集在节点间自动收敛。该功能默认关闭，只同步 `Datasets` 中列出的数据集；`behaviorevent` 不参与同步。JSON 数据集支持 `json:cdk`（兑换码）、`json:notice`（公告内容）、`json:script`（脚本 `storage`）和 `json:playerdata`（脚本 `playerdata`），**需显式加入 `Datasets`**（不在默认七个库中）。
 
 | 字段 | 默认值 | 说明 |
 | ---- | ---- | ---- |
@@ -400,7 +401,7 @@
 | `BindAddress` / `Port` | `127.0.0.1` / `24457` | 本节点监听地址与端口，节点间需能互相访问 |
 | `Secret` | 空 | 预共享密钥，启用时至少 32 字节，所有节点必须一致 |
 | `Nodes` | `[]` | 集群静态成员列表（`NodeId`、`Address`、`Port`），必须包含本节点 |
-| `Datasets` | 七个内置库 | 参与同步的数据库名（不带 `.db`），各节点应保持一致 |
+| `Datasets` | 七个内置库 | 参与同步的数据集名：SQLite 填数据库名（不带 `.db`），JSON 填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`，各节点应保持一致 |
 | `PlayerShards` | `64` | 按 `xuid` 哈希的玩家分片数量 |
 | `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | 分层树形分发的最大深度与单节点最大子节点数 |
 | `Election.*` | 见示例 | 心跳间隔、选举超时上下限、主服租约与树广播周期 |
@@ -414,7 +415,14 @@
 3. 将 `Enabled` 设为 `true` 并重启服务器；建议投票节点数量为奇数；
 4. 首次启用前备份 `data` 目录。各节点已有数据会在首次同步时按单元格 LWW 合并，不会删除整个数据库。
 
-每个开启同步的数据库会新增 `_sync_journal`、`_sync_cells`、`_sync_applied`、`_sync_schema`、`_sync_state` 五张内部表；`data/sync/identity.db` 保存各服自己的 `uuid ↔ xuid` 映射，不会同步到其他服务器。详细原理、身份规则与排查方法见 [数据库多服同步](../dev/sync.md)。
+每个开启同步的 SQLite 数据库会新增 `_sync_journal`、`_sync_cells`、`_sync_applied`、`_sync_schema`、`_sync_state` 五张内部表；JSON 数据集的同步状态独立保存在 `data/sync/json_sync.db`，不会改动原 JSON 文件的结构。`data/sync/identity.db` 保存各服自己的 `uuid ↔ xuid` 映射，不会同步到其他服务器。
+
+JSON 同步与玩家身份的要点：
+
+- CDK 新增可选平行数组 `player_xuid` 记录兑换者 xuid，判重同时看 `player`（uuid）和 `player_xuid`（xuid），不依赖 xuid 的旧 CDK 数据照常可用；两个服同时兑换同一非个人 CDK 时，两边的兑换记录会取并集保留；
+- `playerdata` 在已知 `xuid` 时以 `x-<xuid>` 为逻辑键跨服同步（本地目录仍是 `player-<uuid>`，不改目录名）；本机还不知道该 `xuid` 对应哪个本地 `uuid` 时，数据先暂存在 `json_sync.db` 中，等玩家进服时再自动合并到 `player-<uuid>` 文件；未记录 `xuid` 的玩家用本机回退键 `l-<nodeId>-<uuid>` 同步，记录 `xuid` 后自动迁移到 `x-<xuid>`。
+
+详细原理、身份规则与排查方法见 [数据库多服同步](../dev/sync.md)。
 
 ### permission.json（gui 目录）
 
@@ -528,6 +536,8 @@ if (playerdata::has("points")) [
 | `playerdata` | 当前玩家 + 当前脚本 | `script/playerdata/player-<玩家 id>/script-<脚本 id>.json` |
 
 脚本 id 与玩家 id 中的非 `[A-Za-z0-9_-]` 字节会被百分号编码，避免路径穿越。`storage` 要求调用点拥有脚本上下文，`playerdata` 还要求玩家上下文；缺少上下文会直接报错而不是退化为全局存储。
+
+当 `DatabaseSync` 的 `Datasets` 中分别配置了 `json:script` / `json:playerdata` 时，这两类文件会自动参与多服同步（未配置则完全保持纯本地行为）。`playerdata` 以 xuid 作为第二身份（不强制依赖）：有 xuid 用 `x-<xuid>` 逻辑键，无 xuid 用本机 `uuid` 回退键，本地落盘目录名始终保持 `player-<uuid>`。
 
 能力与限制：
 
