@@ -1,3 +1,4 @@
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -8,19 +9,28 @@
 
 #include "LOICollectionA/data/sqlite/block/BlockRepository.h"
 
+#include "LOICollectionA/data/sync/SyncRuntime.h"
+
 BlockRepository::BlockRepository(std::shared_ptr<BlockStore> store) : mStore(std::move(store)) {}
 
 BlockRepository::~BlockRepository() = default;
 
 ll::Expected<std::shared_ptr<BlockRepository>> BlockRepository::open(
     std::string dbPath, std::size_t connections) {
-    auto pool = ConnectionPool::create(std::move(dbPath), connections);
+    auto pool = ConnectionPool::create(dbPath, connections);
     if (!pool)
         return ll::makeStringError(pool.error().message());
 
     auto store = BlockStore::create(*pool);
     if (!store)
         return ll::makeStringError(store.error().message());
+
+    auto& runtime = LOICollection::data::sync::SyncRuntime::getInstance();
+    if (runtime.enabled()) {
+        auto dataset = std::filesystem::path(dbPath).stem().string();
+        if (runtime.config().hasDataset(dataset))
+            runtime.mountDataset(dataset, **store);
+    }
 
     return std::shared_ptr<BlockRepository>(new BlockRepository(std::move(*store)));
 }

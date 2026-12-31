@@ -263,6 +263,49 @@
             },
             "RedStone": 0, // 红石高频检测，其中为每秒频率（为 0 时不启用）
             "OrderedUI": false // 是否启用有序 UI
+        },
+        "DatabaseSync": { // 数据库多服同步配置
+            "Enabled": false, // 是否启用数据库多服同步
+            "NodeId": 1, // 本节点唯一 ID（必须出现在 Nodes 中）
+            "BindAddress": "127.0.0.1", // 本节点监听地址
+            "Port": 24457, // 本节点监听端口
+            "Secret": "", // 预共享密钥（启用时至少 32 字节，各节点必须一致）
+            "Nodes": [ // 集群静态成员列表（包含本节点）
+                {
+                    "NodeId": 1, // 节点 ID
+                    "Address": "127.0.0.1", // 节点地址
+                    "Port": 24457 // 节点端口
+                }
+            ],
+            "Datasets": [ // 参与同步的数据集（对应 data 目录下的数据库文件名，不含 .db）
+                "settings",
+                "blacklist",
+                "mute",
+                "chat",
+                "market",
+                "statistics",
+                "tpa"
+            ],
+            "PlayerShards": 64, // 玩家租约分片数量
+            "Tree": { // 分层树形分发配置
+                "MaxDepth": 3, // 分发树最大深度
+                "MaxChildren": 8 // 单节点最大子节点数
+            },
+            "Election": { // 主服选举配置
+                "HeartbeatMs": 500, // 主服心跳间隔（单位为毫秒）
+                "ElectionTimeoutMinMs": 1200, // 选举超时下限（单位为毫秒）
+                "ElectionTimeoutMaxMs": 2400, // 选举超时上限（单位为毫秒）
+                "LeaseTtlMs": 3000 // 主服租约与树广播周期（单位为毫秒）
+            },
+            "Journal": { // 变更日志配置
+                "RetentionHours": 72, // 日志保留时长（单位为小时）
+                "MaxEntries": 200000 // 单个数据集最大日志条数
+            },
+            "Transport": { // 传输配置
+                "FlushIntervalMs": 50, // 发送队列刷出间隔（单位为毫秒）
+                "BatchBytes": 262144, // 单个变更批次的字节预算
+                "MaxFrameBytes": 8388608 // 单个加密帧的最大字节数
+            }
         }
     },
     "ClientConfig": { // 客户端配置（仅在客户端目标下生效）
@@ -313,7 +356,7 @@
 ```
 
 > [!NOTE]
-> 以上内容取自 LOICollectionA 1.18.0 的配置文件结构，对于后续版本的配置文件结构可能会有所不同。
+> 以上内容取自 LOICollectionA 1.19.0 的配置文件结构，对于后续版本的配置文件结构可能会有所不同。
 
 ## 模块数据文件
 
@@ -338,12 +381,40 @@
 | `statistics.db` | Statistics（玩家统计） |
 | `tpa.db` | Tpa（传送请求） |
 | `behaviorevent.db` | BehaviorEvent（行为事件日志；恢复数据以二进制 NBT 存储） |
+| `sync/identity.db` | 本地身份映射（`uuid ↔ xuid` 与玩家名，仅本机使用，不参与同步） |
 
 > [!WARNING]
 > 1.17.0 把数据层换成了块存储，插件**不会**在启动时重放旧数据。需要保留旧数据时，请手动运行 `scripts/migrate/migrate_block.py`；升级前请先备份 `plugins/LOICollectionA/data` 目录，完整步骤见 [数据迁移](../course/migrate.md)。
 
 > [!TIP]
 > 通常情况下，您不需要手动修改数据文件，因为在使用 `LOICollectionA` 的过程中，大部分数据文件都存在内部编辑器。从 1.15.0 起，Menu 与 Shop 改为直接编辑 lcui 数据文件，不再提供游戏内编辑器。
+
+### 数据库多服同步（DatabaseSync）
+
+自 1.19.0 起，多个服务端实例可以通过 `ServerConfig.DatabaseSync` 组成集群，让 SQLite 数据集在节点间自动收敛。该功能默认关闭，只同步 `Datasets` 中列出的 SQLite 数据库；`behaviorevent` 不参与同步，`json:` 前缀的数据源在当前版本仅保留接口、不会生效。
+
+| 字段 | 默认值 | 说明 |
+| ---- | ---- | ---- |
+| `Enabled` | `false` | 是否启用数据库同步 |
+| `NodeId` | `1` | 本节点唯一 ID，必须出现在 `Nodes` 中且不能为 0 |
+| `BindAddress` / `Port` | `127.0.0.1` / `24457` | 本节点监听地址与端口，节点间需能互相访问 |
+| `Secret` | 空 | 预共享密钥，启用时至少 32 字节，所有节点必须一致 |
+| `Nodes` | `[]` | 集群静态成员列表（`NodeId`、`Address`、`Port`），必须包含本节点 |
+| `Datasets` | 七个内置库 | 参与同步的数据库名（不带 `.db`），各节点应保持一致 |
+| `PlayerShards` | `64` | 按 `xuid` 哈希的玩家分片数量 |
+| `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | 分层树形分发的最大深度与单节点最大子节点数 |
+| `Election.*` | 见示例 | 心跳间隔、选举超时上下限、主服租约与树广播周期 |
+| `Journal.*` | `72` / `200000` | 变更日志保留时长与最大条数 |
+| `Transport.*` | 见示例 | 发送刷出间隔、批次字节预算、单帧最大字节数 |
+
+启用步骤：
+
+1. 为每台服务器分配互不重复的 `NodeId` 与监听端口，在所有服务器的 `Nodes` 中列出全部成员（包含自己）；
+2. 为所有服务器设置相同且不少于 32 字节的 `Secret`，放通节点间的 TCP 监听端口；
+3. 将 `Enabled` 设为 `true` 并重启服务器；建议投票节点数量为奇数；
+4. 首次启用前备份 `data` 目录。各节点已有数据会在首次同步时按单元格 LWW 合并，不会删除整个数据库。
+
+每个开启同步的数据库会新增 `_sync_journal`、`_sync_cells`、`_sync_applied`、`_sync_schema`、`_sync_state` 五张内部表；`data/sync/identity.db` 保存各服自己的 `uuid ↔ xuid` 映射，不会同步到其他服务器。详细原理、身份规则与排查方法见 [数据库多服同步](../dev/sync.md)。
 
 ### permission.json（gui 目录）
 

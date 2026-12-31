@@ -19,6 +19,10 @@
 #include "LOICollectionA/data/sqlite/block/BlockError.h"
 #include "LOICollectionA/data/sqlite/block/TypedTable.h"
 
+#include "LOICollectionA/data/sync/IdentityStore.h"
+#include "LOICollectionA/data/sync/SyncCapture.h"
+#include "LOICollectionA/data/sync/SyncRuntime.h"
+
 namespace LOICollection::data {
     namespace {
         std::atomic<std::uint64_t>& revisionStorage() noexcept {
@@ -153,6 +157,8 @@ namespace LOICollection::data {
             std::vector<Column> columns;
             std::vector<std::string> quoted;
             mutable std::unordered_set<std::size_t> indexedColumns;
+            int rowXuidSlot = -1;
+            std::vector<std::pair<std::size_t, std::size_t>> refXuidSlots;
 
             bool indexedAt(PropKey key) const {
                 auto slot = static_cast<std::size_t>(key);
@@ -364,6 +370,49 @@ namespace LOICollection::data {
                 for (auto const& cell : cells)
                     key += std::to_string(cell.key) + ",";
                 return key;
+            }
+
+            void enrichCells(std::string_view rowKey, std::vector<BlockProp>& cells) const {
+                auto appendText = [&](std::size_t slot, std::string const& text) {
+                    BlockProp cell;
+                    cell.key = static_cast<PropKey>(slot);
+                    cell.type = PayloadType::Text;
+                    cell.textValue = text;
+                    cells.push_back(std::move(cell));
+                };
+
+                auto findCell = [&](std::size_t slot) -> BlockProp const* {
+                    for (auto const& cell : cells)
+                        if (cell.key == static_cast<PropKey>(slot))
+                            return &cell;
+                    return nullptr;
+                };
+
+                if (this->rowXuidSlot >= 0
+                    && findCell(static_cast<std::size_t>(this->rowXuidSlot)) == nullptr) {
+                    if (auto xuid = LOICollection::data::sync::IdentityStore::getInstance().xuidOf(rowKey);
+                        xuid.has_value() && !xuid->empty())
+                        appendText(static_cast<std::size_t>(this->rowXuidSlot), *xuid);
+                }
+
+                for (auto const& [sourceSlot, xuidSlot] : this->refXuidSlots) {
+                    if (findCell(xuidSlot) != nullptr)
+                        continue;
+
+                    auto const* source = findCell(sourceSlot);
+                    if (source == nullptr)
+                        continue;
+
+                    std::string sourceUuid = (source->type == PayloadType::Text || source->type == PayloadType::Blob)
+                        ? source->textValue
+                        : cellToString(*source);
+                    if (sourceUuid.empty())
+                        continue;
+
+                    if (auto xuid = LOICollection::data::sync::IdentityStore::getInstance().xuidOf(sourceUuid);
+                        xuid.has_value() && !xuid->empty())
+                        appendText(xuidSlot, *xuid);
+                }
             }
 
             ll::Expected<void> writeRow(BlockId id, std::span<const BlockProp> cells) {
@@ -887,6 +936,28 @@ namespace LOICollection::data {
             for (std::size_t i = 0; i < impl->columns.size(); ++i)
                 impl->quoted[i] = "\"" + impl->columns[i].name + "\"";
 
+            constexpr std::string_view xuidSuffix = "_xuid";
+            for (std::size_t i = 0; i < impl->columns.size(); ++i) {
+                auto const& columnName = impl->columns[i].name;
+                if (columnName == "xuid") {
+                    impl->rowXuidSlot = static_cast<int>(i);
+                    continue;
+                }
+                if (!columnName.ends_with(xuidSuffix))
+                    continue;
+
+                std::string base = columnName.substr(0, columnName.size() - xuidSuffix.size());
+                std::optional<std::size_t> source;
+                for (std::size_t j = 0; j < impl->columns.size(); ++j) {
+                    if (impl->columns[j].name == base + "_uuid" || impl->columns[j].name == base) {
+                        source = j;
+                        break;
+                    }
+                }
+                if (source.has_value() && *source != i)
+                    impl->refXuidSlots.emplace_back(*source, i);
+            }
+
             impl->typeName = spec.typeName;
             if (impl->mode == TypedRowMode::Identity)
                 impl->typeName += "#id";
@@ -960,6 +1031,9 @@ namespace LOICollection::data {
                     return ll::makeStringError(wrote.error().message());
             }
 
+            if (store.syncEnabled())
+                LOICollection::data::sync::SyncRuntime::getInstance().registerTypedTable(store, table);
+
             return table;
         }
 
@@ -993,24 +1067,50 @@ namespace LOICollection::data {
             return this->mImpl->mode;
         }
 
+        std::uint32_t TypedTableCore::version() const noexcept {
+            return this->mImpl->version;
+        }
+
+        std::string_view TypedTableCore::typeName() const noexcept {
+            return this->mImpl->typeName;
+        }
+
+        std::vector<TypedTableCore::Column> const& TypedTableCore::columns() const noexcept {
+            return this->mImpl->columns;
+        }
+
         ll::Expected<void> TypedTableCore::setCell(
             std::string_view rowKey, PropKey key, BlockProp value) {
             auto root = this->mImpl->ensureRoot();
             if (!root.has_value())
                 return ll::makeStringError(root.error().message());
 
-            auto written = this->mImpl->writeRowAt(
-                root.value(), rowKey, std::span<const BlockProp>(&value, 1)
+            value.key = key;
+            std::vector<BlockProp> values{ value };
+            this->mImpl->enrichCells(rowKey, values);
+            std::sort(values.begin(), values.end(), [](BlockProp const& a, BlockProp const& b) {
+                return a.key < b.key;
+            });
+            values.erase(
+                std::unique(values.begin(), values.end(), [](BlockProp const& a, BlockProp const& b) {
+                    return a.key == b.key;
+                }),
+                values.end()
             );
-            if (!written.has_value())
-                return ll::makeStringError(written.error().message());
 
-            if (written.value()) {
-                bumpTypedTableRevision();
-                return {};
+            auto& store = *this->mImpl->store;
+            if (!store.syncEnabled()) {
+                auto written = this->mImpl->writeRowAt(root.value(), rowKey, values);
+                if (!written.has_value())
+                    return ll::makeStringError(written.error().message());
+
+                if (written.value()) {
+                    bumpTypedTableRevision();
+                    return {};
+                }
             }
 
-            auto batch = WriteBatch::begin(*this->mImpl->store);
+            auto batch = WriteBatch::begin(store);
             if (!batch.has_value())
                 return ll::makeStringError(batch.error().message());
 
@@ -1018,9 +1118,14 @@ namespace LOICollection::data {
             if (!id.has_value())
                 return ll::makeStringError(id.error().message());
 
-            auto result = this->mImpl->writeRow(*id, std::span<const BlockProp>(&value, 1));
+            auto result = this->mImpl->writeRow(*id, values);
             if (!result.has_value())
                 return ll::makeStringError(result.error().message());
+
+            LOICollection::data::sync::recordRow(
+                store, this->mImpl->name, rowKey,
+                LOICollection::data::sync::ChangeKind::Upsert, values
+            );
 
             auto committed = (*batch)->commit();
             if (!committed.has_value())
@@ -1087,7 +1192,30 @@ namespace LOICollection::data {
             if (!id.value().has_value())
                 return {};
 
-            auto removed = this->mImpl->store->control(*id.value(), BlockLifecycle::Deleted);
+            auto& store = *this->mImpl->store;
+            if (store.syncEnabled()) {
+                auto batch = WriteBatch::begin(store);
+                if (!batch.has_value())
+                    return ll::makeStringError(batch.error().message());
+
+                auto removed = (*batch)->control(*id.value(), BlockLifecycle::Deleted);
+                if (!removed.has_value())
+                    return ll::makeStringError(removed.error().message());
+
+                LOICollection::data::sync::recordRow(
+                    store, this->mImpl->name, rowKey,
+                    LOICollection::data::sync::ChangeKind::Delete, {}
+                );
+
+                auto committed = (*batch)->commit();
+                if (!committed.has_value())
+                    return ll::makeStringError(committed.error().message());
+
+                bumpTypedTableRevision();
+                return {};
+            }
+
+            auto removed = store.control(*id.value(), BlockLifecycle::Deleted);
             if (!removed.has_value())
                 return ll::makeStringError(removed.error().message());
 
@@ -1365,15 +1493,29 @@ namespace LOICollection::data {
             if (!root.has_value())
                 return ll::makeStringError(root.error().message());
 
-            auto written = this->mImpl->writeRowAt(root.value(), rowKey, values);
-            if (!written.has_value())
-                return ll::makeStringError(written.error().message());
-            if (written.value()) {
-                bumpTypedTableRevision();
-                return {};
+            this->mImpl->enrichCells(rowKey, values);
+            std::sort(values.begin(), values.end(), [](BlockProp const& a, BlockProp const& b) {
+                return a.key < b.key;
+            });
+            values.erase(
+                std::unique(values.begin(), values.end(), [](BlockProp const& a, BlockProp const& b) {
+                    return a.key == b.key;
+                }),
+                values.end()
+            );
+
+            auto& store = *this->mImpl->store;
+            if (!store.syncEnabled()) {
+                auto written = this->mImpl->writeRowAt(root.value(), rowKey, values);
+                if (!written.has_value())
+                    return ll::makeStringError(written.error().message());
+                if (written.value()) {
+                    bumpTypedTableRevision();
+                    return {};
+                }
             }
 
-            auto batch = WriteBatch::begin(*this->mImpl->store);
+            auto batch = WriteBatch::begin(store);
             if (!batch.has_value())
                 return ll::makeStringError(batch.error().message());
 
@@ -1384,6 +1526,11 @@ namespace LOICollection::data {
             auto result = this->mImpl->writeRow(*id, values);
             if (!result.has_value())
                 return ll::makeStringError(result.error().message());
+
+            LOICollection::data::sync::recordRow(
+                store, this->mImpl->name, rowKey,
+                LOICollection::data::sync::ChangeKind::Upsert, values
+            );
 
             auto committed = (*batch)->commit();
             if (!committed.has_value())
@@ -1772,6 +1919,7 @@ namespace LOICollection::data {
         }
 
         ll::Expected<bool> TypedTableBatch::commit() {
+            auto& store = *mOwner->mImpl->store;
             for (auto& [rowKey, cells] : mPending) {
                 if (mDeleted.contains(rowKey))
                     continue;
@@ -1785,13 +1933,25 @@ namespace LOICollection::data {
                 for (auto const& [key, prop] : cells)
                     values.push_back(prop);
 
+                mOwner->mImpl->enrichCells(rowKey, values);
                 std::sort(values.begin(), values.end(), [](BlockProp const& a, BlockProp const& b) {
                     return a.key < b.key;
                 });
+                values.erase(
+                    std::unique(values.begin(), values.end(), [](BlockProp const& a, BlockProp const& b) {
+                        return a.key == b.key;
+                    }),
+                    values.end()
+                );
 
                 auto result = mOwner->mImpl->writeRow(*id, values);
                 if (!result.has_value())
                     return ll::makeStringError(result.error().message());
+
+                LOICollection::data::sync::recordRow(
+                    store, mOwner->mImpl->name, rowKey,
+                    LOICollection::data::sync::ChangeKind::Upsert, values
+                );
             }
 
             for (auto const& rowKey : mDeleted) {
@@ -1804,6 +1964,11 @@ namespace LOICollection::data {
                 auto result = mTransaction->control(*id.value(), BlockLifecycle::Deleted);
                 if (!result.has_value())
                     return ll::makeStringError(result.error().message());
+
+                LOICollection::data::sync::recordRow(
+                    store, mOwner->mImpl->name, rowKey,
+                    LOICollection::data::sync::ChangeKind::Delete, {}
+                );
             }
 
             auto committed = mTransaction->commit();
@@ -1827,6 +1992,38 @@ namespace LOICollection::data {
         auto root = store.load(0, name);
         if (!root.has_value())
             return ll::makeStringError(root.error().message());
+
+        if (store.syncEnabled()) {
+            auto ids = store.children(root.value().id, kTypedRowKind);
+            if (!ids.has_value())
+                return ll::makeStringError(ids.error().message());
+
+            auto batch = WriteBatch::begin(store);
+            if (!batch.has_value())
+                return ll::makeStringError(batch.error().message());
+
+            for (auto id : ids.value()) {
+                auto record = store.load(id);
+                if (!record.has_value() || record.value().state == BlockLifecycle::Deleted)
+                    continue;
+
+                auto removed = (*batch)->control(id, BlockLifecycle::Deleted);
+                if (!removed.has_value())
+                    return ll::makeStringError(removed.error().message());
+
+                LOICollection::data::sync::recordRow(
+                    store, name, record.value().name,
+                    LOICollection::data::sync::ChangeKind::Delete, {}
+                );
+            }
+
+            auto committed = (*batch)->commit();
+            if (!committed.has_value())
+                return ll::makeStringError(committed.error().message());
+
+            bumpTypedTableRevision();
+            return {};
+        }
 
         auto removed = store.controlChildren(root.value().id, BlockLifecycle::Deleted);
         if (!removed.has_value())

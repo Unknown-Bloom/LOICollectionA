@@ -1,5 +1,7 @@
 #include <atomic>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ranges>
 #include <string>
@@ -86,6 +88,8 @@ namespace LOICollection::server::Plugins {
 
     struct NoticePlugin::Impl {
         LRUKCache<std::string, bool> CloseCache;
+        std::mutex CacheMutex;
+        std::uint64_t CacheRevision = 0;
 
         std::atomic<bool> mRegistered{ false };
         std::atomic<bool> mLoaded{ false };
@@ -104,6 +108,15 @@ namespace LOICollection::server::Plugins {
         ll::event::ListenerPtr NoticeDeleteEventListener;
 
         Impl() : CloseCache(100, 100) {}
+
+        void refreshCache() {
+            auto revision = LOICollection::data::typedTableRevision();
+            std::lock_guard lock(this->CacheMutex);
+            if (this->CacheRevision == revision)
+                return;
+            this->CloseCache.clear();
+            this->CacheRevision = revision;
+        }
     };
 
     NoticePlugin::NoticePlugin() : mImpl(std::make_unique<Impl>()) {};
@@ -600,6 +613,7 @@ namespace LOICollection::server::Plugins {
 
         std::string uuid = player.getUuid().asString();
 
+        this->mImpl->refreshCache();
         if (auto cached = this->mImpl->CloseCache.get(uuid); cached.has_value())
             return *cached.value();
 

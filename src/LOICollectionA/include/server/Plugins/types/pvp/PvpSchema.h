@@ -6,7 +6,7 @@ namespace LOICollection::server::Plugins {
 
     using LOICollection::data::TypedTable;
 
-    enum class PvpCol { name, enable };
+    enum class PvpCol { name, enable, xuid };
 
 }
 
@@ -14,7 +14,7 @@ namespace LOICollection::data {
 
     template <>
     struct TypedColumn<LOICollection::server::Plugins::PvpCol> {
-        using Types = std::tuple<std::string, bool>;
+        using Types = std::tuple<std::string, bool, std::string>;
     };
 
 }

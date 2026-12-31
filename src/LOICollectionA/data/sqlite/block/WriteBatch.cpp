@@ -20,6 +20,8 @@
 
 #include "LOICollectionA/data/sqlite/block/WriteBatch.h"
 
+#include "LOICollectionA/data/sync/SyncCapture.h"
+
 std::string WriteBatch::nextSavepoint() {
     static std::atomic<std::uint64_t> seq{0};
     return "wb_sp_" + std::to_string(seq.fetch_add(1, std::memory_order_relaxed) + 1);
@@ -37,7 +39,9 @@ ll::Expected<std::unique_ptr<WriteBatch>> WriteBatch::begin(BlockStore& store) {
             WriteBatch::nextSavepoint()
         );
 
-        return std::unique_ptr<WriteBatch>(new WriteBatch(store, std::move(txn)));
+        auto batch = std::unique_ptr<WriteBatch>(new WriteBatch(store, std::move(txn)));
+        batch->mSync = LOICollection::data::sync::beginWriteScope(store, true);
+        return batch;
     }
 
     if (!pool->tryAcquireWrite(kAcquireTimeoutMs))
@@ -71,11 +75,20 @@ ll::Expected<std::unique_ptr<WriteBatch>> WriteBatch::begin(BlockStore& store) {
         return ll::makeStringError("begin transaction failed");
     }
 
+    batch->mSync = LOICollection::data::sync::beginWriteScope(store, false);
     return batch;
 }
 
 WriteBatch::WriteBatch(BlockStore& store, std::unique_ptr<StorageTransaction> txn) : mStore(&store), mTxn(std::move(txn)) {}
-WriteBatch::~WriteBatch() = default;
+
+WriteBatch::~WriteBatch() {
+    if (this->mSync)
+        this->mSync->abort();
+}
+
+SQLiteConnection& WriteBatch::connection() const {
+    return *this->mTxn->connection();
+}
 
 void WriteBatch::assertOwner() const noexcept {
 #ifndef NDEBUG
@@ -399,13 +412,27 @@ ll::Expected<bool> WriteBatch::commit() {
 
     mFinished = true;
 
+    if (this->mSync) {
+        auto prepared = this->mSync->prepare(*this->mTxn->connection());
+        if (!prepared.has_value()) {
+            this->mSync->abort();
+            (void)this->mTxn->rollback();
+            return ll::makeStringError(prepared.error().message());
+        }
+    }
+
     std::vector<std::unique_lock<std::shared_mutex>> gates;
     if (mStore)
         gates = mStore->mGate.lockAll();
 
     auto ok = mTxn->commit();
-    if (ok.has_value())
+    if (ok.has_value()) {
+        if (this->mSync)
+            this->mSync->commit();
         this->runInvalidation();
+    } else if (this->mSync) {
+        this->mSync->abort();
+    }
 
     return ok;
 }
@@ -426,8 +453,11 @@ ll::Expected<bool> WriteBatch::rollback() {
         gates = mStore->mGate.lockAll();
 
     auto ok = mTxn->rollback();
-    if (ok.has_value())
+    if (ok.has_value()) {
+        if (this->mSync)
+            this->mSync->abort();
         this->runInvalidation();
+    }
 
     return ok;
 }

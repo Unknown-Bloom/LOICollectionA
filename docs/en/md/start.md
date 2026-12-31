@@ -20,7 +20,7 @@ lip install github.com/Unknown-Bloom/LOICollectionA
 - To install a specific version, run the following command
 
 ```bash
-lip install github.com/Unknown-Bloom/LOICollectionA@v1.18.1
+lip install github.com/Unknown-Bloom/LOICollectionA@v1.19.0
 ```
 
 - To update the version, run the following command

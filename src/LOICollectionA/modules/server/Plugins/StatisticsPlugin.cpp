@@ -262,7 +262,27 @@ namespace LOICollection::server::Plugins {
 
         std::mutex mCacheMutex;
         std::mutex mFlushMutex;
+        std::uint64_t mCacheRevision = 0;
         std::unordered_map<std::string, std::unordered_map<StatisticsCol, CachedValue>> mCache;
+
+        void refreshCacheLocked() {
+            auto revision = LOICollection::data::typedTableRevision();
+            if (this->mCacheRevision == revision)
+                return;
+            this->mCacheRevision = revision;
+            for (auto it = this->mCache.begin(); it != this->mCache.end();) {
+                for (auto columnIt = it->second.begin(); columnIt != it->second.end();) {
+                    if (!columnIt->second.dirty)
+                        columnIt = it->second.erase(columnIt);
+                    else
+                        ++columnIt;
+                }
+                if (it->second.empty())
+                    it = this->mCache.erase(it);
+                else
+                    ++it;
+            }
+        }
 
         std::atomic<bool> mRegistered{ false };
         std::atomic<bool> mLoaded{ false };
@@ -336,6 +356,7 @@ namespace LOICollection::server::Plugins {
         std::unordered_map<std::string, std::unordered_map<StatisticsCol, int>> snapshot;
         {
             std::lock_guard lock(this->mImpl->mCacheMutex);
+            this->mImpl->refreshCacheLocked();
             for (auto const& [uuid, columns] : this->mImpl->mCache) {
                 for (auto const& [column, entry] : columns) {
                     if (entry.dirty)
@@ -815,6 +836,7 @@ namespace LOICollection::server::Plugins {
         std::unordered_map<std::string, int> cached;
         {
             std::lock_guard lock(this->mImpl->mCacheMutex);
+            this->mImpl->refreshCacheLocked();
             for (auto const& [uuid, columns] : this->mImpl->mCache) {
                 if (auto it = columns.find(column); it != columns.end())
                     cached.emplace(uuid, it->second.value);
@@ -869,6 +891,7 @@ namespace LOICollection::server::Plugins {
         StatisticsCol column = toStatisticsColumn(type);
         {
             std::lock_guard lock(this->mImpl->mCacheMutex);
+            this->mImpl->refreshCacheLocked();
             if (auto it = this->mImpl->mCache.find(uuid); it != this->mImpl->mCache.end()) {
                 if (auto columnIt = it->second.find(column); columnIt != it->second.end())
                     return columnIt->second.value;
@@ -902,6 +925,7 @@ namespace LOICollection::server::Plugins {
         StatisticsCol column = toStatisticsColumn(type);
         {
             std::lock_guard lock(this->mImpl->mCacheMutex);
+            this->mImpl->refreshCacheLocked();
             if (auto it = this->mImpl->mCache.find(uuid); it != this->mImpl->mCache.end()) {
                 if (auto columnIt = it->second.find(column); columnIt != it->second.end()) {
                     columnIt->second.value = saturatingAdd(columnIt->second.value, value);
@@ -989,6 +1013,7 @@ namespace LOICollection::server::Plugins {
         {
             std::lock_guard lock(this->mImpl->mCacheMutex);
             this->mImpl->mCache.clear();
+            this->mImpl->mCacheRevision = 0;
         }
 
         return true;

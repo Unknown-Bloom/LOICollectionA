@@ -1853,3 +1853,19 @@ ll::Expected<void> BlockStore::metaDel(std::string_view key) {
 
     return {};
 }
+
+void BlockStore::setDataset(std::string dataset) {
+    this->mDataset = std::move(dataset);
+}
+
+std::string_view BlockStore::dataset() const noexcept {
+    return this->mDataset;
+}
+
+void BlockStore::setSyncEnabled(bool enabled) noexcept {
+    this->mSyncEnabled.store(enabled, std::memory_order_release);
+}
+
+bool BlockStore::syncEnabled() const noexcept {
+    return this->mSyncEnabled.load(std::memory_order_acquire);
+}

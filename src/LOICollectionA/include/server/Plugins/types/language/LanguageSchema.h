@@ -6,7 +6,7 @@ namespace LOICollection::server::Plugins {
 
     using LOICollection::data::TypedTable;
 
-    enum class LanguageCol { name, value };
+    enum class LanguageCol { name, value, xuid };
 
 }
 
@@ -14,7 +14,7 @@ namespace LOICollection::data {
 
     template <>
     struct TypedColumn<LOICollection::server::Plugins::LanguageCol> {
-        using Types = std::tuple<std::string, std::string>;
+        using Types = std::tuple<std::string, std::string, std::string>;
     };
 
 }

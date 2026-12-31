@@ -302,9 +302,57 @@ namespace Config {
         bool OrderedUI = false;
     };
 
+
+    struct C_DatabaseSyncNode {
+        std::uint64_t NodeId = 0;
+        std::string Address;
+        std::uint16_t Port = 0;
+    };
+
+    struct C_DatabaseSyncTree {
+        int MaxDepth = 3;
+        int MaxChildren = 8;
+    };
+
+    struct C_DatabaseSyncElection {
+        int HeartbeatMs = 500;
+        int ElectionTimeoutMinMs = 1200;
+        int ElectionTimeoutMaxMs = 2400;
+        int LeaseTtlMs = 3000;
+    };
+
+    struct C_DatabaseSyncJournal {
+        int RetentionHours = 72;
+        int MaxEntries = 200000;
+    };
+
+    struct C_DatabaseSyncTransport {
+        int FlushIntervalMs = 50;
+        long long BatchBytes = 262144;
+        long long MaxFrameBytes = 8388608;
+    };
+
+    struct C_DatabaseSync {
+        bool Enabled = false;
+        std::uint64_t NodeId = 1;
+        std::string BindAddress = "127.0.0.1";
+        std::uint16_t Port = 24457;
+        std::string Secret;
+        std::vector<C_DatabaseSyncNode> Nodes{};
+        std::vector<std::string> Datasets{
+            "settings", "blacklist", "mute", "chat", "market", "statistics", "tpa"
+        };
+        int PlayerShards = 64;
+        C_DatabaseSyncTree Tree;
+        C_DatabaseSyncElection Election;
+        C_DatabaseSyncJournal Journal;
+        C_DatabaseSyncTransport Transport;
+    };
+
     struct C_ServerConfig {
         C_ServerPlugins Plugins;
         C_ServerProtableTool ProtableTool;
+        C_DatabaseSync DatabaseSync;
     };
 
     struct C_ScriptPermission {

@@ -210,6 +210,9 @@ namespace LOICollection::data {
             [[nodiscard]] CellAffinity columnAffinity(std::size_t slot) const noexcept;
             [[nodiscard]] std::optional<std::size_t> columnIndex(std::string_view column) const noexcept;
             [[nodiscard]] TypedRowMode mode() const noexcept;
+            [[nodiscard]] std::uint32_t version() const noexcept;
+            [[nodiscard]] std::string_view typeName() const noexcept;
+            [[nodiscard]] std::vector<Column> const& columns() const noexcept;
 
             [[nodiscard]] ll::Expected<void> setCell(std::string_view rowKey, PropKey key, BlockProp value);
             [[nodiscard]] ll::Expected<std::optional<BlockProp>> getCell(std::string_view rowKey, PropKey key);

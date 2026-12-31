@@ -15,6 +15,7 @@
 #include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sqlite/block/BlockStore.h"
 #include "LOICollectionA/data/sqlite/block/Payload.h"
+#include "LOICollectionA/data/sync/SyncCapture.h"
 
 class StorageTransaction;
 
@@ -78,6 +79,8 @@ public:
     LOICOLLECTION_A_NDAPI ll::Expected<bool> commit();
     LOICOLLECTION_A_NDAPI ll::Expected<bool> rollback();
 
+    LOICOLLECTION_A_NDAPI SQLiteConnection& connection() const;
+
 private:
     explicit WriteBatch(BlockStore& store, std::unique_ptr<StorageTransaction> txn);
 
@@ -100,4 +103,6 @@ private:
     bool mFinished = false;
 
     std::thread::id mOwner = std::this_thread::get_id();
+
+    std::unique_ptr<LOICollection::data::sync::CaptureScope> mSync = nullptr;
 };

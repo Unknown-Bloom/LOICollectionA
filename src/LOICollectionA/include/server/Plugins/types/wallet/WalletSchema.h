@@ -6,14 +6,14 @@ namespace LOICollection::server::Plugins {
 
     using LOICollection::data::TypedTable;
 
-    enum class WalletCol { name, score, balance };
+    enum class WalletCol { name, score, balance, xuid };
     enum class WalletFeeCol { amount };
-    enum class WalletBankCol { principal, deposit_at, name };
+    enum class WalletBankCol { principal, deposit_at, name, xuid };
     enum class WalletLedgerCol { from_uuid, from_name, to_uuid, to_name,
-        amount, fee, type, time_ns, time };
+        amount, fee, type, time_ns, time, from_xuid, to_xuid };
     enum class RedEnvelopeCol { chat_key, sender_uuid, sender_name,
-        capacity, total, count, people, targets, expire_at };
-    enum class RedEnvelopeGrabCol { name, amount };
+        capacity, total, count, people, targets, expire_at, sender_xuid };
+    enum class RedEnvelopeGrabCol { name, amount, xuid };
 
 }
 
@@ -21,7 +21,7 @@ namespace LOICollection::data {
 
     template <>
     struct TypedColumn<LOICollection::server::Plugins::WalletCol> {
-        using Types = std::tuple<std::string, long long, long long>;
+        using Types = std::tuple<std::string, long long, long long, std::string>;
     };
     template <>
     struct TypedColumn<LOICollection::server::Plugins::WalletFeeCol> {
@@ -29,23 +29,25 @@ namespace LOICollection::data {
     };
     template <>
     struct TypedColumn<LOICollection::server::Plugins::WalletBankCol> {
-        using Types = std::tuple<long long, long long, std::string>;
+        using Types = std::tuple<long long, long long, std::string, std::string>;
     };
     template <>
     struct TypedColumn<LOICollection::server::Plugins::WalletLedgerCol> {
         using Types = std::tuple<
             std::string, std::string, std::string, std::string,
-            long long, long long, std::string, long long, std::string>;
+            long long, long long, std::string, long long, std::string,
+            std::string, std::string>;
     };
     template <>
     struct TypedColumn<LOICollection::server::Plugins::RedEnvelopeCol> {
         using Types = std::tuple<
             std::string, std::string, std::string,
-            long long, long long, long long, long long, std::string, long long>;
+            long long, long long, long long, long long, std::string, long long,
+            std::string>;
     };
     template <>
     struct TypedColumn<LOICollection::server::Plugins::RedEnvelopeGrabCol> {
-        using Types = std::tuple<std::string, long long>;
+        using Types = std::tuple<std::string, long long, std::string>;
     };
 
 }

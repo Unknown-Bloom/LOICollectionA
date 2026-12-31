@@ -1,7 +1,7 @@
 # 架构概览
 
 > [!NOTE]
-> 以下内容取自 LOICollectionA 1.18.0 的代码结构，对于后续版本可能会有所不同。
+> 以下内容取自 LOICollectionA 1.19.0 的代码结构，对于后续版本可能会有所不同。
 
 LOICollectionA 是一个基于 [LeviLamina](https://github.com/LiteLDev/LeviLamina) 的 C++ 插件（NativeMod），整体采用**微内核架构**：核心只负责配置加载、服务注册与模块调度，所有功能以 **模块（Module）** 为单位独立实现，可在配置文件中按需开关。
 
@@ -17,10 +17,10 @@ LL_REGISTER_MOD(LOICollection::A, LOICollection::A::getInstance());
 
 | 阶段 | 核心动作 | 对模块的调用 |
 | --- | --- | --- |
-| `load` | 计算配置版本 → 生成/合并/加载 `config.json` → 注册配置与路径服务 → 打开 `settings.db` → 加载 `gui/permission.json` 并注册沙箱权限与脚本存储服务 → 初始化语言目录 | 逐个调用模块 `load()` |
-| `enable` | 设置默认语言 → 编译 LOICollectionAPI 脚本 → 启动 `ProcSchedulerDriver` → 按 `LanguageServer.enabled` 启动 LSP | 逐个调用模块 `registry()` |
-| `disable` | 停止调度器与 LSP → 释放全部 UI | 逐个调用模块 `unregistry()` |
-| `unload` | — | 逐个调用模块 `unload()` |
+| `load` | 计算配置版本 → 生成/合并/加载 `config.json` → 注册配置与路径服务 → 按 `DatabaseSync` 配置同步运行时 → 打开 `settings.db` → 加载 `gui/permission.json` 并注册沙箱权限与脚本存储服务 → 初始化语言目录 | 逐个调用模块 `load()` |
+| `enable` | 设置默认语言 → 编译 LOICollectionAPI 脚本 → 启动 `ProcSchedulerDriver` → 按 `LanguageServer.enabled` 启动 LSP → 启动数据库同步服务 | 逐个调用模块 `registry()` |
+| `disable` | 停止数据库同步服务与调度器、LSP → 释放全部 UI | 逐个调用模块 `unregistry()` |
+| `unload` | 释放数据库同步运行时 | 逐个调用模块 `unload()` |
 
 > [!TIP]
 > 模块的四个阶段并非"开关"关系：`load`/`unload` 负责**资源生命周期**（数据库、日志、路径），`registry`/`unregistry` 负责**运行时注册**（命令、事件、UI）。详见 [模块开发指南](./module.md)。
@@ -97,7 +97,7 @@ auto svc = ServiceProvider::getInstance().getService<TService>(name);
 
 ## 配置系统
 
-- 配置结构定义在 `src/LOICollectionA/ConfigPlugin.h`（嵌套结构 `C_Config` → `C_ServerConfig` → `C_ServerPlugins` / `C_ServerProtableTool`，另含 `C_ClientConfig`、`C_ScriptPermission` 与 `C_LanguageServer`）
+- 配置结构定义在 `src/LOICollectionA/ConfigPlugin.h`（嵌套结构 `C_Config` → `C_ServerConfig` → `C_ServerPlugins` / `C_ServerProtableTool`，另含 `C_ClientConfig`、`C_ScriptPermission`、`C_LanguageServer` 与 `C_DatabaseSync`）
 - 配置版本由插件版本号哈希生成（`SynchronousPluginConfigVersion`）
 - 升级插件时，代码中的默认配置通过 `MergePatch` **递归合并**进现有 `config.json`：新增键自动补入，已有键保留用户取值
 - 详细配置项说明见 [数据文件](../md/data.md)
@@ -111,7 +111,8 @@ src/LOICollectionA/
 ├─ base/                     # 基础设施：ServiceContainer、ServiceProvider、
 │                            #   ReadOnlyWrapper、LRUKCache、Throttle、ScopeGuard
 ├─ data/                     # 数据层：sqlite/ 块存储（BlockStore + WriteBatch +
-│                            #   BlockRepository）、JsonStorage
+│                            #   BlockRepository）、sync/（多服同步：选举、树形分发、
+│                            #   日志、身份映射）、JsonStorage
 ├─ frontend/                 # LCUI 脚本引擎：Lexer、Parser、SemanticAnalyzer、
 │   │                        #   AST、Callback（原生绑定注册表）、ir/（编译器、VM、优化器）
 │   ├─ semantic/             # 语义检查：类型解析、声明/表达式/调用/语句检查，
@@ -172,6 +173,10 @@ ConnectionPool               # SQLite 连接池（WAL 模式）
 
 所有方法统一返回 `ll::Expected<T>`，用 `and_then` / `transform` / `or_else` 链式处理，不使用异常。用法详见 [模块开发指南](./module.md) 的"数据层"章节，以及完整的 [SQLite 层使用教程](./sqlite.md)。
 
+### 多服同步层
+
+1.19.0 起，`data/sync/` 在数据层之上提供可选的数据库多服同步（由 `ServerConfig.DatabaseSync` 控制，默认关闭）。`BlockRepository::open` 会为命中 `Datasets` 的数据库挂载同步状态并创建 `_sync_*` 系统表；`TypedTable` / `WriteBatch` / `TimeFold` 在提交时捕获逻辑行变更并写入 `_sync_journal`，节点间通过 Raft-lite 选举与树形分发收敛；玩家相关表在枚举末尾追加可选的 `xuid` / `*_xuid` 列作为跨服身份。详见 [数据库多服同步](./sync.md)。
+
 > [!WARNING]
 > 数据层约束：**`VACUUM` 等少数语句不能在事务内执行**，必须走 `BlockRepository::exec()`（自动提交）；而 `CREATE` / `DROP TABLE` / `CREATE INDEX` 等 DDL 在 SQLite 中是事务性的，可以安全地与 DML 放在同一个 `WriteBatch` 里。**事务开着时不要调用 `repo->exec()`**——它会另取一条连接，撞上本事务持有的写锁。事务内的读取会复用事务自己的连接，不会向池子再申请。另外，所有单条写路径（`createBlock` / `upsertRow` / `setProp` / `link` / `exec` 等）与 `WriteBatch` 共用同一把池级写锁，全库同一时刻只有一个写者，超时 5 秒返回 `timed out waiting for the database write lock`。详见教程第 9 节。
 
@@ -187,6 +192,7 @@ ConnectionPool               # SQLite 连接池（WAL 模式）
 | `data/statistics.db` | Statistics | 玩家统计 |
 | `data/tpa.db` | Tpa | 传送请求 |
 | `data/behaviorevent.db` | BehaviorEvent | 行为事件日志（`Identity` 模式强类型表；方块与实体恢复数据以二进制 NBT 存在 `block` / `entity` 的 `Blob` 列，旧文本记录仍可读取） |
+| `data/sync/identity.db` | 全局（仅本机） | 本地身份映射：`uuid ↔ xuid` 与玩家名，不参与同步 |
 
 `Config`、`Notice`（`notice.json`）与 `Cdk`（`cdk.json`）不走块存储，仍使用 `JsonStorage`，可直接编辑。
 

@@ -8,9 +8,24 @@
 #include "LOICollectionA/data/sqlite/block/WriteBatch.h"
 #include "LOICollectionA/data/sqlite/block/TimeFold.h"
 
+#include "LOICollectionA/data/sync/SyncCapture.h"
+#include "LOICollectionA/data/sync/SyncRuntime.h"
+
 namespace LOICollection::data::detail {
-    ll::Expected<void> eraseTimeFoldRows(WriteBatch& batch, std::span<const BlockId> ids) {
+    ll::Expected<void> eraseTimeFoldRows(
+        WriteBatch& batch, BlockStore& store, std::string_view foldName, std::span<const BlockId> ids
+    ) {
         for (BlockId id : ids) {
+            if (store.syncEnabled()) {
+                auto record = store.load(id);
+                if (record.has_value() && record.value().state != BlockLifecycle::Deleted) {
+                    LOICollection::data::sync::recordRow(
+                        store, LOICollection::data::sync::timeFoldTable(foldName), record.value().name,
+                        LOICollection::data::sync::ChangeKind::Delete, {}
+                    );
+                }
+            }
+
             BlockProp param;
             param.type = PayloadType::Int;
             param.intValue = id;
@@ -29,7 +44,9 @@ namespace LOICollection::data::detail {
         return {};
     }
 
-    ll::Expected<void> eraseTimeFoldRows(BlockRepository& repo, std::span<const BlockId> ids) {
+    ll::Expected<void> eraseTimeFoldRows(
+        BlockRepository& repo, std::string_view foldName, std::span<const BlockId> ids
+    ) {
         if (ids.empty())
             return {};
 
@@ -37,7 +54,7 @@ namespace LOICollection::data::detail {
         if (!batch.has_value())
             return ll::makeStringError(batch.error().message());
 
-        auto erased = eraseTimeFoldRows(**batch, ids);
+        auto erased = eraseTimeFoldRows(**batch, repo.store(), foldName, ids);
         if (!erased.has_value())
             return ll::forwardError(erased.error());
 
@@ -128,6 +145,9 @@ namespace LOICollection::data {
         if (!maxKey.has_value())
             return ll::makeStringError(maxKey.error().message());
 
+        if (repo.store().syncEnabled())
+            LOICollection::data::sync::SyncRuntime::getInstance().registerTimeFold(repo.store(), name);
+
         return TimeFold(
             repo,
             std::string(name),
@@ -196,6 +216,19 @@ namespace LOICollection::data {
     ll::Expected<void> TimeFold::add(
         WriteBatch& batch, std::string_view group, std::int64_t atNs, std::int64_t value
     ) {
+        if (mRepo.store().syncEnabled()) {
+            auto current = this->get(group, atNs);
+            if (!current.has_value())
+                return ll::makeStringError(current.error().message());
+
+            TimeFoldValue next;
+            next.count = current.value().count + 1;
+            next.sum = current.value().sum + value;
+            next.min = current.value().count == 0 ? value : std::min(current.value().min, value);
+            next.max = current.value().count == 0 ? value : std::max(current.value().max, value);
+            return this->put(batch, group, atNs, next);
+        }
+
         std::int64_t bucket = bucketStart(atNs);
 
         auto row = batch.upsertRow(mRoot, rowKey(group, bucket));
@@ -284,6 +317,20 @@ namespace LOICollection::data {
         if (!written.has_value())
             return ll::forwardError(written.error());
 
+        if (mRepo.store().syncEnabled()) {
+            BlockProp cells[] = {
+                { 0, PayloadType::Int, bucket, 0.0, {} },
+                { 1, PayloadType::Int, value.count, 0.0, {} },
+                { 2, PayloadType::Int, value.sum, 0.0, {} },
+                { 3, PayloadType::Int, value.min, 0.0, {} },
+                { 4, PayloadType::Int, value.max, 0.0, {} }
+            };
+            LOICollection::data::sync::recordRow(
+                mRepo.store(), LOICollection::data::sync::timeFoldTable(mName),
+                rowKey(group, bucket), LOICollection::data::sync::ChangeKind::Upsert, cells
+            );
+        }
+
         return {};
     }
 
@@ -348,7 +395,7 @@ namespace LOICollection::data {
             return ll::makeStringError(batch.error().message());
 
         if (!stale.value().empty()) {
-            auto erased = detail::eraseTimeFoldRows(**batch, stale.value());
+            auto erased = detail::eraseTimeFoldRows(**batch, mRepo.store(), mName, stale.value());
             if (!erased.has_value())
                 return ll::forwardError(erased.error());
         }
@@ -378,7 +425,7 @@ namespace LOICollection::data {
         if (!ids.has_value())
             return ll::makeStringError(ids.error().message());
 
-        return detail::eraseTimeFoldRows(mRepo, ids.value());
+        return detail::eraseTimeFoldRows(mRepo, mName, ids.value());
     }
 
     ll::Expected<void> TimeFold::clear() {
@@ -386,7 +433,7 @@ namespace LOICollection::data {
         if (!ids.has_value())
             return ll::makeStringError(ids.error().message());
 
-        return detail::eraseTimeFoldRows(mRepo, ids.value());
+        return detail::eraseTimeFoldRows(mRepo, mName, ids.value());
     }
 
     ll::Expected<void> clearTimeFold(BlockRepository& repo, std::string_view name) {
@@ -401,6 +448,6 @@ namespace LOICollection::data {
         if (!ids.has_value())
             return ll::makeStringError(ids.error().message());
 
-        return detail::eraseTimeFoldRows(repo, ids.value());
+        return detail::eraseTimeFoldRows(repo, name, ids.value());
     }
 }

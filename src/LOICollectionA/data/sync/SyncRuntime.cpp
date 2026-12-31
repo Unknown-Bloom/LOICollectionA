@@ -1,0 +1,421 @@
+#include <algorithm>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <ll/api/Expected.h>
+#include <ll/api/io/Logger.h>
+#include <ll/api/io/LoggerRegistry.h>
+
+#include "LOICollectionA/data/sqlite/block/BlockStore.h"
+
+#include "LOICollectionA/data/sync/IdentityStore.h"
+#include "LOICollectionA/data/sync/SqliteSyncSource.h"
+#include "LOICollectionA/data/sync/SyncJournal.h"
+#include "LOICollectionA/data/sync/SyncRuntime.h"
+#include "LOICollectionA/data/sync/SyncService.h"
+#include "LOICollectionA/data/sync/SyncSource.h"
+
+namespace LOICollection::data::sync {
+    namespace detail {
+        std::shared_ptr<ll::io::Logger> syncLogger() {
+            return ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
+        }
+
+        TableSchema schemaOfCore(BlockStore& store, LOICollection::data::detail::TypedTableCore const& core) {
+            TableSchema schema;
+            schema.dataset = std::string(store.dataset());
+            schema.name = std::string(core.name());
+            schema.version = core.version();
+            schema.typeName = std::string(core.typeName());
+            schema.mode = core.mode() == TypedRowMode::Identity ? 1 : 0;
+            schema.columns.reserve(core.columns().size());
+            for (auto const& column : core.columns()) {
+                ColumnSchema out;
+                out.name = column.name;
+                out.indexed = column.indexed;
+                switch (column.affinity) {
+                    case CellAffinity::Integer: out.affinity = ColumnAffinity::Integer; break;
+                    case CellAffinity::Real: out.affinity = ColumnAffinity::Real; break;
+                    case CellAffinity::Blob: out.affinity = ColumnAffinity::Blob; break;
+                    default: out.affinity = ColumnAffinity::Text; break;
+                }
+                schema.columns.push_back(std::move(out));
+            }
+            return schema;
+        }
+    }
+
+    SyncRuntime::SyncRuntime() = default;
+    SyncRuntime::~SyncRuntime() = default;
+
+    SyncRuntime& SyncRuntime::getInstance() {
+        static SyncRuntime instance;
+        return instance;
+    }
+
+    ll::Expected<void> SyncRuntime::configure(SyncConfig const& config, std::filesystem::path const& dataDir) {
+        auto validated = config.validate();
+        if (!validated.has_value())
+            return ll::forwardError(validated.error());
+
+        if (!config.enabled) {
+            this->mMutex.lock();
+            this->mConfig = config;
+            this->mDataDir = dataDir;
+            this->mConfigured = false;
+            this->mMutex.unlock();
+            return {};
+        }
+
+        std::vector<std::string> datasets;
+        datasets.reserve(config.datasets.size());
+        for (auto const& item : config.datasets) {
+            if (item.empty())
+                continue;
+            if (item.starts_with("json:")) {
+                detail::syncLogger()->warn("DatabaseSync dataset '{}' uses json source, ignored in this version", item);
+                continue;
+            }
+            if (item == "behaviorevent") {
+                detail::syncLogger()->warn("DatabaseSync dataset '{}' is excluded from synchronization", item);
+                continue;
+            }
+            if (std::find(datasets.begin(), datasets.end(), item) == datasets.end())
+                datasets.push_back(item);
+        }
+
+        SyncConfig effective = config;
+        effective.datasets = std::move(datasets);
+
+        auto identity = IdentityStore::getInstance().open(dataDir / "sync" / "identity.db");
+        if (!identity.has_value())
+            return ll::forwardError(identity.error());
+
+        SyncSourceRegistry::getInstance().registerSource(
+            "sqlite", std::make_shared<SqliteSyncSource>()
+        );
+
+        {
+            std::lock_guard lock(this->mMutex);
+            this->mConfig = std::move(effective);
+            this->mDataDir = dataDir;
+            this->mConfigured = true;
+        }
+
+        if (this->mConfig.nodes.size() % 2 == 0)
+            detail::syncLogger()->warn(
+                "DatabaseSync has an even number of voters ({}), majority requires {}",
+                this->mConfig.nodes.size(), this->mConfig.nodes.size() / 2 + 1
+            );
+
+        return {};
+    }
+
+    void SyncRuntime::shutdown() {
+        std::unique_ptr<SyncService> service;
+        {
+            std::lock_guard lock(this->mMutex);
+            service = std::move(this->mService);
+        }
+        if (service) {
+            service->stop();
+            service.reset();
+        }
+
+        std::unordered_map<std::string, std::unique_ptr<DatasetState>> datasets;
+        {
+            std::lock_guard lock(this->mMutex);
+            datasets = std::move(this->mDatasets);
+            this->mConfigured = false;
+        }
+        for (auto& [name, dataset] : datasets) {
+            if (dataset && dataset->store)
+                dataset->store->setSyncEnabled(false);
+        }
+        datasets.clear();
+
+        IdentityStore::getInstance().close();
+    }
+
+    bool SyncRuntime::enabled() const noexcept {
+        std::lock_guard lock(this->mMutex);
+        return this->mConfigured && this->mConfig.enabled;
+    }
+
+    SyncConfig const& SyncRuntime::config() const noexcept {
+        return this->mConfig;
+    }
+
+    std::filesystem::path const& SyncRuntime::dataDir() const noexcept {
+        return this->mDataDir;
+    }
+
+    void SyncRuntime::mountDataset(std::string_view dataset, BlockStore& store) {
+        if (!this->enabled() || !this->mConfig.hasDataset(dataset))
+            return;
+
+        auto ensured = journal::ensureTables(store);
+        if (!ensured.has_value()) {
+            this->logError("Failed to initialize sync tables for dataset '" + std::string(dataset) + "': " + ensured.error().message());
+            store.setSyncEnabled(false);
+            return;
+        }
+
+        auto state = std::make_unique<DatasetState>();
+        state->name = std::string(dataset);
+        state->store = &store;
+
+        auto hlc = journal::loadHlc(store);
+        if (hlc.has_value() && hlc->has_value())
+            state->hlc.reset(**hlc);
+
+        auto applied = journal::readApplied(store, this->mConfig.nodeId);
+        if (applied.has_value())
+            state->lastSeq = applied.value();
+
+        auto baseline = journal::readState(store, "baseline_ready");
+        if (baseline.has_value() && baseline->has_value() && **baseline == "1")
+            state->baselineReady = true;
+
+        store.setDataset(std::string(dataset));
+        store.setSyncEnabled(true);
+
+        std::lock_guard lock(this->mMutex);
+        this->mDatasets[std::string(dataset)] = std::move(state);
+    }
+
+    void SyncRuntime::registerTypedTable(BlockStore& store, LOICollection::data::detail::TypedTableCore const& core) {
+        if (!store.syncEnabled())
+            return;
+
+        auto* dataset = this->dataset(store.dataset());
+        if (dataset == nullptr)
+            return;
+
+        auto schema = detail::schemaOfCore(store, core);
+        {
+            std::lock_guard lock(dataset->mutex);
+            auto& entry = dataset->tables[std::string(core.name())];
+            entry.schema = schema;
+            entry.core = core;
+            entry.timeFold = false;
+        }
+
+        auto written = journal::writeSchema(store, schema);
+        if (!written.has_value())
+            this->logError("Failed to persist schema for table '" + std::string(core.name()) + "': " + written.error().message());
+    }
+
+    void SyncRuntime::registerTimeFold(BlockStore& store, std::string_view name) {
+        if (!store.syncEnabled())
+            return;
+
+        auto written = source::registerTimeFoldSchema(store, store.dataset(), name);
+        if (!written.has_value())
+            this->logError("Failed to register timefold schema '" + std::string(name) + "': " + written.error().message());
+    }
+
+    void SyncRuntime::claimPlayer(std::string const& xuid, std::string const& localUuid) {
+        if (!this->enabled() || xuid.empty() || localUuid.empty())
+            return;
+
+        for (auto* dataset : this->datasets()) {
+            std::vector<std::string> tables;
+            {
+                std::lock_guard lock(dataset->mutex);
+                for (auto const& [name, entry] : dataset->tables)
+                    if (!entry.timeFold && entry.schema.rowXuidSlot().has_value())
+                        tables.push_back(name);
+            }
+
+            for (auto const& table : tables) {
+                auto claimed = source::claimTable(*dataset, table, xuid, localUuid);
+                if (!claimed.has_value())
+                    this->logWarn(
+                        "Failed to claim table '" + table + "' for xuid " + xuid + ": " + claimed.error().message()
+                    );
+            }
+        }
+
+        std::lock_guard lock(this->mMutex);
+        if (this->mService)
+            this->mService->requestLease(xuid);
+    }
+
+    DatasetState* SyncRuntime::dataset(std::string_view name) noexcept {
+        std::lock_guard lock(this->mMutex);
+        auto it = this->mDatasets.find(std::string(name));
+        return it == this->mDatasets.end() ? nullptr : it->second.get();
+    }
+
+    std::vector<DatasetState*> SyncRuntime::datasets() {
+        std::vector<DatasetState*> out;
+        std::lock_guard lock(this->mMutex);
+        out.reserve(this->mDatasets.size());
+        for (auto const& [name, dataset] : this->mDatasets)
+            out.push_back(dataset.get());
+        return out;
+    }
+
+    std::optional<TableSchema> SyncRuntime::findTableSchema(
+        std::string_view datasetName, std::string_view table
+    ) const {
+        std::lock_guard lock(this->mMutex);
+        auto it = this->mDatasets.find(std::string(datasetName));
+        if (it == this->mDatasets.end())
+            return std::nullopt;
+
+        auto& dataset = *it->second;
+        std::lock_guard tableLock(dataset.mutex);
+        auto tableIt = dataset.tables.find(std::string(table));
+        if (tableIt == dataset.tables.end())
+            return std::nullopt;
+        return tableIt->second.schema;
+    }
+
+    std::optional<LOICollection::data::detail::TypedTableCore> SyncRuntime::findTableCore(
+        std::string_view datasetName, std::string_view table
+    ) const {
+        std::lock_guard lock(this->mMutex);
+        auto it = this->mDatasets.find(std::string(datasetName));
+        if (it == this->mDatasets.end())
+            return std::nullopt;
+
+        auto& dataset = *it->second;
+        std::lock_guard tableLock(dataset.mutex);
+        auto tableIt = dataset.tables.find(std::string(table));
+        if (tableIt == dataset.tables.end() || !tableIt->second.core.has_value())
+            return std::nullopt;
+        return tableIt->second.core;
+    }
+
+    std::vector<std::pair<std::string, TableSchema>> SyncRuntime::tableList(
+        std::string_view datasetName
+    ) const {
+        std::vector<std::pair<std::string, TableSchema>> out;
+        std::lock_guard lock(this->mMutex);
+        auto it = this->mDatasets.find(std::string(datasetName));
+        if (it == this->mDatasets.end())
+            return out;
+
+        auto& dataset = *it->second;
+        std::lock_guard tableLock(dataset.mutex);
+        out.reserve(dataset.tables.size());
+        for (auto const& [name, entry] : dataset.tables)
+            out.emplace_back(name, entry.schema);
+        return out;
+    }
+
+    Seq SyncRuntime::peekNextSeq(std::string_view datasetName) {
+        auto* dataset = this->dataset(datasetName);
+        if (dataset == nullptr)
+            return 0;
+
+        std::lock_guard lock(dataset->mutex);
+        return dataset->lastSeq + 1;
+    }
+
+    void SyncRuntime::markSeqCommitted(std::string_view datasetName, Seq seq) {
+        auto* dataset = this->dataset(datasetName);
+        if (dataset == nullptr)
+            return;
+
+        std::lock_guard lock(dataset->mutex);
+        if (seq > dataset->lastSeq)
+            dataset->lastSeq = seq;
+    }
+
+    Hlc SyncRuntime::nextHlc(std::string_view datasetName) {
+        auto* dataset = this->dataset(datasetName);
+        if (dataset == nullptr)
+            return Hlc{HlcClock::nowMilliseconds(), 0};
+        return dataset->hlc.next();
+    }
+
+    void SyncRuntime::observeHlc(std::string_view datasetName, Hlc hlc) {
+        auto* dataset = this->dataset(datasetName);
+        if (dataset != nullptr)
+            (void)dataset->hlc.observe(hlc);
+    }
+
+    void SyncRuntime::onLocalCommitted(std::string_view datasetName, ChangeSet const& changeSet) {
+        this->markSeqCommitted(datasetName, changeSet.seq);
+
+        std::lock_guard lock(this->mMutex);
+        if (this->mService)
+            this->mService->onLocalChange(datasetName, changeSet);
+    }
+
+    ll::Expected<void> SyncRuntime::start() {
+        if (!this->enabled())
+            return {};
+
+        for (auto* dataset : this->datasets()) {
+            std::vector<std::pair<std::string, bool>> tables;
+            {
+                std::lock_guard lock(dataset->mutex);
+                for (auto const& [name, entry] : dataset->tables)
+                    tables.emplace_back(name, entry.baseline);
+            }
+            for (auto const& [table, done] : tables) {
+                if (done)
+                    continue;
+                auto baselined = source::baselineTable(*dataset, table);
+                if (!baselined.has_value())
+                    this->logWarn("Baseline table '" + table + "' failed: " + baselined.error().message());
+            }
+        }
+
+        std::lock_guard lock(this->mMutex);
+        if (this->mService)
+            return {};
+
+        auto service = std::make_unique<SyncService>(this->mConfig, *this);
+        auto started = service->start();
+        if (!started.has_value())
+            return ll::forwardError(started.error());
+
+        this->mService = std::move(service);
+        return {};
+    }
+
+    void SyncRuntime::stop() {
+        std::unique_ptr<SyncService> service;
+        {
+            std::lock_guard lock(this->mMutex);
+            service = std::move(this->mService);
+        }
+        if (service) {
+            service->stop();
+            service.reset();
+        }
+    }
+
+    bool SyncRuntime::running() const noexcept {
+        std::lock_guard lock(this->mMutex);
+        return this->mService && this->mService->running();
+    }
+
+    SyncService* SyncRuntime::service() const noexcept {
+        std::lock_guard lock(this->mMutex);
+        return this->mService.get();
+    }
+
+    void SyncRuntime::logInfo(std::string_view message) {
+        detail::syncLogger()->info("{}", message);
+    }
+
+    void SyncRuntime::logWarn(std::string_view message) {
+        detail::syncLogger()->warn("{}", message);
+    }
+
+    void SyncRuntime::logError(std::string_view message) {
+        detail::syncLogger()->error("{}", message);
+    }
+}

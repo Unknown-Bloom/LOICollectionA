@@ -55,7 +55,8 @@ tests/
 ├─ common/                       # cross-platform tests: compiled for both the server and client targets
 │   ├─ base/                     # base components: Cache, ScopeGuard, ServiceContainer, Throttle, Wrapper
 │   ├─ coro/                     # coroutines: TimerManager tests, MockExecutor (an Executor stub with controllable time)
-│   ├─ data/                     # data layer: BlockStore, ConnectionPool, JsonStorage, Payload, WriteBatch
+│   ├─ data/                     # data layer: BlockStore, ConnectionPool, JsonStorage, Payload, WriteBatch;
+│   │                            #   sync/ (sync crypto, protocol, and storage capture)
 │   ├─ frontend/                 # LCUI frontend: lexer / parser / semantics / optimizer / VM / serializer / LSP / sandbox budgets
 │   │                            #   plus the support headers CommonTest.h, ChunkTestSupport.h and FuzzTest.cpp
 │   └─ utils/
@@ -79,7 +80,7 @@ Responsibilities per directory:
 | --- | --- | --- |
 | `tests/common/base` | Platform-independent base components | server + client |
 | `tests/common/coro` | Coroutines and timers (including `MockExecutor`) | server + client |
-| `tests/common/data` | Data layer: connection pool, block store, JSON storage, write batches | server + client |
+| `tests/common/data` | Data layer: connection pool, block store, JSON storage, write batches, multi-server sync | server + client |
 | `tests/common/frontend` | The whole LCUI language frontend | server + client |
 | `tests/common/utils` | General utilities and hashing | server + client |
 | `tests/server/mc` | Vanilla object wrappers | server only |

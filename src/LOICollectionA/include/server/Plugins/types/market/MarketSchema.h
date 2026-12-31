@@ -8,18 +8,18 @@ namespace LOICollection::server::Plugins {
 
     enum class MarketCol { name, score };
     enum class MarketTaxCol { total, rate };
-    enum class ItemCol { name, icon, introduce, score, data, player_name, player_uuid };
-    enum class MarketBlacklistCol { name, target, author, time };
-    enum class StoreCol { name, introduce, icon, owner_uuid, owner_name, store_created_at };
+    enum class ItemCol { name, icon, introduce, score, data, player_name, player_uuid, player_xuid };
+    enum class MarketBlacklistCol { name, target, author, time, target_xuid, author_xuid };
+    enum class StoreCol { name, introduce, icon, owner_uuid, owner_name, store_created_at, owner_xuid };
     enum class StoreItemCol { store_id, name, icon, introduce, score, data };
     enum class StoreSaleCol { store_id, item_name, price, tax,
-        buyer_uuid, buyer_name, seller_uuid, time, source };
-    enum class StoreReviewCol { store_id, buyer_uuid, buyer_name, rating, content, status, time };
+        buyer_uuid, buyer_name, seller_uuid, time, source, buyer_xuid, seller_xuid };
+    enum class StoreReviewCol { store_id, buyer_uuid, buyer_name, rating, content, status, time, buyer_xuid };
     enum class StoreWantedCol { wanted_uuid, wanted_name, item_type, item_data, item_name,
-        unit_price, amount_total, amount_filled, expire_at };
+        unit_price, amount_total, amount_filled, expire_at, wanted_xuid };
     enum class StoreAuctionCol { seller_uuid, seller_name, item_type, item_data, item_name,
         start_price, current_price, bidder_uuid, bidder_name,
-        bid_count, end_at, settled };
+        bid_count, end_at, settled, seller_xuid, bidder_xuid };
 
 }
 
@@ -37,16 +37,17 @@ namespace LOICollection::data {
     struct TypedColumn<LOICollection::server::Plugins::ItemCol> {
         using Types = std::tuple<
             std::string, std::string, std::string, long long,
-            std::string, std::string, std::string>;
+            std::string, std::string, std::string, std::string>;
     };
     template <>
     struct TypedColumn<LOICollection::server::Plugins::MarketBlacklistCol> {
-        using Types = std::tuple<std::string, std::string, std::string, std::string>;
+        using Types = std::tuple<
+            std::string, std::string, std::string, std::string, std::string, std::string>;
     };
     template <>
     struct TypedColumn<LOICollection::server::Plugins::StoreCol> {
         using Types = std::tuple<
-            std::string, std::string, std::string, std::string, std::string, std::string>;
+            std::string, std::string, std::string, std::string, std::string, std::string, std::string>;
     };
     template <>
     struct TypedColumn<LOICollection::server::Plugins::StoreItemCol> {
@@ -57,26 +58,27 @@ namespace LOICollection::data {
     struct TypedColumn<LOICollection::server::Plugins::StoreSaleCol> {
         using Types = std::tuple<
             std::string, std::string, long long, long long,
-            std::string, std::string, std::string, std::string, std::string>;
+            std::string, std::string, std::string, std::string, std::string,
+            std::string, std::string>;
     };
     template <>
     struct TypedColumn<LOICollection::server::Plugins::StoreReviewCol> {
         using Types = std::tuple<
             std::string, std::string, std::string, long long,
-            std::string, std::string, std::string>;
+            std::string, std::string, std::string, std::string>;
     };
     template <>
     struct TypedColumn<LOICollection::server::Plugins::StoreWantedCol> {
         using Types = std::tuple<
             std::string, std::string, std::string, std::string, std::string,
-            long long, long long, long long, long long>;
+            long long, long long, long long, long long, std::string>;
     };
     template <>
     struct TypedColumn<LOICollection::server::Plugins::StoreAuctionCol> {
         using Types = std::tuple<
             std::string, std::string, std::string, std::string, std::string,
             long long, long long, std::string, std::string,
-            long long, long long, bool>;
+            long long, long long, bool, std::string, std::string>;
     };
 
 }

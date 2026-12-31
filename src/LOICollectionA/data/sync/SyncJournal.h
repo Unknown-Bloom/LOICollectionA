@@ -1,0 +1,70 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <ll/api/Expected.h>
+
+#include "LOICollectionA/base/Macro.h"
+#include "LOICollectionA/data/sync/SyncTypes.h"
+
+class BlockStore;
+class SQLiteConnection;
+
+namespace LOICollection::data::sync::journal {
+    struct JournalExtent {
+        OriginId origin = 0;
+        Seq minSeq = 0;
+        Seq maxSeq = 0;
+    };
+
+    LOICOLLECTION_A_NDAPI ll::Expected<void> ensureTables(BlockStore& store);
+
+    LOICOLLECTION_A_NDAPI ll::Expected<void> writeChangeSet(
+        SQLiteConnection& conn, ChangeSet const& changeSet, std::string_view payload
+    );
+    LOICOLLECTION_A_NDAPI ll::Expected<void> writeJournalEntry(
+        SQLiteConnection& conn, ChangeSet const& changeSet, std::string_view payload
+    );
+    LOICOLLECTION_A_NDAPI ll::Expected<void> writeCellVersion(
+        SQLiteConnection& conn, std::string_view table, std::string_view key,
+        std::int32_t slot, CellVersion const& version
+    );
+    LOICOLLECTION_A_NDAPI ll::Expected<std::optional<CellVersion>> cellVersion(
+        BlockStore& store, std::string_view table, std::string_view key, std::int32_t slot
+    );
+
+    LOICOLLECTION_A_NDAPI ll::Expected<std::optional<std::string>> readState(
+        BlockStore& store, std::string_view key
+    );
+    LOICOLLECTION_A_NDAPI ll::Expected<void> writeState(
+        SQLiteConnection& conn, std::string_view key, std::string_view value
+    );
+
+    LOICOLLECTION_A_NDAPI ll::Expected<std::optional<Hlc>> loadHlc(BlockStore& store);
+    LOICOLLECTION_A_NDAPI ll::Expected<void> saveHlc(SQLiteConnection& conn, Hlc hlc);
+
+    LOICOLLECTION_A_NDAPI ll::Expected<Seq> readApplied(BlockStore& store, OriginId origin);
+    LOICOLLECTION_A_NDAPI ll::Expected<std::vector<std::pair<OriginId, Seq>>> listApplied(BlockStore& store);
+    LOICOLLECTION_A_NDAPI ll::Expected<void> writeApplied(
+        SQLiteConnection& conn, OriginId origin, Seq seq
+    );
+
+    LOICOLLECTION_A_NDAPI ll::Expected<std::vector<ChangeSet>> readJournal(
+        BlockStore& store, OriginId origin, Seq fromSeq, Seq toSeq, std::size_t limit
+    );
+    LOICOLLECTION_A_NDAPI ll::Expected<std::vector<JournalExtent>> journalExtents(BlockStore& store);
+    LOICOLLECTION_A_NDAPI ll::Expected<void> trimJournal(
+        SQLiteConnection& conn, OriginId origin, Seq upTo
+    );
+
+    LOICOLLECTION_A_NDAPI ll::Expected<void> writeSchema(BlockStore& store, TableSchema const& schema);
+    LOICOLLECTION_A_NDAPI ll::Expected<std::optional<TableSchema>> readSchema(
+        BlockStore& store, std::string_view table
+    );
+    LOICOLLECTION_A_NDAPI ll::Expected<std::vector<TableSchema>> listSchemas(BlockStore& store);
+}

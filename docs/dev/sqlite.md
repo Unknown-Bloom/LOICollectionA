@@ -1,7 +1,7 @@
 # SQLite 层使用教程
 
 > [!NOTE]
-> 本文基于 LOICollectionA 1.18.1 的数据层代码（`src/LOICollectionA/data/sqlite/`），后续版本可能调整。示例沿用项目既有的块存储（BlockStore）与类型化表（TypedTable）约定，可直接照搬到模块开发中。1.18.1 起 `TypedTable` 同时支持具名行（Named）与自增行（Identity）两种模式，并新增 `Blob` 列类型用于直接存储二进制数据。
+> 本文基于 LOICollectionA 1.19.0 的数据层代码（`src/LOICollectionA/data/sqlite/`），后续版本可能调整。示例沿用项目既有的块存储（BlockStore）与类型化表（TypedTable）约定，可直接照搬到模块开发中。1.18.1 起 `TypedTable` 同时支持具名行（Named）与自增行（Identity）两种模式，并新增 `Blob` 列类型用于直接存储二进制数据；1.19.0 起数据层接入可选的数据库多服同步捕获（见 [数据库多服同步](./sync.md)）。
 
 数据层是 LOICollectionA 全部持久化的底座。它在 SQLite 之上做了一层**块存储抽象**，再用模板把列名提升到**编译期**，让业务代码以类型安全的方式读写，而不必手写 SQL、也不必担心 schema 漂移。
 
@@ -136,6 +136,10 @@ namespace LOICollection::data {
 | `count()` | 记录总数 |
 
 `Row` 与具名行共用同一套枚举、亲和性与 `Blob` 列；区别只在寻址方式。`BehaviorEvent` 的事件日志就是 `TypedTable<BehaviorEventCol, 1, TypedRowMode::Identity>`。
+
+### 3.6 多服同步扩展
+
+1.19.0 起，开启 `ServerConfig.DatabaseSync` 后，`TypedTable` / `WriteBatch` / `TimeFold` 会在事务提交时自动把逻辑行变更写入 `_sync_journal`，业务代码无需改动。玩家相关表在枚举末尾追加了可选的 `xuid` 或 `<列名>_xuid` 列，保持 `Version` 不变以兼容旧库；写入时若这些列为空，存储层会按本地身份库自动补齐。规则与配置详见 [数据库多服同步](./sync.md)。
 
 ## 4. 分层 API 速查
 

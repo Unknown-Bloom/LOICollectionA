@@ -105,6 +105,8 @@ namespace LOICollection::server::Plugins {
 
         LRUKCache<std::string, std::vector<std::string>> BlacklistCache;
         LRUKCache<std::string, bool> InviteCache;
+        std::mutex CacheMutex;
+        std::uint64_t CacheRevision = 0;
 
         std::atomic<bool> mRegistered{ false };
         std::atomic<bool> mLoaded{ false };
@@ -123,6 +125,16 @@ namespace LOICollection::server::Plugins {
 
         Impl() : mTimerManager(std::make_shared<TimerManager>(ll::thread::ServerThreadExecutor::getDefault())),
             BlacklistCache(100, 100), InviteCache(100, 100) {}
+
+        void refreshCache() {
+            auto revision = LOICollection::data::typedTableRevision();
+            std::lock_guard lock(this->CacheMutex);
+            if (this->CacheRevision == revision)
+                return;
+            this->BlacklistCache.clear();
+            this->InviteCache.clear();
+            this->CacheRevision = revision;
+        }
 
         bool takeRequest(const std::string& id, RequestEntry& entry) {
             std::lock_guard lock(this->mRequestMutex);
@@ -995,6 +1007,7 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::Invalid));
 
         std::string uuid = player.getUuid().asString();
+        this->mImpl->refreshCache();
         if (auto cached = this->mImpl->BlacklistCache.get(uuid); cached.has_value())
             return *cached.value();
 
@@ -1038,6 +1051,7 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::Invalid));
 
         std::string mObject = player.getUuid().asString();
+        this->mImpl->refreshCache();
         if (auto mKeys = this->mImpl->BlacklistCache.get(mObject); mKeys.has_value())
             return std::find(mKeys.value()->begin(), mKeys.value()->end(), id) != mKeys.value()->end();
 
@@ -1074,6 +1088,7 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(makeErrorCode(TpaPluginErrorCode::Invalid));
 
         std::string uuid = player.getUuid().asString();
+        this->mImpl->refreshCache();
         if (auto cached = this->mImpl->InviteCache.get(uuid); cached.has_value())
             return *cached.value();
         

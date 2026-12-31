@@ -56,7 +56,8 @@ tests/
 ├─ common/                       # 跨平台测试：server 与 client 目标都会编译
 │   ├─ base/                     # 基础组件：Cache、ScopeGuard、ServiceContainer、Throttle、Wrapper
 │   ├─ coro/                     # 协程：TimerManager 测试、MockExecutor（可控时间的 Executor 桩）
-│   ├─ data/                     # 数据层：BlockStore、ConnectionPool、JsonStorage、Payload、WriteBatch
+│   ├─ data/                     # 数据层：BlockStore、ConnectionPool、JsonStorage、Payload、WriteBatch；
+│   │                            #   sync/（同步加密、协议与存储捕获）
 │   ├─ frontend/                 # LCUI 前端：词法 / 语法 / 语义 / 优化 / VM / 序列化 / LSP / 沙箱预算
 │   │                            #   以及测试支撑头 CommonTest.h、ChunkTestSupport.h、FuzzTest.cpp
 │   └─ utils/
@@ -80,7 +81,7 @@ tests/
 | --- | --- | --- |
 | `tests/common/base` | 与平台无关的基础组件 | server + client |
 | `tests/common/coro` | 协程与定时器（含 `MockExecutor`） | server + client |
-| `tests/common/data` | 数据层：连接池、块存储、JSON 存储、写事务 | server + client |
+| `tests/common/data` | 数据层：连接池、块存储、JSON 存储、写事务、多服同步 | server + client |
 | `tests/common/frontend` | LCUI 语言前端全流程 | server + client |
 | `tests/common/utils` | 通用工具与哈希 | server + client |
 | `tests/server/mc` | 原版对象工具封装 | 仅 server |

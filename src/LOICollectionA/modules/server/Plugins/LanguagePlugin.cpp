@@ -1,5 +1,7 @@
 #include <atomic>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <ranges>
 #include <string>
 #include <unordered_map>
@@ -43,6 +45,8 @@ using I18nUtilsTools::tr;
 namespace LOICollection::server::Plugins {
     struct LanguagePlugin::Impl {
         LRUKCache<std::string, std::string> Cache;
+        std::mutex CacheMutex;
+        std::uint64_t CacheRevision = 0;
 
         std::atomic<bool> mRegistered{ false };
 
@@ -55,6 +59,15 @@ namespace LOICollection::server::Plugins {
         ll::event::ListenerPtr PlayerConnectEventListener;
 
         Impl() : Cache(100, 100) {}
+
+        void refreshCache() {
+            auto revision = LOICollection::data::typedTableRevision();
+            std::lock_guard lock(this->CacheMutex);
+            if (this->CacheRevision == revision)
+                return;
+            this->Cache.clear();
+            this->CacheRevision = revision;
+        }
     }; 
 
     LanguagePlugin::LanguagePlugin() : mImpl(std::make_unique<Impl>()) {};
@@ -166,6 +179,7 @@ namespace LOICollection::server::Plugins {
     }
 
     ll::Expected<std::string> LanguagePlugin::getLanguage(const std::string& uuid) {
+        this->mImpl->refreshCache();
         if (auto cached = this->mImpl->Cache.get(uuid); cached.has_value())
             return *cached.value();
 

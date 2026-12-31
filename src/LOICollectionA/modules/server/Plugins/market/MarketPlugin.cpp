@@ -1,5 +1,6 @@
 #include <cmath>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <chrono>
 #include <memory>
@@ -101,9 +102,12 @@ namespace LOICollection::server::Plugins {
         ll::ConcurrentDenseMap<std::string, bool> mSettling;
 
         LRUKCache<std::string, std::vector<std::string>> BlacklistCache;
+        std::mutex CacheMutex;
+        std::uint64_t CacheRevision = 0;
 
         std::atomic<double> mTaxRate{ 0.0 };
         std::atomic<bool> mTaxRateLoaded{ false };
+        std::atomic<std::uint64_t> TaxRevision{ 0 };
 
         std::atomic<bool> mRegistered{ false };
         std::atomic<bool> mLoaded{ false };
@@ -136,6 +140,15 @@ namespace LOICollection::server::Plugins {
 
         Impl() : mTimerManager(std::make_shared<TimerManager>(ll::thread::ServerThreadExecutor::getDefault())),
             BlacklistCache(100, 100) {}
+
+        void refreshCache() {
+            auto revision = LOICollection::data::typedTableRevision();
+            std::lock_guard lock(this->CacheMutex);
+            if (this->CacheRevision == revision)
+                return;
+            this->BlacklistCache.clear();
+            this->CacheRevision = revision;
+        }
 
         bool takeTradeRequest(const std::string& key, TradeEntry& entry) {
             std::lock_guard lock(this->mTradeMutex);
@@ -894,6 +907,7 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
 
+        this->mImpl->refreshCache();
         if (auto cached = this->mImpl->BlacklistCache.get(target); cached.has_value())
             return *cached.value();
 
@@ -967,6 +981,7 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
 
         std::string mObject = player.getUuid().asString();
+        this->mImpl->refreshCache();
         if (auto mKeys = this->mImpl->BlacklistCache.get(mObject); mKeys.has_value())
             return std::find(mKeys.value()->begin(), mKeys.value()->end(), id) != mKeys.value()->end();
 
@@ -1123,6 +1138,10 @@ namespace LOICollection::server::Plugins {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
 
+        auto revision = LOICollection::data::typedTableRevision();
+        if (this->mImpl->TaxRevision.exchange(revision, std::memory_order_acq_rel) != revision)
+            this->mImpl->mTaxRateLoaded.store(false, std::memory_order_release);
+
         if (this->mImpl->mTaxRateLoaded.load(std::memory_order_acquire))
             return this->mImpl->mTaxRate.load(std::memory_order_relaxed);
 
@@ -1134,6 +1153,9 @@ namespace LOICollection::server::Plugins {
 
                 this->mImpl->mTaxRate.store(rate, std::memory_order_relaxed);
                 this->mImpl->mTaxRateLoaded.store(true, std::memory_order_release);
+                this->mImpl->TaxRevision.store(
+                    LOICollection::data::typedTableRevision(), std::memory_order_release
+                );
 
                 return rate;
             });
@@ -1150,6 +1172,9 @@ namespace LOICollection::server::Plugins {
             .transform([this, rate]() -> void {
                 this->mImpl->mTaxRate.store(rate, std::memory_order_relaxed);
                 this->mImpl->mTaxRateLoaded.store(true, std::memory_order_release);
+                this->mImpl->TaxRevision.store(
+                    LOICollection::data::typedTableRevision(), std::memory_order_release
+                );
             });
     }
 

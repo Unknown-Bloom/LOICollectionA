@@ -55,7 +55,8 @@ namespace LOICollection::server::Plugins {
         cakeEaten,
         xpGained,
         chatMessages,
-        commandsExecuted
+        commandsExecuted,
+        xuid
     };
 
 }
@@ -71,7 +72,8 @@ namespace LOICollection::data {
             int, int, int, int, int, int, int,
             int, int, int, int, int, int, int,
             int, int, int, int, int, int, int,
-            int, int, int, int, int, int, int
+            int, int, int, int, int, int, int,
+            std::string
         >;
     };
 

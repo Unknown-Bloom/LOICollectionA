@@ -1,7 +1,7 @@
 # SQLite Layer Tutorial
 
 > [!NOTE]
-> This article is based on the LOICollectionA 1.18.1 data layer (`src/LOICollectionA/data/sqlite/`). Later versions may differ. The examples follow the project's existing block-storage (BlockStore) and typed-table (TypedTable) conventions and can be dropped straight into module development. Since 1.18.1 `TypedTable` supports both named rows (Named) and auto-id rows (Identity), and adds a `Blob` column type for storing binary data directly.
+> This article is based on the LOICollectionA 1.19.0 data layer (`src/LOICollectionA/data/sqlite/`). Later versions may differ. The examples follow the project's existing block-storage (BlockStore) and typed-table (TypedTable) conventions and can be dropped straight into module development. Since 1.18.1 `TypedTable` supports both named rows (Named) and auto-id rows (Identity), and adds a `Blob` column type for storing binary data directly; since 1.19.0 the data layer also wires optional multi-server sync capture (see [Database Sync Across Servers](./sync.md)).
 
 The data layer is the foundation of all persistence in LOICollectionA. It adds a **block-storage abstraction** on top of SQLite, then lifts column names to **compile time** with templates, so business code reads and writes in a type-safe way—without hand-writing SQL or worrying about schema drift.
 
@@ -136,6 +136,10 @@ The third template parameter of `TypedTable` selects the row mode and defaults t
 | `count()` | Total number of records |
 
 `Row` shares the same enums, affinities and `Blob` columns as named rows; only addressing differs. The `BehaviorEvent` event log is `TypedTable<BehaviorEventCol, 1, TypedRowMode::Identity>`.
+
+### 3.6 Multi-Server Sync Extensions
+
+Since 1.19.0, with `ServerConfig.DatabaseSync` enabled, `TypedTable` / `WriteBatch` / `TimeFold` automatically write logical row changes into `_sync_journal` when transactions commit, with no changes to business code. Player-related tables append optional `xuid` or `<column>_xuid` columns at the end of their enums while keeping `Version` unchanged for compatibility with existing databases; when these columns are empty on write, the storage layer fills them from the local identity store. See [Database Sync Across Servers](./sync.md) for rules and configuration.
 
 ## 4. Layered API reference
 

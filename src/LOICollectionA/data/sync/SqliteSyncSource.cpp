@@ -1,0 +1,988 @@
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <sqlite3.h>
+
+#include <SQLiteCpp/SQLiteCpp.h>
+
+#include "LOICollectionA/data/sqlite/block/BlockStore.h"
+#include "LOICollectionA/data/sqlite/block/TypedTable.h"
+#include "LOICollectionA/data/sqlite/block/WriteBatch.h"
+#include "LOICollectionA/data/sqlite/connection/ConnectionPool.h"
+#include "LOICollectionA/data/sqlite/connection/PreparedStatements.h"
+
+#include "LOICollectionA/data/sync/IdentityStore.h"
+#include "LOICollectionA/data/sync/SqliteSyncSource.h"
+#include "LOICollectionA/data/sync/SyncCapture.h"
+#include "LOICollectionA/data/sync/SyncCodec.h"
+#include "LOICollectionA/data/sync/SyncJournal.h"
+#include "LOICollectionA/data/sync/SyncRuntime.h"
+
+namespace LOICollection::data::sync::source {
+    namespace detail {
+        CellAffinity cellAffinity(ColumnAffinity affinity) {
+            switch (affinity) {
+                case ColumnAffinity::Integer: return CellAffinity::Integer;
+                case ColumnAffinity::Real: return CellAffinity::Real;
+                case ColumnAffinity::Blob: return CellAffinity::Blob;
+                default: return CellAffinity::Text;
+            }
+        }
+
+        ColumnAffinity columnAffinity(std::size_t slot, TableSchema const& schema) {
+            return slot < schema.columns.size() ? schema.columns[slot].affinity : ColumnAffinity::Text;
+        }
+
+        BlockProp intCell(PropKey key, std::int64_t value) {
+            BlockProp cell;
+            cell.key = key;
+            cell.type = PayloadType::Int;
+            cell.intValue = value;
+            return cell;
+        }
+
+        BlockProp normalizeCell(BlockProp const& cell, ColumnAffinity affinity) {
+            BlockProp out;
+            out.key = cell.key;
+            switch (affinity) {
+                case ColumnAffinity::Integer: {
+                    out.type = PayloadType::Int;
+                    if (cell.type == PayloadType::Int) {
+                        out.intValue = cell.intValue;
+                        return out;
+                    }
+                    if (cell.type == PayloadType::Double) {
+                        out.intValue = static_cast<std::int64_t>(cell.realValue);
+                        return out;
+                    }
+                    auto const& text = cell.textValue;
+                    std::int64_t value = 0;
+                    auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+                    out.intValue = (ec == std::errc() && ptr == text.data() + text.size()) ? value : 0;
+                    return out;
+                }
+                case ColumnAffinity::Real: {
+                    out.type = PayloadType::Double;
+                    if (cell.type == PayloadType::Double) {
+                        out.realValue = cell.realValue;
+                        return out;
+                    }
+                    if (cell.type == PayloadType::Int) {
+                        out.realValue = static_cast<double>(cell.intValue);
+                        return out;
+                    }
+                    auto const& text = cell.textValue;
+                    double value = 0.0;
+                    auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+                    out.realValue = (ec == std::errc() && ptr == text.data() + text.size()) ? value : 0.0;
+                    return out;
+                }
+                case ColumnAffinity::Blob:
+                    out.type = PayloadType::Blob;
+                    out.textValue = cell.type == PayloadType::Blob ? cell.textValue : cellToString(cell);
+                    return out;
+                default:
+                    out.type = PayloadType::Text;
+                    out.textValue = cell.type == PayloadType::Text ? cell.textValue : cellToString(cell);
+                    return out;
+            }
+        }
+
+        BlockProp textCell(PropKey key, std::string value) {
+            BlockProp cell;
+            cell.key = key;
+            cell.type = PayloadType::Text;
+            cell.textValue = std::move(value);
+            return cell;
+        }
+
+        std::string quoteIdent(std::string_view name) {
+            std::string out;
+            out.reserve(name.size() + 2);
+            out.push_back('"');
+            for (char c : name) {
+                if (c == '"')
+                    out.push_back('"');
+                out.push_back(c);
+            }
+            out.push_back('"');
+            return out;
+        }
+
+        std::string sideTableOf(BlockId root) {
+            return "col_" + std::to_string(root);
+        }
+
+        ll::Expected<std::optional<CellVersion>> readVersion(
+            SQLiteConnection& conn, std::string_view table, std::string_view key, std::int32_t slot
+        ) {
+            auto stmt = conn.statements().ensure(
+                "syncVersionRead",
+                "SELECT wall,logic,node FROM _sync_cells WHERE tbl=? AND key=? AND col=?"
+            );
+            if (!stmt)
+                return ll::makeStringError("prepare statement 'syncVersionRead' failed");
+
+            stmt->reset();
+            stmt->bind(1, std::string(table));
+            stmt->bind(2, std::string(key));
+            stmt->bind(3, static_cast<std::int64_t>(slot));
+
+            std::optional<CellVersion> out;
+            int rc = stmt->tryExecuteStep();
+            if (rc == SQLITE_ROW) {
+                CellVersion version;
+                version.wall = stmt->getColumn(0).getInt64();
+                version.logic = static_cast<std::uint32_t>(stmt->getColumn(1).getInt64());
+                version.node = static_cast<NodeId>(stmt->getColumn(2).getInt64());
+                out = version;
+            }
+            stmt->reset();
+            if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+                return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+
+            return out;
+        }
+
+        bool wins(CellVersion incoming, std::optional<CellVersion> const& existing) noexcept {
+            return !existing.has_value() || *existing < incoming;
+        }
+
+        ll::Expected<bool> hasNewerCell(
+            SQLiteConnection& conn, std::string_view table, std::string_view key, CellVersion incoming
+        ) {
+            auto stmt = conn.statements().ensure(
+                "syncNewerCell",
+                "SELECT 1 FROM _sync_cells WHERE tbl=? AND key=? AND col>=0 AND"
+                " (wall>? OR (wall=? AND logic>?) OR (wall=? AND logic=? AND node>?)) LIMIT 1"
+            );
+            if (!stmt)
+                return ll::makeStringError("prepare statement 'syncNewerCell' failed");
+
+            stmt->reset();
+            stmt->bind(1, std::string(table));
+            stmt->bind(2, std::string(key));
+            stmt->bind(3, incoming.wall);
+            stmt->bind(4, incoming.wall);
+            stmt->bind(5, static_cast<std::int64_t>(incoming.logic));
+            stmt->bind(6, incoming.wall);
+            stmt->bind(7, static_cast<std::int64_t>(incoming.logic));
+            stmt->bind(8, static_cast<std::int64_t>(incoming.node));
+
+            int rc = stmt->tryExecuteStep();
+            stmt->reset();
+            if (rc == SQLITE_ROW)
+                return true;
+            if (rc != SQLITE_DONE)
+                return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+            return false;
+        }
+
+        ll::Expected<std::optional<BlockId>> findRowId(
+            SQLiteConnection& conn, BlockId parent, std::string_view name
+        ) {
+            auto stmt = conn.statements().get("getIdByName");
+            if (!stmt)
+                return ll::makeStringError("prepare statement 'getIdByName' failed");
+
+            stmt->reset();
+            stmt->bind(1, static_cast<std::int64_t>(parent));
+            stmt->bind(2, std::string(name));
+
+            std::optional<BlockId> out;
+            int rc = stmt->tryExecuteStep();
+            if (rc == SQLITE_ROW)
+                out = static_cast<BlockId>(stmt->getColumn(0).getInt64());
+            stmt->reset();
+            if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+                return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+
+            return out;
+        }
+
+        std::string timeFoldRootName(std::string_view table) {
+            return std::string(timeFoldName(table));
+        }
+
+        struct TimeFoldColumns {
+            PropKey bucket = 0;
+            PropKey count = 0;
+            PropKey sum = 0;
+            PropKey min = 0;
+            PropKey max = 0;
+        };
+
+        ll::Expected<TimeFoldColumns> timeFoldColumns(BlockStore& store) {
+            TimeFoldColumns keys;
+            auto bucket = store.intern("tf.bucket");
+            if (!bucket.has_value())
+                return ll::forwardError(bucket.error());
+            auto count = store.intern("tf.count");
+            if (!count.has_value())
+                return ll::forwardError(count.error());
+            auto sum = store.intern("tf.sum");
+            if (!sum.has_value())
+                return ll::forwardError(sum.error());
+            auto min = store.intern("tf.min");
+            if (!min.has_value())
+                return ll::forwardError(min.error());
+            auto max = store.intern("tf.max");
+            if (!max.has_value())
+                return ll::forwardError(max.error());
+            keys.bucket = bucket.value();
+            keys.count = count.value();
+            keys.sum = sum.value();
+            keys.min = min.value();
+            keys.max = max.value();
+            return keys;
+        }
+
+        TableSchema timeFoldSchema(std::string_view dataset, std::string_view table) {
+            TableSchema schema;
+            schema.dataset = std::string(dataset);
+            schema.name = std::string(table);
+            schema.version = 1;
+            schema.typeName = "TimeFold";
+            schema.mode = 0;
+            schema.columns = {
+                ColumnSchema{ "bucket", ColumnAffinity::Integer, false },
+                ColumnSchema{ "count", ColumnAffinity::Integer, false },
+                ColumnSchema{ "sum", ColumnAffinity::Integer, false },
+                ColumnSchema{ "min", ColumnAffinity::Integer, false },
+                ColumnSchema{ "max", ColumnAffinity::Integer, false }
+            };
+            return schema;
+        }
+
+        LOICollection::data::detail::TypedTableCore::Spec specOf(TableSchema const& schema) {
+            LOICollection::data::detail::TypedTableCore::Spec spec;
+            spec.name = schema.name;
+            spec.version = schema.version;
+            spec.typeName = schema.typeName;
+            if (schema.mode == 1 && spec.typeName.ends_with("#id"))
+                spec.typeName.resize(spec.typeName.size() - 3);
+            spec.mode = schema.mode == 1 ? TypedRowMode::Identity : TypedRowMode::Named;
+            spec.columns.reserve(schema.columns.size());
+            for (auto const& column : schema.columns)
+                spec.columns.push_back(LOICollection::data::detail::TypedTableCore::Column{
+                    column.name, cellAffinity(column.affinity), column.indexed
+                });
+            return spec;
+        }
+
+        ll::Expected<TableSchema> schemaFor(DatasetState& dataset, std::string_view table) {
+            if (isTimeFoldTable(table))
+                return timeFoldSchema(dataset.name, table);
+
+            auto& runtime = SyncRuntime::getInstance();
+            if (auto schema = runtime.findTableSchema(dataset.name, table); schema.has_value())
+                return *schema;
+
+            auto stored = journal::readSchema(*dataset.store, table);
+            if (!stored.has_value())
+                return ll::forwardError(stored.error());
+            if (!stored->has_value())
+                return ll::makeStringError("unknown sync table: " + std::string(table));
+            return **stored;
+        }
+
+        ll::Expected<TableEntry> ensureTable(DatasetState& dataset, std::string const& table) {
+            {
+                std::lock_guard lock(dataset.mutex);
+                auto it = dataset.tables.find(table);
+                if (it != dataset.tables.end())
+                    return it->second;
+            }
+
+            auto schema = schemaFor(dataset, table);
+            if (!schema.has_value())
+                return ll::forwardError(schema.error());
+
+            if (schema->timeFold()) {
+                TableEntry entry;
+                entry.schema = *schema;
+                entry.timeFold = true;
+                auto stored = journal::writeSchema(*dataset.store, *schema);
+                if (!stored.has_value())
+                    return ll::forwardError(stored.error());
+                std::lock_guard lock(dataset.mutex);
+                auto& slot = dataset.tables[table];
+                slot = entry;
+                return slot;
+            }
+
+            auto core = LOICollection::data::detail::TypedTableCore::open(*dataset.store, specOf(*schema));
+            if (!core.has_value())
+                return ll::forwardError(core.error());
+
+            TableEntry entry;
+            entry.schema = *schema;
+            entry.core = std::move(*core);
+            entry.timeFold = false;
+            {
+                std::lock_guard lock(dataset.mutex);
+                auto& slot = dataset.tables[table];
+                if (slot.schema.name.empty())
+                    slot = entry;
+                return slot;
+            }
+        }
+
+        std::string resolvePhysicalKey(TableSchema const& schema, std::string_view key) {
+            if (!schema.rowXuidSlot().has_value())
+                return std::string(key);
+
+            if (key.starts_with("x:")) {
+                if (auto xuid = IdentityStore::xuidFromCanonical(key); xuid.has_value()) {
+                    if (auto local = IdentityStore::getInstance().localUuidOf(*xuid); local.has_value())
+                        return *local;
+                }
+                return std::string(key);
+            }
+
+            if (key.starts_with("l:")) {
+                auto separator = key.find(':', 2);
+                if (separator != std::string_view::npos) {
+                    NodeId node = 0;
+                    auto digits = key.substr(2, separator - 2);
+                    auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), node);
+                    if (ec == std::errc() && ptr == digits.data() + digits.size()
+                        && node == SyncRuntime::getInstance().config().nodeId)
+                        return std::string(key.substr(separator + 1));
+                }
+                return std::string(key);
+            }
+
+            return std::string(key);
+        }
+
+        ll::Expected<BlockId> ensureFoldRoot(BlockStore& store, std::string_view foldName) {
+            auto existing = store.idOf(0, foldName);
+            if (!existing.has_value())
+                return ll::forwardError(existing.error());
+            if (existing->has_value())
+                return **existing;
+
+            auto created = store.createBlock(0, 0, foldName);
+            if (!created.has_value())
+                return ll::forwardError(created.error());
+            return created.value();
+        }
+
+        ll::Expected<void> writeSideCell(
+            WriteBatch& batch, std::string const& side, BlockId id, std::size_t slot,
+            std::string const& column, BlockProp const& cell
+        ) {
+            std::string sql = "INSERT INTO " + quoteIdent(side) + "(id," + quoteIdent(column) + ")"
+                            + " VALUES(?,?) ON CONFLICT(id) DO UPDATE SET "
+                            + quoteIdent(column) + "=excluded." + quoteIdent(column);
+            std::string key = "syncSide:" + side + ":" + std::to_string(slot);
+
+            std::vector<BlockProp> params;
+            params.reserve(2);
+            params.push_back(intCell(0, id));
+            params.push_back(cell);
+            auto written = batch.execCellsUntracked(key, sql, params);
+            if (!written.has_value())
+                return ll::forwardError(written.error());
+            return {};
+        }
+
+        ll::Expected<void> clearSideRow(WriteBatch& batch, std::string const& side, BlockId id) {
+            BlockProp param = intCell(0, id);
+            auto removed = batch.execCellsUntracked(
+                "syncSideDelete:" + side,
+                "DELETE FROM " + quoteIdent(side) + " WHERE id=?",
+                std::span<const BlockProp>(&param, 1)
+            );
+            if (!removed.has_value())
+                return ll::forwardError(removed.error());
+            return {};
+        }
+
+        ll::Expected<bool> applyNormalRow(
+            WriteBatch& batch, SQLiteConnection& conn, TableEntry const& entry,
+            RowChange const& row, CellVersion incoming
+        ) {
+            auto const& schema = entry.schema;
+            auto core = *entry.core;
+            std::string physical = resolvePhysicalKey(schema, row.key);
+            CellVersion incomingVersion = incoming;
+
+            auto tombstone = readVersion(conn, row.table, row.key, -1);
+            if (!tombstone.has_value())
+                return ll::forwardError(tombstone.error());
+
+            if (row.kind == ChangeKind::Delete || row.kind == ChangeKind::Clear) {
+                if (!wins(incomingVersion, *tombstone))
+                    return false;
+
+                auto written = journal::writeCellVersion(conn, row.table, row.key, -1, incomingVersion);
+                if (!written.has_value())
+                    return ll::forwardError(written.error());
+
+                auto newer = hasNewerCell(conn, row.table, row.key, incomingVersion);
+                if (!newer.has_value())
+                    return ll::forwardError(newer.error());
+                if (newer.value())
+                    return true;
+
+                BlockId root = core.root();
+                auto id = findRowId(conn, root, physical);
+                if (!id.has_value())
+                    return ll::forwardError(id.error());
+                if (!id->has_value())
+                    return true;
+
+                auto removed = batch.control(**id, BlockLifecycle::Deleted);
+                if (!removed.has_value())
+                    return ll::forwardError(removed.error());
+
+                auto cleared = clearSideRow(batch, sideTableOf(root), **id);
+                if (!cleared.has_value())
+                    return ll::forwardError(cleared.error());
+                return true;
+            }
+
+            if (!wins(incomingVersion, *tombstone))
+                return false;
+
+            std::vector<std::pair<std::size_t, BlockProp>> winning;
+            for (auto const& raw : row.cells) {
+                auto slot = static_cast<std::size_t>(raw.key);
+                if (slot >= schema.columns.size())
+                    continue;
+
+                auto existing = readVersion(conn, row.table, row.key, static_cast<std::int32_t>(slot));
+                if (!existing.has_value())
+                    return ll::forwardError(existing.error());
+                if (!wins(incomingVersion, *existing))
+                    continue;
+
+                winning.emplace_back(slot, normalizeCell(raw, schema.columns[slot].affinity));
+            }
+
+            if (winning.empty())
+                return false;
+
+            BlockId root = core.root();
+            auto id = batch.upsertRow(root, physical);
+            if (!id.has_value())
+                return ll::forwardError(id.error());
+
+            std::string side = sideTableOf(root);
+            for (auto const& [slot, cell] : winning) {
+                auto written = writeSideCell(batch, side, *id, slot, schema.columns[slot].name, cell);
+                if (!written.has_value())
+                    return ll::forwardError(written.error());
+
+                auto versioned = journal::writeCellVersion(
+                    conn, row.table, row.key, static_cast<std::int32_t>(slot), incomingVersion
+                );
+                if (!versioned.has_value())
+                    return ll::forwardError(versioned.error());
+            }
+
+            return true;
+        }
+
+        ll::Expected<bool> applyTimeFoldRow(
+            WriteBatch& batch, SQLiteConnection& conn, BlockStore& store, TableEntry const& entry,
+            RowChange const& row, CellVersion incoming
+        ) {
+            auto const& schema = entry.schema;
+            auto foldName = timeFoldRootName(row.table);
+            auto root = ensureFoldRoot(store, foldName);
+            if (!root.has_value())
+                return ll::forwardError(root.error());
+
+            auto columns = timeFoldColumns(store);
+            if (!columns.has_value())
+                return ll::forwardError(columns.error());
+
+            auto tombstone = readVersion(conn, row.table, row.key, -1);
+            if (!tombstone.has_value())
+                return ll::forwardError(tombstone.error());
+
+            if (row.kind == ChangeKind::Delete || row.kind == ChangeKind::Clear) {
+                if (!wins(incoming, *tombstone))
+                    return false;
+
+                auto written = journal::writeCellVersion(conn, row.table, row.key, -1, incoming);
+                if (!written.has_value())
+                    return ll::forwardError(written.error());
+
+                auto newer = hasNewerCell(conn, row.table, row.key, incoming);
+                if (!newer.has_value())
+                    return ll::forwardError(newer.error());
+                if (newer.value())
+                    return true;
+
+                auto id = findRowId(conn, root.value(), row.key);
+                if (!id.has_value())
+                    return ll::forwardError(id.error());
+                if (!id->has_value())
+                    return true;
+
+                BlockProp param = intCell(0, **id);
+                std::span<const BlockProp> params(&param, 1);
+                auto props = batch.execCells("syncTimeFoldDeleteProps", "DELETE FROM prop WHERE block_id=?", params);
+                if (!props.has_value())
+                    return ll::forwardError(props.error());
+                auto block = batch.execCells("syncTimeFoldDeleteBlock", "DELETE FROM block WHERE id=?", params);
+                if (!block.has_value())
+                    return ll::forwardError(block.error());
+                return true;
+            }
+
+            if (!wins(incoming, *tombstone))
+                return false;
+
+            std::vector<std::pair<std::size_t, BlockProp>> winning;
+            for (auto const& raw : row.cells) {
+                auto slot = static_cast<std::size_t>(raw.key);
+                if (slot >= schema.columns.size())
+                    continue;
+
+                auto existing = readVersion(conn, row.table, row.key, static_cast<std::int32_t>(slot));
+                if (!existing.has_value())
+                    return ll::forwardError(existing.error());
+                if (!wins(incoming, *existing))
+                    continue;
+
+                winning.emplace_back(slot, normalizeCell(raw, schema.columns[slot].affinity));
+            }
+
+            if (winning.empty())
+                return false;
+
+            auto id = batch.upsertRow(root.value(), row.key);
+            if (!id.has_value())
+                return ll::forwardError(id.error());
+
+            PropKey keys[] = { columns->bucket, columns->count, columns->sum, columns->min, columns->max };
+            for (auto const& [slot, cell] : winning) {
+                auto set = batch.setProp(*id, keys[slot], cell.intValue);
+                if (!set.has_value())
+                    return ll::forwardError(set.error());
+
+                auto versioned = journal::writeCellVersion(
+                    conn, row.table, row.key, static_cast<std::int32_t>(slot), incoming
+                );
+                if (!versioned.has_value())
+                    return ll::forwardError(versioned.error());
+            }
+
+            return true;
+        }
+
+        ll::Expected<void> markBaseline(DatasetState& dataset, std::string const& table) {
+            auto batch = WriteBatch::begin(*dataset.store);
+            if (!batch.has_value())
+                return ll::forwardError(batch.error());
+
+            auto written = journal::writeState((*batch)->connection(), "baseline:" + table, "1");
+            if (!written.has_value())
+                return ll::forwardError(written.error());
+
+            auto committed = (*batch)->commit();
+            if (!committed.has_value())
+                return ll::forwardError(committed.error());
+
+            std::lock_guard lock(dataset.mutex);
+            auto it = dataset.tables.find(table);
+            if (it != dataset.tables.end())
+                it->second.baseline = true;
+            return {};
+        }
+    }
+}
+
+namespace LOICollection::data::sync {
+    using namespace source::detail;
+
+    std::string_view SqliteSyncSource::kind() const noexcept {
+        return "sqlite";
+    }
+
+    ll::Expected<std::vector<std::string>> SqliteSyncSource::datasets() {
+        std::vector<std::string> out;
+        for (auto* dataset : SyncRuntime::getInstance().datasets())
+            out.push_back(dataset->name);
+        return out;
+    }
+
+    ll::Expected<void> SqliteSyncSource::apply(std::string_view datasetName, ChangeSet const& changeSet) {
+        auto* dataset = SyncRuntime::getInstance().dataset(datasetName);
+        if (dataset == nullptr)
+            return ll::makeStringError("sync dataset is not mounted: " + std::string(datasetName));
+        return source::applyChangeSet(*dataset, changeSet, true, true);
+    }
+
+    namespace source {
+        using namespace detail;
+
+        TableSchema schemaOf(BlockStore& store, std::string_view dataset, std::string_view table) {
+            if (isTimeFoldTable(table))
+                return timeFoldSchema(dataset, table);
+
+            if (auto schema = SyncRuntime::getInstance().findTableSchema(dataset, table); schema.has_value())
+                return *schema;
+
+            auto stored = journal::readSchema(store, table);
+            if (stored.has_value() && stored->has_value())
+                return **stored;
+
+            return TableSchema{};
+        }
+
+        ll::Expected<void> registerTimeFoldSchema(
+            BlockStore& store, std::string_view dataset, std::string_view name
+        ) {
+            std::string table = timeFoldTable(name);
+            auto schema = timeFoldSchema(dataset, table);
+            auto written = journal::writeSchema(store, schema);
+            if (!written.has_value())
+                return ll::forwardError(written.error());
+
+            if (auto* state = SyncRuntime::getInstance().dataset(dataset); state != nullptr) {
+                std::lock_guard lock(state->mutex);
+                auto& entry = state->tables[table];
+                if (entry.schema.name.empty()) {
+                    entry.schema = std::move(schema);
+                    entry.timeFold = true;
+                }
+            }
+            return {};
+        }
+
+        ll::Expected<void> applyChangeSet(
+            DatasetState& dataset, ChangeSet const& changeSet, bool writeJournal, bool updateApplied
+        ) {
+            if (dataset.store == nullptr)
+                return ll::makeStringError("sync dataset store is missing");
+
+            if (changeSet.rows.empty() && !writeJournal && !updateApplied)
+                return {};
+
+            std::vector<std::string> tableNames;
+            for (auto const& row : changeSet.rows)
+                if (std::find(tableNames.begin(), tableNames.end(), row.table) == tableNames.end())
+                    tableNames.push_back(row.table);
+
+            std::vector<std::pair<std::string, TableEntry>> tables;
+            tables.reserve(tableNames.size());
+            for (auto const& table : tableNames) {
+                auto entry = ensureTable(dataset, table);
+                if (!entry.has_value())
+                    return ll::forwardError(entry.error());
+                tables.emplace_back(table, std::move(*entry));
+            }
+
+            ApplyGuard guard;
+            auto batch = WriteBatch::begin(*dataset.store);
+            if (!batch.has_value())
+                return ll::forwardError(batch.error());
+
+            auto& conn = (*batch)->connection();
+            if (writeJournal) {
+                auto encoded = encodeChangeSet(changeSet);
+                if (!encoded.has_value())
+                    return ll::forwardError(encoded.error());
+                auto journalled = journal::writeJournalEntry(conn, changeSet, *encoded);
+                if (!journalled.has_value())
+                    return ll::forwardError(journalled.error());
+            }
+
+            CellVersion incoming{ changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin };
+            bool changed = false;
+            for (auto const& row : changeSet.rows) {
+                TableEntry const* entry = nullptr;
+                for (auto const& candidate : tables)
+                    if (candidate.first == row.table) {
+                        entry = &candidate.second;
+                        break;
+                    }
+                if (entry == nullptr)
+                    continue;
+
+                ll::Expected<bool> applied = entry->timeFold
+                    ? applyTimeFoldRow(**batch, conn, *dataset.store, *entry, row, incoming)
+                    : applyNormalRow(**batch, conn, *entry, row, incoming);
+                if (!applied.has_value())
+                    return ll::forwardError(applied.error());
+                if (applied.value())
+                    changed = true;
+            }
+
+            if (updateApplied) {
+                auto applied = journal::writeApplied(conn, changeSet.origin, changeSet.seq);
+                if (!applied.has_value())
+                    return ll::forwardError(applied.error());
+            }
+
+            auto committed = (*batch)->commit();
+            if (!committed.has_value())
+                return ll::forwardError(committed.error());
+
+            if (!changeSet.rows.empty()) {
+                SyncRuntime::getInstance().observeHlc(dataset.name, changeSet.hlc);
+                if (changed)
+                    bumpTypedTableRevision();
+            }
+
+            return {};
+        }
+
+        ll::Expected<void> baselineTable(DatasetState& dataset, std::string const& table) {
+            auto entry = ensureTable(dataset, table);
+            if (!entry.has_value())
+                return ll::forwardError(entry.error());
+            if (entry->baseline)
+                return {};
+
+            auto state = journal::readState(*dataset.store, "baseline:" + table);
+            if (state.has_value() && state->has_value() && **state == "1") {
+                std::lock_guard lock(dataset.mutex);
+                if (auto it = dataset.tables.find(table); it != dataset.tables.end())
+                    it->second.baseline = true;
+                return {};
+            }
+
+            if (entry->timeFold) {
+                auto rows = snapshotTable(dataset, table);
+                if (!rows.has_value())
+                    return ll::forwardError(rows.error());
+
+                std::size_t offset = 0;
+                while (offset < rows->size()) {
+                    auto batch = WriteBatch::begin(*dataset.store);
+                    if (!batch.has_value())
+                        return ll::forwardError(batch.error());
+
+                    std::size_t end = std::min(rows->size(), offset + 512);
+                    for (; offset < end; ++offset) {
+                        auto const& row = (*rows)[offset];
+                        recordRow(*dataset.store, table, row.key, ChangeKind::Upsert, row.cells);
+                    }
+
+                    auto committed = (*batch)->commit();
+                    if (!committed.has_value())
+                        return ll::forwardError(committed.error());
+                }
+
+                return markBaseline(dataset, table);
+            }
+
+            if (!entry->core.has_value())
+                return ll::makeStringError("sync table has no typed core: " + table);
+
+            auto& core = *entry->core;
+            auto rows = core.getRowEntries(FindMode::And, {});
+            if (!rows.has_value())
+                return ll::forwardError(rows.error());
+
+            auto const& schema = entry->schema;
+            auto rowXuidSlot = schema.rowXuidSlot();
+            auto refSlots = schema.refXuidSlots();
+
+            for (auto const& [rowKey, stored] : rows.value()) {
+                auto cells = stored;
+                if (rowXuidSlot.has_value()) {
+                    auto name = schema.columns[*rowXuidSlot].name;
+                    if (!cells.contains(name))
+                        if (auto xuid = IdentityStore::getInstance().xuidOf(rowKey); xuid.has_value())
+                            cells[name] = *xuid;
+                }
+                for (auto const& [sourceSlot, xuidSlot] : refSlots) {
+                    auto const& xuidName = schema.columns[xuidSlot].name;
+                    if (cells.contains(xuidName))
+                        continue;
+                    auto sourceIt = cells.find(schema.columns[sourceSlot].name);
+                    if (sourceIt == cells.end() || sourceIt->second.empty())
+                        continue;
+                    if (auto xuid = IdentityStore::getInstance().xuidOf(sourceIt->second); xuid.has_value())
+                        cells[xuidName] = *xuid;
+                }
+
+                auto applied = core.setRowMap(rowKey, cells);
+                if (!applied.has_value())
+                    return ll::forwardError(applied.error());
+            }
+
+            return markBaseline(dataset, table);
+        }
+
+        ll::Expected<void> claimTable(
+            DatasetState& dataset, std::string const& table,
+            std::string const& xuid, std::string const& localUuid
+        ) {
+            auto entry = ensureTable(dataset, table);
+            if (!entry.has_value())
+                return ll::forwardError(entry.error());
+            if (entry->timeFold || !entry->core.has_value())
+                return {};
+            if (!entry->schema.rowXuidSlot().has_value())
+                return {};
+
+            auto core = *entry->core;
+            std::string canonical = IdentityStore::canonicalKey(xuid);
+
+            auto hasCanonical = core.hasRow(canonical);
+            if (!hasCanonical.has_value())
+                return ll::forwardError(hasCanonical.error());
+            if (!hasCanonical.value())
+                return {};
+
+            ApplyGuard guard;
+            auto canonicalMap = core.getRowMap(canonical);
+            if (!canonicalMap.has_value())
+                return ll::forwardError(canonicalMap.error());
+
+            auto hasLocal = core.hasRow(localUuid);
+            if (!hasLocal.has_value())
+                return ll::forwardError(hasLocal.error());
+
+            if (hasLocal.value()) {
+                auto localMap = core.getRowMap(localUuid);
+                if (!localMap.has_value())
+                    return ll::forwardError(localMap.error());
+
+                bool merged = false;
+                for (auto const& [column, value] : canonicalMap.value()) {
+                    if (!localMap->contains(column)) {
+                        (*localMap)[column] = value;
+                        merged = true;
+                    }
+                }
+                if (merged) {
+                    auto written = core.setRowMap(localUuid, localMap.value());
+                    if (!written.has_value())
+                        return ll::forwardError(written.error());
+                }
+            } else {
+                auto written = core.setRowMap(localUuid, canonicalMap.value());
+                if (!written.has_value())
+                    return ll::forwardError(written.error());
+            }
+
+            auto removed = core.delRow(canonical);
+            if (!removed.has_value())
+                return ll::forwardError(removed.error());
+
+            return {};
+        }
+
+        ll::Expected<std::vector<RowChange>> snapshotTable(
+            DatasetState& dataset, std::string const& table
+        ) {
+            std::vector<RowChange> out;
+            auto entry = ensureTable(dataset, table);
+            if (!entry.has_value())
+                return ll::forwardError(entry.error());
+
+            if (entry->timeFold) {
+                auto root = dataset.store->idOf(0, timeFoldRootName(table));
+                if (!root.has_value())
+                    return ll::forwardError(root.error());
+                if (!root->has_value())
+                    return out;
+
+                auto columns = timeFoldColumns(*dataset.store);
+                if (!columns.has_value())
+                    return ll::forwardError(columns.error());
+
+                auto rows = dataset.store->records(**root, kTypedRowKind, 0);
+                if (!rows.has_value())
+                    return ll::forwardError(rows.error());
+
+                PropKey keys[] = { columns->bucket, columns->count, columns->sum, columns->min, columns->max };
+                for (auto const& record : rows.value()) {
+                    if (record.state == BlockLifecycle::Deleted)
+                        continue;
+
+                    RowChange change;
+                    change.table = table;
+                    change.key = record.name;
+                    change.kind = ChangeKind::Upsert;
+                    for (auto const& prop : record.props) {
+                        for (std::size_t slot = 0; slot < 5; ++slot) {
+                            if (prop.key == keys[slot]) {
+                                change.cells.push_back(intCell(static_cast<PropKey>(slot), prop.intValue));
+                                break;
+                            }
+                        }
+                    }
+                    std::sort(change.cells.begin(), change.cells.end(), [](BlockProp const& a, BlockProp const& b) {
+                        return a.key < b.key;
+                    });
+                    out.push_back(std::move(change));
+                }
+                return out;
+            }
+
+            if (!entry->core.has_value())
+                return ll::makeStringError("sync table has no typed core: " + table);
+
+            auto core = *entry->core;
+            auto const& schema = entry->schema;
+            auto rowKeys = core.listRows();
+            if (!rowKeys.has_value())
+                return ll::forwardError(rowKeys.error());
+
+            for (auto const& rowKey : rowKeys.value()) {
+                auto data = core.getRowMap(rowKey);
+                if (!data.has_value())
+                    return ll::forwardError(data.error());
+
+                RowChange change;
+                change.table = table;
+                change.kind = ChangeKind::Upsert;
+
+                std::string xuid;
+                if (auto slot = schema.rowXuidSlot(); slot.has_value()) {
+                    auto name = schema.columns[*slot].name;
+                    auto it = data->find(name);
+                    if (it != data->end() && !it->second.empty())
+                        xuid = it->second;
+                    else if (auto known = IdentityStore::getInstance().xuidOf(rowKey); known.has_value())
+                        xuid = *known;
+                }
+
+                for (std::size_t slot = 0; slot < schema.columns.size(); ++slot) {
+                    auto it = data->find(schema.columns[slot].name);
+                    if (it == data->end())
+                        continue;
+                    auto cell = normalizeCell(
+                        textCell(static_cast<PropKey>(slot), it->second), schema.columns[slot].affinity
+                    );
+                    change.cells.push_back(std::move(cell));
+                }
+
+                if (schema.rowXuidSlot().has_value()) {
+                    if (!xuid.empty())
+                        change.key = IdentityStore::canonicalKey(xuid);
+                    else
+                        change.key = IdentityStore::localKey(
+                            SyncRuntime::getInstance().config().nodeId, rowKey
+                        );
+                } else {
+                    change.key = rowKey;
+                }
+
+                out.push_back(std::move(change));
+            }
+
+            return out;
+        }
+    }
+}

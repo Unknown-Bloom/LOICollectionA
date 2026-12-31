@@ -1,0 +1,479 @@
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <span>
+
+#include <sqlite3.h>
+
+#include <SQLiteCpp/SQLiteCpp.h>
+
+#include "LOICollectionA/data/sqlite/block/BlockStore.h"
+#include "LOICollectionA/data/sqlite/connection/ConnectionPool.h"
+#include "LOICollectionA/data/sqlite/connection/PreparedStatements.h"
+
+#include "LOICollectionA/data/sync/SyncCodec.h"
+#include "LOICollectionA/data/sync/SyncJournal.h"
+
+namespace LOICollection::data::sync::journal {
+    namespace detail {
+        enum class ParamKind { Int, Text, Blob };
+
+        struct Param {
+            ParamKind kind = ParamKind::Int;
+            std::int64_t intValue = 0;
+            std::string_view text;
+        };
+
+        Param intParam(std::int64_t value) {
+            Param param;
+            param.kind = ParamKind::Int;
+            param.intValue = value;
+            return param;
+        }
+
+        Param textParam(std::string_view value) {
+            Param param;
+            param.kind = ParamKind::Text;
+            param.text = value;
+            return param;
+        }
+
+        Param blobParam(std::string_view value) {
+            Param param;
+            param.kind = ParamKind::Blob;
+            param.text = value;
+            return param;
+        }
+
+        ll::Expected<void> execPrepared(
+            SQLiteConnection& conn, std::string_view key, std::string_view sql,
+            std::vector<Param> const& params
+        ) {
+            auto stmt = conn.statements().ensure(key, sql);
+            if (!stmt)
+                return ll::makeStringError("prepare statement '" + std::string(key) + "' failed");
+
+            stmt->reset();
+            stmt->clearBindings();
+            int index = 1;
+            for (auto const& param : params) {
+                if (param.kind == ParamKind::Int)
+                    stmt->bind(index++, param.intValue);
+                else if (param.kind == ParamKind::Blob)
+                    stmt->bind(index++, param.text.data(), static_cast<int>(param.text.size()));
+                else
+                    stmt->bind(index++, std::string(param.text));
+            }
+
+            int rc = stmt->tryExecuteStep();
+            stmt->reset();
+            if (rc != SQLITE_DONE)
+                return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+
+            return {};
+        }
+
+        std::string versionText(Hlc hlc) {
+            return std::to_string(hlc.wall) + ":" + std::to_string(hlc.logic);
+        }
+
+        Hlc parseVersionText(std::string_view text) {
+            Hlc hlc;
+            auto split = text.find(':');
+            if (split == std::string_view::npos)
+                return hlc;
+
+            auto wallPart = text.substr(0, split);
+            auto logicPart = text.substr(split + 1);
+            std::from_chars(wallPart.data(), wallPart.data() + wallPart.size(), hlc.wall);
+            std::uint32_t logic = 0;
+            std::from_chars(logicPart.data(), logicPart.data() + logicPart.size(), logic);
+            hlc.logic = logic;
+            return hlc;
+        }
+    }
+
+    using namespace detail;
+
+    ll::Expected<void> ensureTables(BlockStore& store) {
+        constexpr std::string_view kDdl[] = {
+            "CREATE TABLE IF NOT EXISTS _sync_journal("
+            "origin INTEGER NOT NULL, seq INTEGER NOT NULL,"
+            "hlc_wall INTEGER NOT NULL, hlc_logic INTEGER NOT NULL,"
+            "payload BLOB NOT NULL, PRIMARY KEY(origin, seq)) WITHOUT ROWID",
+            "CREATE TABLE IF NOT EXISTS _sync_cells("
+            "tbl TEXT NOT NULL, key TEXT NOT NULL, col INTEGER NOT NULL,"
+            "wall INTEGER NOT NULL, logic INTEGER NOT NULL, node INTEGER NOT NULL,"
+            "PRIMARY KEY(tbl, key, col)) WITHOUT ROWID",
+            "CREATE TABLE IF NOT EXISTS _sync_applied("
+            "origin INTEGER PRIMARY KEY, seq INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS _sync_schema("
+            "tbl TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, descriptor BLOB NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS _sync_state(key TEXT PRIMARY KEY, value TEXT)"
+        };
+
+        for (auto sql : kDdl) {
+            auto result = store.exec(sql);
+            if (!result.has_value())
+                return ll::forwardError(result.error());
+        }
+
+        return {};
+    }
+
+    ll::Expected<void> writeJournalEntry(
+        SQLiteConnection& conn, ChangeSet const& changeSet, std::string_view payload
+    ) {
+        return execPrepared(
+            conn,
+            "syncJournalInsert",
+            "INSERT OR REPLACE INTO _sync_journal(origin,seq,hlc_wall,hlc_logic,payload)"
+            " VALUES(?,?,?,?,?)",
+            {
+                intParam(static_cast<std::int64_t>(changeSet.origin)),
+                intParam(static_cast<std::int64_t>(changeSet.seq)),
+                intParam(changeSet.hlc.wall),
+                intParam(static_cast<std::int64_t>(changeSet.hlc.logic)),
+                blobParam(payload)
+            }
+        );
+    }
+
+    ll::Expected<void> writeCellVersion(
+        SQLiteConnection& conn, std::string_view table, std::string_view key,
+        std::int32_t slot, CellVersion const& version
+    ) {
+        return execPrepared(
+            conn,
+            "syncCellUpsert",
+            "INSERT INTO _sync_cells(tbl,key,col,wall,logic,node) VALUES(?,?,?,?,?,?)"
+            " ON CONFLICT(tbl,key,col) DO UPDATE SET"
+            " wall=excluded.wall, logic=excluded.logic, node=excluded.node",
+            {
+                textParam(table),
+                textParam(key),
+                intParam(slot),
+                intParam(version.wall),
+                intParam(static_cast<std::int64_t>(version.logic)),
+                intParam(static_cast<std::int64_t>(version.node))
+            }
+        );
+    }
+
+    ll::Expected<void> writeChangeSet(
+        SQLiteConnection& conn, ChangeSet const& changeSet, std::string_view payload
+    ) {
+        auto journal = writeJournalEntry(conn, changeSet, payload);
+        if (!journal.has_value())
+            return ll::forwardError(journal.error());
+
+        CellVersion version{ changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin };
+        for (auto const& row : changeSet.rows) {
+            if (row.kind == ChangeKind::Delete) {
+                auto written = writeCellVersion(conn, row.table, row.key, -1, version);
+                if (!written.has_value())
+                    return ll::forwardError(written.error());
+                continue;
+            }
+
+            if (row.kind == ChangeKind::Clear) {
+                auto written = writeCellVersion(conn, row.table, row.key, -1, version);
+                if (!written.has_value())
+                    return ll::forwardError(written.error());
+                continue;
+            }
+
+            for (auto const& cell : row.cells) {
+                auto written = writeCellVersion(conn, row.table, row.key, cell.key, version);
+                if (!written.has_value())
+                    return ll::forwardError(written.error());
+            }
+        }
+
+        return {};
+    }
+
+    ll::Expected<std::optional<CellVersion>> cellVersion(
+        BlockStore& store, std::string_view table, std::string_view key, std::int32_t slot
+    ) {
+        BlockProp params[] = {
+            { 0, PayloadType::Text, 0, 0.0, std::string(table) },
+            { 0, PayloadType::Text, 0, 0.0, std::string(key) },
+            { 0, PayloadType::Int, slot, 0.0, {} }
+        };
+
+        std::optional<CellVersion> out;
+        auto result = store.withQuery(
+            "syncCellGet",
+            "SELECT wall,logic,node FROM _sync_cells WHERE tbl=? AND key=? AND col=?",
+            params,
+            [&](SQLite::Statement& statement) {
+                CellVersion version;
+                version.wall = statement.getColumn(0).getInt64();
+                version.logic = static_cast<std::uint32_t>(statement.getColumn(1).getInt64());
+                version.node = static_cast<NodeId>(statement.getColumn(2).getInt64());
+                out = version;
+            }
+        );
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+
+        return out;
+    }
+
+    ll::Expected<std::optional<std::string>> readState(BlockStore& store, std::string_view key) {
+        BlockProp param{ 0, PayloadType::Text, 0, 0.0, std::string(key) };
+        std::optional<std::string> out;
+        auto result = store.withQuery(
+            "syncStateGet",
+            "SELECT value FROM _sync_state WHERE key=?",
+            std::span<const BlockProp>(&param, 1),
+            [&](SQLite::Statement& statement) {
+                if (!statement.getColumn(0).isNull())
+                    out = statement.getColumn(0).getString();
+            }
+        );
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+        return out;
+    }
+
+    ll::Expected<void> writeState(SQLiteConnection& conn, std::string_view key, std::string_view value) {
+        return execPrepared(
+            conn,
+            "syncStateUpsert",
+            "INSERT INTO _sync_state(key,value) VALUES(?,?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            { textParam(key), textParam(value) }
+        );
+    }
+
+    ll::Expected<std::optional<Hlc>> loadHlc(BlockStore& store) {
+        auto value = readState(store, "hlc");
+        if (!value.has_value())
+            return ll::forwardError(value.error());
+        if (!value->has_value() || value->value().empty())
+            return std::optional<Hlc>{};
+
+        return std::optional<Hlc>{ parseVersionText(**value) };
+    }
+
+    ll::Expected<void> saveHlc(SQLiteConnection& conn, Hlc hlc) {
+        auto text = versionText(hlc);
+        return writeState(conn, "hlc", text);
+    }
+
+    ll::Expected<Seq> readApplied(BlockStore& store, OriginId origin) {
+        BlockProp param{ 0, PayloadType::Int, static_cast<std::int64_t>(origin), 0.0, {} };
+        Seq seq = 0;
+        auto result = store.withQuery(
+            "syncAppliedGet",
+            "SELECT seq FROM _sync_applied WHERE origin=?",
+            std::span<const BlockProp>(&param, 1),
+            [&](SQLite::Statement& statement) {
+                seq = static_cast<Seq>(statement.getColumn(0).getInt64());
+            }
+        );
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+        return seq;
+    }
+
+    ll::Expected<std::vector<std::pair<OriginId, Seq>>> listApplied(BlockStore& store) {
+        std::vector<std::pair<OriginId, Seq>> out;
+        auto result = store.withQuery(
+            "syncAppliedList",
+            "SELECT origin,seq FROM _sync_applied",
+            std::span<const BlockProp>(),
+            [&](SQLite::Statement& statement) {
+                out.emplace_back(
+                    static_cast<OriginId>(statement.getColumn(0).getInt64()),
+                    static_cast<Seq>(statement.getColumn(1).getInt64())
+                );
+            }
+        );
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+        return out;
+    }
+
+    ll::Expected<void> writeApplied(SQLiteConnection& conn, OriginId origin, Seq seq) {
+        return execPrepared(
+            conn,
+            "syncAppliedUpsert",
+            "INSERT INTO _sync_applied(origin,seq) VALUES(?,?)"
+            " ON CONFLICT(origin) DO UPDATE SET seq=MAX(seq, excluded.seq)",
+            {
+                intParam(static_cast<std::int64_t>(origin)),
+                intParam(static_cast<std::int64_t>(seq))
+            }
+        );
+    }
+
+    ll::Expected<std::vector<ChangeSet>> readJournal(
+        BlockStore& store, OriginId origin, Seq fromSeq, Seq toSeq, std::size_t limit
+    ) {
+        BlockProp params[] = {
+            { 0, PayloadType::Int, static_cast<std::int64_t>(origin), 0.0, {} },
+            { 0, PayloadType::Int, static_cast<std::int64_t>(fromSeq), 0.0, {} },
+            { 0, PayloadType::Int, static_cast<std::int64_t>(toSeq), 0.0, {} },
+            { 0, PayloadType::Int, static_cast<std::int64_t>(limit), 0.0, {} }
+        };
+
+        std::vector<ChangeSet> out;
+        std::string error;
+        auto result = store.withQuery(
+            "syncJournalRange",
+            "SELECT payload FROM _sync_journal"
+            " WHERE origin=? AND seq>=? AND seq<=? ORDER BY seq LIMIT ?",
+            params,
+            [&](SQLite::Statement& statement) {
+                if (!error.empty())
+                    return;
+                auto const& blob = statement.getColumn(0);
+                auto size = static_cast<std::size_t>(blob.getBytes());
+                auto const* data = static_cast<char const*>(blob.getBlob());
+                if (data == nullptr && size != 0) {
+                    error = "journal payload is null";
+                    return;
+                }
+                auto decoded = decodeChangeSet(std::string_view(data == nullptr ? "" : data, size));
+                if (!decoded.has_value()) {
+                    error = decoded.error().message();
+                    return;
+                }
+                out.push_back(std::move(*decoded));
+            }
+        );
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+        if (!error.empty())
+            return ll::makeStringError(std::move(error));
+
+        return out;
+    }
+
+    ll::Expected<std::vector<JournalExtent>> journalExtents(BlockStore& store) {
+        std::vector<JournalExtent> out;
+        auto result = store.withQuery(
+            "syncJournalExtents",
+            "SELECT origin,MIN(seq),MAX(seq) FROM _sync_journal GROUP BY origin",
+            std::span<const BlockProp>(),
+            [&](SQLite::Statement& statement) {
+                JournalExtent extent;
+                extent.origin = static_cast<OriginId>(statement.getColumn(0).getInt64());
+                extent.minSeq = static_cast<Seq>(statement.getColumn(1).getInt64());
+                extent.maxSeq = static_cast<Seq>(statement.getColumn(2).getInt64());
+                out.push_back(extent);
+            }
+        );
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+
+        return out;
+    }
+
+    ll::Expected<void> trimJournal(SQLiteConnection& conn, OriginId origin, Seq upTo) {
+        return execPrepared(
+            conn,
+            "syncJournalTrim",
+            "DELETE FROM _sync_journal WHERE origin=? AND seq<=?",
+            {
+                intParam(static_cast<std::int64_t>(origin)),
+                intParam(static_cast<std::int64_t>(upTo))
+            }
+        );
+    }
+
+    ll::Expected<void> writeSchema(BlockStore& store, TableSchema const& schema) {
+        auto encoded = encodeTableSchema(schema);
+        if (!encoded.has_value())
+            return ll::forwardError(encoded.error());
+
+        auto fingerprint = schema.fingerprint();
+        BlockProp params[] = {
+            { 0, PayloadType::Text, 0, 0.0, schema.name },
+            { 0, PayloadType::Text, 0, 0.0, fingerprint },
+            { 0, PayloadType::Blob, 0, 0.0, *encoded }
+        };
+
+        auto result = store.execCells(
+            "syncSchemaUpsert",
+            "INSERT OR REPLACE INTO _sync_schema(tbl,fingerprint,descriptor) VALUES(?,?,?)",
+            params
+        );
+        if (!result.has_value())
+            return ll::makeStringError(result.error().message());
+
+        return {};
+    }
+
+    ll::Expected<std::optional<TableSchema>> readSchema(BlockStore& store, std::string_view table) {
+        BlockProp param{ 0, PayloadType::Text, 0, 0.0, std::string(table) };
+        std::optional<TableSchema> out;
+        std::string error;
+        auto result = store.withQuery(
+            "syncSchemaGet",
+            "SELECT descriptor FROM _sync_schema WHERE tbl=?",
+            std::span<const BlockProp>(&param, 1),
+            [&](SQLite::Statement& statement) {
+                if (statement.getColumn(0).isNull())
+                    return;
+                auto const& blob = statement.getColumn(0);
+                auto const* data = static_cast<char const*>(blob.getBlob());
+                auto size = static_cast<std::size_t>(blob.getBytes());
+                auto decoded = decodeTableSchema(
+                    std::string_view(data == nullptr ? "" : data, size)
+                );
+                if (!decoded.has_value()) {
+                    error = decoded.error().message();
+                    return;
+                }
+                out = std::move(*decoded);
+            }
+        );
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+        if (!error.empty())
+            return ll::makeStringError(std::move(error));
+
+        return out;
+    }
+
+    ll::Expected<std::vector<TableSchema>> listSchemas(BlockStore& store) {
+        std::vector<TableSchema> out;
+        std::string error;
+        auto result = store.withQuery(
+            "syncSchemaList",
+            "SELECT descriptor FROM _sync_schema",
+            std::span<const BlockProp>(),
+            [&](SQLite::Statement& statement) {
+                if (!error.empty())
+                    return;
+                auto const& blob = statement.getColumn(0);
+                auto const* data = static_cast<char const*>(blob.getBlob());
+                auto size = static_cast<std::size_t>(blob.getBytes());
+                auto decoded = decodeTableSchema(
+                    std::string_view(data == nullptr ? "" : data, size)
+                );
+                if (!decoded.has_value()) {
+                    error = decoded.error().message();
+                    return;
+                }
+                out.push_back(std::move(*decoded));
+            }
+        );
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+        if (!error.empty())
+            return ll::makeStringError(std::move(error));
+
+        return out;
+    }
+}

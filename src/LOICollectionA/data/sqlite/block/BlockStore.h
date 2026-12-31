@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <span>
 #include <mutex>
 #include <memory>
@@ -196,6 +197,11 @@ public:
     LOICOLLECTION_A_NDAPI ll::Expected<std::int32_t> intern(std::string_view name);
     LOICOLLECTION_A_NDAPI ll::Expected<std::string> unintern(std::int32_t id);
 
+    LOICOLLECTION_A_API void setDataset(std::string dataset);
+    LOICOLLECTION_A_NDAPI std::string_view dataset() const noexcept;
+    LOICOLLECTION_A_API void setSyncEnabled(bool enabled) noexcept;
+    LOICOLLECTION_A_NDAPI bool syncEnabled() const noexcept;
+
     friend class WriteBatch;
 
 private:
@@ -231,6 +237,8 @@ private:
     bool mayCache() const noexcept;
 
     std::shared_ptr<ConnectionPool> mPool;
+    std::string mDataset;
+    std::atomic<bool> mSyncEnabled{ false };
     LOICollection::data::detail::BlockKeyGate mGate;
     LRUCache<BlockId, BlockRecord> mBlockCache{2048};
     LRUKCache<std::string, BlockId> mNameCache{2048, 512, 2};

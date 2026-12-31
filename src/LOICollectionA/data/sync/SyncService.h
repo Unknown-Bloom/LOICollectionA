@@ -1,0 +1,35 @@
+#pragma once
+
+#include <memory>
+#include <string>
+#include <string_view>
+
+#include <ll/api/Expected.h>
+
+#include "LOICollectionA/base/Macro.h"
+#include "LOICollectionA/data/sync/SyncConfig.h"
+#include "LOICollectionA/data/sync/SyncTypes.h"
+
+namespace LOICollection::data::sync {
+    class SyncRuntime;
+
+    class SyncService {
+    public:
+        SyncService(SyncConfig const& config, SyncRuntime& runtime);
+        ~SyncService();
+
+        SyncService(SyncService const&) = delete;
+        SyncService& operator=(SyncService const&) = delete;
+
+        LOICOLLECTION_A_NDAPI ll::Expected<void> start();
+        LOICOLLECTION_A_API void stop();
+        LOICOLLECTION_A_NDAPI bool running() const noexcept;
+
+        LOICOLLECTION_A_API void onLocalChange(std::string_view dataset, ChangeSet const& changeSet);
+        LOICOLLECTION_A_API void requestLease(std::string const& xuid);
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> mImpl;
+    };
+}

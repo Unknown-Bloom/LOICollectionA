@@ -263,6 +263,49 @@ When you upgrade the plugin version, newly added configuration items are automat
             },
             "RedStone": 0, // Redstone high-frequency detection, where the value is the frequency per second (disabled when 0)
             "OrderedUI": false // Whether to enable ordered UI
+        },
+        "DatabaseSync": { // Multi-server database sync configuration
+            "Enabled": false, // Whether to enable multi-server database sync
+            "NodeId": 1, // Unique ID of this node (must appear in Nodes)
+            "BindAddress": "127.0.0.1", // Listen address of this node
+            "Port": 24457, // Listen port of this node
+            "Secret": "", // Pre-shared key (at least 32 bytes when enabled; identical on all nodes)
+            "Nodes": [ // Static cluster member list (must include this node)
+                {
+                    "NodeId": 1, // Node ID
+                    "Address": "127.0.0.1", // Node address
+                    "Port": 24457 // Node port
+                }
+            ],
+            "Datasets": [ // Datasets to synchronize (database file names under data without .db)
+                "settings",
+                "blacklist",
+                "mute",
+                "chat",
+                "market",
+                "statistics",
+                "tpa"
+            ],
+            "PlayerShards": 64, // Number of player lease shards
+            "Tree": { // Hierarchical tree distribution configuration
+                "MaxDepth": 3, // Maximum depth of the distribution tree
+                "MaxChildren": 8 // Maximum children per node
+            },
+            "Election": { // Leader election configuration
+                "HeartbeatMs": 500, // Leader heartbeat interval (in milliseconds)
+                "ElectionTimeoutMinMs": 1200, // Minimum election timeout (in milliseconds)
+                "ElectionTimeoutMaxMs": 2400, // Maximum election timeout (in milliseconds)
+                "LeaseTtlMs": 3000 // Leader lease and tree broadcast period (in milliseconds)
+            },
+            "Journal": { // Change journal configuration
+                "RetentionHours": 72, // Journal retention (in hours)
+                "MaxEntries": 200000 // Maximum journal entries per dataset
+            },
+            "Transport": { // Transport configuration
+                "FlushIntervalMs": 50, // Send queue flush interval (in milliseconds)
+                "BatchBytes": 262144, // Byte budget of one change batch
+                "MaxFrameBytes": 8388608 // Maximum size of one encrypted frame in bytes
+            }
         }
     },
     "ClientConfig": { // Client configuration (only takes effect for client targets)
@@ -313,7 +356,7 @@ When you upgrade the plugin version, newly added configuration items are automat
 ```
 
 > [!NOTE]
-> The above content is taken from the configuration file structure of LOICollectionA 1.18.0. The configuration file structure of later versions may differ.
+> The above content is taken from the configuration file structure of LOICollectionA 1.19.0. The configuration file structure of later versions may differ.
 
 ## Module Data Files
 
@@ -337,12 +380,40 @@ Since 1.17.0 module data is stored through exactly two carriers:
 | `statistics.db` | Statistics (player statistics) |
 | `tpa.db` | Tpa (teleport requests) |
 | `behaviorevent.db` | BehaviorEvent (behavior event logs; restoration data is stored as binary NBT) |
+| `sync/identity.db` | local identity map (`uuid <-> xuid` and player names; local only, never synchronized) |
 
 > [!WARNING]
 > 1.17.0 moves the data layer to block storage, and the plugin does **not** replay old data at start-up. To keep it, run `scripts/migrate/migrate_block.py` by hand; back up `plugins/LOICollectionA/data` first and follow [Data Migration](../course/migrate.md) for the full procedure.
 
 > [!TIP]
 > In most cases, you do not need to modify data files manually, because most data files have built-in editors during the use of `LOICollectionA`. Starting from 1.15.0, Menu and Shop have been changed to edit lcui data files directly, and in-game editors are no longer provided.
+
+### Database Sync Across Servers (DatabaseSync)
+
+Since 1.19.0, multiple server instances can form a cluster through `ServerConfig.DatabaseSync` so that SQLite datasets converge automatically across nodes. The feature is disabled by default and synchronizes only the SQLite databases listed in `Datasets`; `behaviorevent` is excluded, and the `json:` data-source prefix is reserved but inactive in this version.
+
+| Field | Default | Description |
+| ---- | ---- | ---- |
+| `Enabled` | `false` | Whether database sync is enabled |
+| `NodeId` | `1` | Unique ID of this node; must appear in `Nodes` and be non-zero |
+| `BindAddress` / `Port` | `127.0.0.1` / `24457` | Listen address and port of this node; nodes must be able to reach each other |
+| `Secret` | empty | Pre-shared key; at least 32 bytes when enabled and identical on all nodes |
+| `Nodes` | `[]` | Static cluster member list (`NodeId`, `Address`, `Port`); must include this node |
+| `Datasets` | seven built-in databases | Database names to synchronize (without `.db`); keep them consistent across nodes |
+| `PlayerShards` | `64` | Number of player shards hashed by `xuid` |
+| `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | Maximum depth of the hierarchical distribution tree and maximum children per node |
+| `Election.*` | see example | Heartbeat interval, election timeout bounds, leader lease and tree broadcast period |
+| `Journal.*` | `72` / `200000` | Journal retention hours and maximum entry count |
+| `Transport.*` | see example | Send-queue flush interval, batch byte budget, maximum frame size |
+
+Enabling steps:
+
+1. Assign a unique `NodeId` and listening port to each server, and list all members (including itself) in `Nodes` on every server;
+2. Set the same `Secret` of at least 32 bytes on all servers and open the TCP listening ports between nodes;
+3. Set `Enabled` to `true` and restart the servers; an odd number of voting nodes is recommended;
+4. Back up the `data` directory before enabling it for the first time. Existing data on each node is merged by cell-level LWW during the first sync, and whole databases are not deleted.
+
+Each synchronized database gains five internal tables: `_sync_journal`, `_sync_cells`, `_sync_applied`, `_sync_schema`, and `_sync_state`; `data/sync/identity.db` stores each server's own `uuid <-> xuid` mapping and is never synchronized. See [Database Sync Across Servers](../dev/sync.md) for details on the design, identity rules, and troubleshooting.
 
 ### permission.json (gui directory)
 

@@ -20,7 +20,7 @@ lip install github.com/Unknown-Bloom/LOICollectionA
 - 对于安装指定版本的可以执行以下命令
 
 ```bash
-lip install github.com/Unknown-Bloom/LOICollectionA@v1.18.1
+lip install github.com/Unknown-Bloom/LOICollectionA@v1.19.0
 ```
 
 - 对于进行版本更新的可以执行以下命令

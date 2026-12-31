@@ -1,5 +1,7 @@
 #include <atomic>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <filesystem>
 
@@ -52,6 +54,8 @@ using I18nUtilsTools::tr;
 namespace LOICollection::server::Plugins {
     struct PvpPlugin::Impl {
         LRUKCache<std::string, bool> PvpCache;
+        std::mutex CacheMutex;
+        std::uint64_t CacheRevision = 0;
 
         Throttle mThrottle;
 
@@ -70,6 +74,15 @@ namespace LOICollection::server::Plugins {
         ll::event::ListenerPtr PlayerHurtEventListener;
         
         Impl() : PvpCache(100, 100), mThrottle(std::chrono::seconds(1)) {}
+
+        void refreshCache() {
+            auto revision = LOICollection::data::typedTableRevision();
+            std::lock_guard lock(this->CacheMutex);
+            if (this->CacheRevision == revision)
+                return;
+            this->PvpCache.clear();
+            this->CacheRevision = revision;
+        }
     };
 
     PvpPlugin::PvpPlugin() : mImpl(std::make_unique<Impl>()) {};
@@ -246,6 +259,7 @@ namespace LOICollection::server::Plugins {
 
         std::string mObject = player.getUuid().asString();
 
+        this->mImpl->refreshCache();
         if (auto cached = this->mImpl->PvpCache.get(mObject); cached.has_value())
             return *cached.value();
 
