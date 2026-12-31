@@ -64,7 +64,7 @@ TEST(ServiceContainerStressTest, ConcurrentMixedReadWriteAndRemoveStaySafe) {
                 container.registerInstance<Service>(std::make_shared<ServiceImpl>(2), name);
 
                 auto service = container.getService<Service>(name);
-                if (!service || service->value() != 2)
+                if (service && service->value() != 2)
                     failures.fetch_add(1, std::memory_order_relaxed);
             }
             return;

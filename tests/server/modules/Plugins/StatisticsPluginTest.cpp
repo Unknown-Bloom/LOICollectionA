@@ -137,13 +137,13 @@ TEST_F(StatisticsPluginTest, ExtendedStatisticsRoundTrip) {
     };
 
     for (const auto& [type, value] : samples) {
+        auto before = StatisticsPlugin::getShared()->getStatistic(*sp, type);
+        ASSERT_TRUE(before.has_value());
         EXPECT_TRUE(StatisticsPlugin::getShared()->addStatistic(*sp, type, value).has_value());
-    }
 
-    for (const auto& [type, value] : samples) {
         auto stat = StatisticsPlugin::getShared()->getStatistic(*sp, type);
         ASSERT_TRUE(stat.has_value());
-        EXPECT_EQ(stat.value(), value);
+        EXPECT_EQ(stat.value() - before.value(), value);
     }
 }
 
