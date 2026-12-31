@@ -1,5 +1,7 @@
+#include <cassert>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <exception>
 #include <stdexcept>
@@ -66,7 +68,8 @@ StorageTransaction::StorageTransaction(StorageTransaction&& other) noexcept
       mPool(other.mPool),
       mOwnsWrite(other.mOwnsWrite),
       mNested(other.mNested),
-      mSavepoint(std::move(other.mSavepoint)) {
+      mSavepoint(std::move(other.mSavepoint)),
+      mOwner(other.mOwner) {
     other.mConnection.reset();
     other.mPool = nullptr;
     other.mOwnsWrite = false;
@@ -80,6 +83,10 @@ StorageTransaction::~StorageTransaction() {
 }
 
 void StorageTransaction::finish() {
+#ifndef NDEBUG
+    assert(this->mOwner == std::this_thread::get_id());
+#endif
+
     if (this->mNested) {
         this->mConnection.reset();
         this->mPool = nullptr;
@@ -102,6 +109,10 @@ void StorageTransaction::finish() {
 }
 
 ll::Expected<bool> StorageTransaction::commit() {
+#ifndef NDEBUG
+    assert(this->mOwner == std::this_thread::get_id());
+#endif
+
     if (this->mNested) {
         if (!this->mConnection)
             return false;
@@ -165,6 +176,10 @@ ll::Expected<bool> StorageTransaction::commit() {
 }
 
 ll::Expected<bool> StorageTransaction::rollback() {
+#ifndef NDEBUG
+    assert(this->mOwner == std::this_thread::get_id());
+#endif
+
     if (this->mNested) {
         if (!this->mConnection)
             return false;

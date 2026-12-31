@@ -1,7 +1,12 @@
+#include <cassert>
 #include <atomic>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
+#include <mutex>
+#include <vector>
+#include <shared_mutex>
 
 #include <sqlite3.h>
 
@@ -71,6 +76,12 @@ ll::Expected<std::unique_ptr<WriteBatch>> WriteBatch::begin(BlockStore& store) {
 
 WriteBatch::WriteBatch(BlockStore& store, std::unique_ptr<StorageTransaction> txn) : mStore(&store), mTxn(std::move(txn)) {}
 WriteBatch::~WriteBatch() = default;
+
+void WriteBatch::assertOwner() const noexcept {
+#ifndef NDEBUG
+    assert(this->mOwner == std::this_thread::get_id());
+#endif
+}
 
 ll::Expected<BlockId> WriteBatch::append(
     BlockId parent, std::int32_t kind, std::string_view name, std::string_view payload) {
@@ -367,17 +378,19 @@ void WriteBatch::runInvalidation() {
         return;
 
     if (mFullInvalidate) {
-        mStore->invalidateAll();
+        mStore->invalidateAllLocked();
         return;
     }
 
     for (auto id : mDirtyBlocks)
-        mStore->invalidate(id);
+        mStore->invalidateLocked(id);
     for (auto const& [parent, name] : mDirtyNames)
-        mStore->invalidateName(parent, name);
+        mStore->invalidateNameLocked(parent, name);
 }
 
 ll::Expected<bool> WriteBatch::commit() {
+    this->assertOwner();
+
     if (mFinished)
         return ll::makeStringError("write batch already finished");
 
@@ -385,6 +398,10 @@ ll::Expected<bool> WriteBatch::commit() {
         return ll::makeStringError("write batch has no transaction");
 
     mFinished = true;
+
+    std::vector<std::unique_lock<std::shared_mutex>> gates;
+    if (mStore)
+        gates = mStore->mGate.lockAll();
 
     auto ok = mTxn->commit();
     if (ok.has_value())
@@ -394,6 +411,8 @@ ll::Expected<bool> WriteBatch::commit() {
 }
 
 ll::Expected<bool> WriteBatch::rollback() {
+    this->assertOwner();
+
     if (mFinished)
         return ll::makeStringError("write batch already finished");
 
@@ -401,6 +420,10 @@ ll::Expected<bool> WriteBatch::rollback() {
         return ll::makeStringError("write batch has no transaction");
 
     mFinished = true;
+
+    std::vector<std::unique_lock<std::shared_mutex>> gates;
+    if (mStore)
+        gates = mStore->mGate.lockAll();
 
     auto ok = mTxn->rollback();
     if (ok.has_value())

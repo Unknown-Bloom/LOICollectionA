@@ -1,4 +1,5 @@
 #include <atomic>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -30,6 +31,7 @@
 
 namespace LOICollection::server::ProtableTool {
     struct OrderedUI::Impl {
+        std::mutex mMutex;
         std::unordered_map<uint64_t, uint> mFormResponse;
         std::unordered_map<uint64_t, std::unordered_map<uint, std::string>> mFormLists;
 
@@ -62,6 +64,7 @@ namespace LOICollection::server::ProtableTool {
             if (!packet.mFormId || packet.mFormJSON.empty())
                 return;
 
+            std::lock_guard lock(this->mImpl->mMutex);
             if (this->mImpl->mFormResponse.contains(mIdentifierHash)) {
                 this->mImpl->mFormLists[mIdentifierHash].insert({ packet.mFormId, packet.mFormJSON });
 
@@ -78,40 +81,47 @@ namespace LOICollection::server::ProtableTool {
             auto& packet = static_cast<const ModalFormResponsePacket&>(event.getPacket());
 
             uint64_t mIdentifierHash = event.getNetworkIdentifier().getHash();
-            if (!this->mImpl->mFormResponse.contains(mIdentifierHash))
-                return;
 
-            if (packet.mFormId != this->mImpl->mFormResponse[mIdentifierHash]) {
-                event.cancel();
-                return;
+            std::shared_ptr<ModalFormRequestPacket> request;
+            {
+                std::lock_guard lock(this->mImpl->mMutex);
+                auto response = this->mImpl->mFormResponse.find(mIdentifierHash);
+                if (response == this->mImpl->mFormResponse.end())
+                    return;
+
+                if (packet.mFormId != response->second) {
+                    event.cancel();
+                    return;
+                }
+
+                this->mImpl->mFormResponse.erase(response);
+
+                auto lists = this->mImpl->mFormLists.find(mIdentifierHash);
+                if (lists == this->mImpl->mFormLists.end())
+                    return;
+
+                if (lists->second.empty()) {
+                    this->mImpl->mFormLists.erase(lists);
+
+                    return;
+                }
+
+                auto it = std::prev(lists->second.end());
+                request = static_pointer_cast<ModalFormRequestPacket>(MinecraftPackets::createPacket(MinecraftPacketIds::ShowModalForm));
+                request->mFormId = it->first;
+                request->mFormJSON = it->second;
+                lists->second.erase(it);
             }
 
-            this->mImpl->mFormResponse.erase(mIdentifierHash);
-
-            if (!this->mImpl->mFormLists.contains(mIdentifierHash))
-                return;
-
-            if (this->mImpl->mFormLists[mIdentifierHash].empty()) {
-                this->mImpl->mFormLists.erase(mIdentifierHash);
-
-                return;
-            }
-            
-            auto it = std::prev(this->mImpl->mFormLists[mIdentifierHash].end());
-
-            auto request = static_pointer_cast<ModalFormRequestPacket>(MinecraftPackets::createPacket(MinecraftPacketIds::ShowModalForm));
-
-            request->mFormId = it->first;
-            request->mFormJSON = it->second;
             request->sendToClient(event.getNetworkIdentifier(), event.getSubClientId());
-            
-            this->mImpl->mFormLists[mIdentifierHash].erase(it);
         });
         this->mImpl->PlayerDisconnectEventListener = eventBus.emplaceListener<ll::event::PlayerDisconnectEvent>([this](ll::event::PlayerDisconnectEvent& event) mutable -> void {
             if (event.self().isSimulatedPlayer())
                 return;
 
             uint64_t mIdentifierHash = event.self().getNetworkIdentifier().getHash();
+
+            std::lock_guard lock(this->mImpl->mMutex);
             if (this->mImpl->mFormResponse.contains(mIdentifierHash))
                 this->mImpl->mFormResponse.erase(mIdentifierHash);
 

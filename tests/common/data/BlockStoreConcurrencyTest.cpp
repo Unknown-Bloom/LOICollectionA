@@ -605,3 +605,50 @@ TEST(BlockStoreConcurrencyTest, ConcurrentMetaWritesKeepEveryKeyReadable) {
     }
     dropDb(path);
 }
+
+TEST(BlockStoreConcurrencyTest, CommitInvalidatesCacheBeforeReadersCanRefill) {
+    auto path = tempDb("concurrent", "refill");
+
+    {
+        auto repo = BlockRepository::open(path.string(), 2);
+        ASSERT_TRUE(repo.has_value()) << repo.error().message();
+        BlockStore& store = (*repo)->store();
+
+        auto id = store.createBlock(0, 2, "refill-target");
+        ASSERT_TRUE(id.has_value()) << id.error().message();
+        ASSERT_TRUE(store.setPayload(*id, "seed").has_value());
+
+        std::atomic<bool> stop{false};
+        std::atomic<int> failures{0};
+
+        auto reader = [&store, &id, &stop, &failures]() {
+            while (!stop.load(std::memory_order_relaxed)) {
+                auto record = store.load(*id);
+                if (!record.has_value())
+                    ++failures;
+            }
+        };
+
+        std::thread hammer(reader);
+
+        for (int i = 0; i < 300 && failures.load() == 0; ++i) {
+            std::string value = "w" + std::to_string(i);
+            auto written = store.setPayload(*id, value);
+            if (!written.has_value()) {
+                ++failures;
+                break;
+            }
+
+            auto record = store.load(*id);
+            if (!record.has_value() || payloadText(record.value().payload) != value)
+                ++failures;
+        }
+
+        stop.store(true, std::memory_order_relaxed);
+        hammer.join();
+
+        EXPECT_EQ(failures.load(), 0);
+        EXPECT_NE(payloadText(store.load(*id).value().payload), "seed");
+    }
+    dropDb(path);
+}

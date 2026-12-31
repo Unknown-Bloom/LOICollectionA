@@ -70,6 +70,7 @@ namespace LOICollection::server::Plugins {
         BehaviorEventLog& operator=(BehaviorEventLog const&) = delete;
 
         LOICOLLECTION_A_NDAPI static ll::Expected<std::unique_ptr<BehaviorEventLog>> create(BlockStore& store, std::string_view rootName);
+        LOICOLLECTION_A_NDAPI static ll::Expected<std::unique_ptr<BehaviorEventLog>> create(std::shared_ptr<BlockStore> store, std::string_view rootName);
 
         LOICOLLECTION_A_NDAPI ll::Expected<BlockId> append(PreparedEvent const& event);
         LOICOLLECTION_A_NDAPI ll::Expected<std::vector<BlockId>> appendMany(std::span<const PreparedEvent> events);
@@ -106,7 +107,7 @@ namespace LOICollection::server::Plugins {
             std::int64_t timestamp = 0;
         };
 
-        explicit BehaviorEventLog(observer<BlockStore> store);
+        explicit BehaviorEventLog(std::shared_ptr<BlockStore> store);
 
         [[nodiscard]] ll::Expected<std::int32_t> intern(std::string_view name);
         [[nodiscard]] ll::Expected<std::string> unintern(std::int32_t id);
@@ -114,7 +115,7 @@ namespace LOICollection::server::Plugins {
         [[nodiscard]] ll::Expected<Table::Row> encode(PreparedEvent const& event);
         [[nodiscard]] ll::Expected<Decoded> decode(Table::Row const& row);
 
-        observer<BlockStore> mStore = nullptr;
+        std::shared_ptr<BlockStore> mStore;
         std::unique_ptr<Table> mTable;
         BlockId mRoot = 0;
 

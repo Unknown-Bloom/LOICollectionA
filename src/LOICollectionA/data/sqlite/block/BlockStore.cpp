@@ -276,6 +276,34 @@ namespace LOICollection::data::detail {
 
         return key;
     }
+
+    std::shared_mutex& BlockKeyGate::id(BlockId value) const noexcept {
+        auto h = static_cast<std::uint64_t>(value) * 0x9e3779b97f4a7c15ull;
+        h ^= h >> 29;
+        return mIdShards[static_cast<std::size_t>(h) % kShardCount];
+    }
+
+    std::shared_mutex& BlockKeyGate::name(std::string_view key) const noexcept {
+        std::uint64_t h = 1469598103934665603ull;
+        for (unsigned char c : key) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
+        h ^= h >> 29;
+        return mNameShards[static_cast<std::size_t>(h) % kShardCount];
+    }
+
+    std::vector<std::unique_lock<std::shared_mutex>> BlockKeyGate::lockAll() const {
+        std::vector<std::unique_lock<std::shared_mutex>> locks;
+        locks.reserve(kShardCount * 2);
+
+        for (auto& shard : mNameShards)
+            locks.emplace_back(shard);
+        for (auto& shard : mIdShards)
+            locks.emplace_back(shard);
+
+        return locks;
+    }
 }
 
 using namespace LOICollection::data::detail;
@@ -454,20 +482,35 @@ ll::Expected<BlockId> BlockStore::createBlock(
     if (!lock.has_value())
         return ll::forwardError(lock.error());
 
-    auto guard = acquireConnection(this->mPool);
-    if (!guard.has_value())
-        return ll::forwardError(guard.error());
+    const bool cacheable = this->mayCache();
+    std::string key = nameKey(parent, name);
+    std::unique_lock nameGate(this->mGate.name(key));
 
     BlockId id = 0;
-    if (auto res = this->implCreateBlock(*guard, parent, kind, name, payload, id); !res.has_value())
-        return ll::forwardError(res.error());
+    BlockRecord record;
+    {
+        auto guard = acquireConnection(this->mPool);
+        if (!guard.has_value())
+            return ll::forwardError(guard.error());
+
+        if (auto res = this->implCreateBlock(
+                *guard, parent, kind, name, payload, id, cacheable ? &record : nullptr
+            ); !res.has_value())
+            return ll::forwardError(res.error());
+    }
+
+    if (cacheable) {
+        std::unique_lock idGate(this->mGate.id(id));
+        mBlockCache.put(id, std::make_shared<BlockRecord>(std::move(record)));
+        mNameCache.put(key, id);
+    }
 
     return id;
 }
 
 ll::Expected<void> BlockStore::implCreateBlock(
     SQLiteConnection& conn, BlockId parent, std::int32_t kind,
-    std::string_view name, std::string_view payload, BlockId& id
+    std::string_view name, std::string_view payload, BlockId& id, BlockRecord* cachedRecord
 ) {
     auto stmt = conn.statements().get("insertBlock");
     if (!stmt)
@@ -504,10 +547,8 @@ ll::Expected<void> BlockStore::implCreateBlock(
         std::memcpy(rec.payload.data(), payload.data(), payload.size());
     }
 
-    if (this->mayCache()) {
-        mBlockCache.put(id, std::make_shared<BlockRecord>(std::move(rec)));
-        mNameCache.put(nameKey(parent, name), id);
-    }
+    if (cachedRecord)
+        *cachedRecord = std::move(rec);
 
     return {};
 }
@@ -518,11 +559,28 @@ ll::Expected<BlockId> BlockStore::upsertRow(
     if (!lock.has_value())
         return ll::forwardError(lock.error());
 
-    auto guard = acquireConnection(this->mPool);
-    if (!guard.has_value())
-        return ll::forwardError(guard.error());
+    const bool cacheable = this->mayCache();
+    std::unique_lock nameGate(this->mGate.name(nameKey(parent, name)));
 
-    return this->implUpsertRow(*guard, parent, name, payload);
+    BlockId id = 0;
+    {
+        auto guard = acquireConnection(this->mPool);
+        if (!guard.has_value())
+            return ll::forwardError(guard.error());
+
+        auto result = this->implUpsertRow(*guard, parent, name, payload);
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+
+        id = result.value();
+    }
+
+    if (cacheable) {
+        std::unique_lock idGate(this->mGate.id(id));
+        mBlockCache.erase(id);
+    }
+
+    return id;
 }
 
 ll::Expected<BlockId> BlockStore::implUpsertRow(
@@ -550,17 +608,12 @@ ll::Expected<BlockId> BlockStore::implUpsertRow(
     BlockId id = static_cast<BlockId>(stmt->getColumn(0).getInt64());
     stmt->reset();
 
-    if (this->mayCache())
-        mBlockCache.erase(id);
-
     return id;
 }
 
-ll::Expected<BlockRecord> BlockStore::load(BlockId id) {
-    if (this->mayCache()) {
-        if (auto cached = mBlockCache.get(id); cached.has_value())
-            return **cached;
-    }
+ll::Expected<BlockRecord> BlockStore::loadLocked(BlockId id) {
+    if (auto cached = mBlockCache.get(id); cached.has_value())
+        return **cached;
 
     auto guard = acquireConnection(this->mPool);
     if (!guard.has_value())
@@ -570,68 +623,126 @@ ll::Expected<BlockRecord> BlockStore::load(BlockId id) {
     if (!record.has_value())
         return ll::forwardError(record.error());
 
-    if (!this->mayCache())
-        return std::move(*record);
-
     auto shared = std::make_shared<BlockRecord>(std::move(*record));
     mBlockCache.put(id, shared);
 
     return *shared;
 }
 
-ll::Expected<BlockRecord> BlockStore::load(BlockId parent, std::string_view name) {
-    std::string key = nameKey(parent, name);
+ll::Expected<BlockRecord> BlockStore::load(BlockId id) {
     if (this->mayCache()) {
-        if (auto cached = mNameCache.get(key); cached.has_value()) {
-            auto rec = this->load(*cached.value());
-            if (rec.has_value()) {
-                if (static_cast<std::uint32_t>(rec.value().state) < 8u)
-                    return rec.value();
-                mNameCache.erase(key);
-            } else {
-                mNameCache.erase(key);
-            }
-        }
+        std::shared_lock gate(this->mGate.id(id));
+        return this->loadLocked(id);
     }
 
     auto guard = acquireConnection(this->mPool);
     if (!guard.has_value())
         return ll::forwardError(guard.error());
 
-    auto stmt = (*guard).statements().get("getBlockByName");
-    if (!stmt)
-        return prepareError("getBlockByName");
+    return this->readBlock(*guard, id);
+}
 
-    stmt->reset();
-    stmt->bind(1, static_cast<std::int64_t>(parent));
-    stmt->bind(2, std::string(name));
+ll::Expected<BlockRecord> BlockStore::load(BlockId parent, std::string_view name) {
+    std::string key = nameKey(parent, name);
 
-    int rc = stmt->tryExecuteStep();
-    if (rc == SQLITE_DONE)
-        return ll::makeErrorCodeError(BlockError::makeErrorCode(BlockError::BlockErrorCode::NotFound));
+    if (!this->mayCache()) {
+        auto guard = acquireConnection(this->mPool);
+        if (!guard.has_value())
+            return ll::forwardError(guard.error());
 
-    if (rc != SQLITE_ROW)
-        return sqlError(*guard);
+        auto stmt = (*guard).statements().get("getBlockByName");
+        if (!stmt)
+            return prepareError("getBlockByName");
 
-    BlockRecord record;
-    if (auto r = readBlockRow(*stmt, true, record, *guard); !r.has_value())
-        return ll::forwardError(r.error());
+        stmt->reset();
+        stmt->bind(1, static_cast<std::int64_t>(parent));
+        stmt->bind(2, std::string(name));
 
-    stmt->reset();
-    if (!this->mayCache())
+        int rc = stmt->tryExecuteStep();
+        if (rc == SQLITE_DONE)
+            return ll::makeErrorCodeError(BlockError::makeErrorCode(BlockError::BlockErrorCode::NotFound));
+
+        if (rc != SQLITE_ROW)
+            return sqlError(*guard);
+
+        BlockRecord record;
+        if (auto r = readBlockRow(*stmt, true, record, *guard); !r.has_value())
+            return ll::forwardError(r.error());
+
+        stmt->reset();
         return record;
+    }
 
-    auto shared = std::make_shared<BlockRecord>(std::move(record));
-    mBlockCache.put(shared->id, shared);
-    if (shared->state != BlockLifecycle::Deleted)
-        mNameCache.put(key, shared->id);
+    std::shared_lock nameGate(this->mGate.name(key));
 
-    return *shared;
+    if (auto cached = mNameCache.get(key); cached.has_value()) {
+        BlockId cachedId = *cached.value();
+        std::shared_lock idGate(this->mGate.id(cachedId));
+        auto record = this->loadLocked(cachedId);
+        if (record.has_value()
+            && static_cast<std::uint32_t>(record.value().state) < 8u
+            && record.value().parent == parent
+            && record.value().name == name)
+            return record;
+
+        mNameCache.erase(key);
+    }
+
+    BlockId id = 0;
+    {
+        auto guard = acquireConnection(this->mPool);
+        if (!guard.has_value())
+            return ll::forwardError(guard.error());
+
+        auto stmt = (*guard).statements().get("getIdByName");
+        if (!stmt)
+            return prepareError("getIdByName");
+
+        stmt->reset();
+        stmt->bind(1, static_cast<std::int64_t>(parent));
+        stmt->bind(2, std::string(name));
+
+        int rc = stmt->tryExecuteStep();
+        if (rc == SQLITE_DONE) {
+            stmt->reset();
+            mNameCache.erase(key);
+            return ll::makeErrorCodeError(BlockError::makeErrorCode(BlockError::BlockErrorCode::NotFound));
+        }
+
+        if (rc != SQLITE_ROW)
+            return sqlError(*guard);
+
+        id = stmt->getColumn(0).getInt64();
+        stmt->reset();
+    }
+
+    std::shared_lock idGate(this->mGate.id(id));
+    auto record = this->loadLocked(id);
+    if (!record.has_value()) {
+        mNameCache.erase(key);
+        return record;
+    }
+
+    if (static_cast<std::uint32_t>(record.value().state) >= 8u
+        || record.value().parent != parent
+        || record.value().name != name) {
+        mNameCache.erase(key);
+        return ll::makeErrorCodeError(BlockError::makeErrorCode(BlockError::BlockErrorCode::NotFound));
+    }
+
+    mNameCache.put(key, id);
+    return record;
 }
 
 ll::Expected<std::optional<BlockId>> BlockStore::idOf(BlockId parent, std::string_view name) {
     std::string key = nameKey(parent, name);
-    if (this->mayCache()) {
+    const bool cacheable = this->mayCache();
+
+    std::optional<std::shared_lock<std::shared_mutex>> gate;
+    if (cacheable)
+        gate.emplace(this->mGate.name(key));
+
+    if (cacheable) {
         if (auto cached = mNameCache.get(key); cached.has_value()) {
             BlockId cachedId = **cached;
             if (auto record = mBlockCache.get(cachedId); record.has_value()) {
@@ -659,7 +770,8 @@ ll::Expected<std::optional<BlockId>> BlockStore::idOf(BlockId parent, std::strin
     int rc = stmt->tryExecuteStep();
     if (rc == SQLITE_DONE) {
         stmt->reset();
-        mNameCache.erase(key);
+        if (cacheable)
+            mNameCache.erase(key);
         return std::optional<BlockId>{};
     }
 
@@ -669,7 +781,7 @@ ll::Expected<std::optional<BlockId>> BlockStore::idOf(BlockId parent, std::strin
     BlockId id = stmt->getColumn(0).getInt64();
 
     stmt->reset();
-    if (this->mayCache())
+    if (cacheable)
         mNameCache.put(key, id);
 
     return id;
@@ -748,12 +860,20 @@ ll::Expected<void> BlockStore::setPayload(BlockId id, std::string_view payload) 
     if (!lock.has_value())
         return ll::forwardError(lock.error());
 
-    auto guard = acquireConnection(this->mPool);
-    if (!guard.has_value())
-        return ll::forwardError(guard.error());
+    const bool cacheable = this->mayCache();
+    std::unique_lock idGate(this->mGate.id(id));
 
-    if (auto res = this->implSetPayload(*guard, id, payload); !res.has_value())
-        return ll::forwardError(res.error());
+    {
+        auto guard = acquireConnection(this->mPool);
+        if (!guard.has_value())
+            return ll::forwardError(guard.error());
+
+        if (auto res = this->implSetPayload(*guard, id, payload); !res.has_value())
+            return ll::forwardError(res.error());
+    }
+
+    if (cacheable)
+        mBlockCache.erase(id);
 
     return {};
 }
@@ -777,9 +897,6 @@ ll::Expected<void> BlockStore::implSetPayload(SQLiteConnection& conn, BlockId id
     if (stmt->getChanges() == 0)
         return ll::makeErrorCodeError(BlockError::makeErrorCode(BlockError::BlockErrorCode::NotFound));
 
-    if (this->mayCache())
-        mBlockCache.erase(id);
-
     return {};
 }
 
@@ -792,12 +909,20 @@ ll::Expected<void> BlockStore::control(BlockId id, BlockLifecycle to) {
     if (!lock.has_value())
         return ll::forwardError(lock.error());
 
-    auto guard = acquireConnection(this->mPool);
-    if (!guard.has_value())
-        return ll::forwardError(guard.error());
+    const bool cacheable = this->mayCache();
+    std::unique_lock idGate(this->mGate.id(id));
 
-    if (auto res = this->implControl(*guard, id, to); !res.has_value())
-        return ll::forwardError(res.error());
+    {
+        auto guard = acquireConnection(this->mPool);
+        if (!guard.has_value())
+            return ll::forwardError(guard.error());
+
+        if (auto res = this->implControl(*guard, id, to); !res.has_value())
+            return ll::forwardError(res.error());
+    }
+
+    if (cacheable)
+        mBlockCache.erase(id);
 
     return {};
 }
@@ -818,9 +943,6 @@ ll::Expected<void> BlockStore::implControl(SQLiteConnection& conn, BlockId id, B
 
     if (stmt->getChanges() == 0)
         return ll::makeErrorCodeError(BlockError::makeErrorCode(BlockError::BlockErrorCode::NotFound));
-
-    if (this->mayCache())
-        mBlockCache.erase(id);
 
     return {};
 }
@@ -1038,12 +1160,20 @@ ll::Expected<void> BlockStore::setProp(
     if (!lock.has_value())
         return ll::forwardError(lock.error());
 
-    auto guard = acquireConnection(this->mPool);
-    if (!guard.has_value())
-        return ll::forwardError(guard.error());
+    const bool cacheable = this->mayCache();
+    std::unique_lock idGate(this->mGate.id(id));
 
-    if (auto res = this->implSetProp(*guard, id, key, type, ival, rval, tval); !res.has_value())
-        return ll::forwardError(res.error());
+    {
+        auto guard = acquireConnection(this->mPool);
+        if (!guard.has_value())
+            return ll::forwardError(guard.error());
+
+        if (auto res = this->implSetProp(*guard, id, key, type, ival, rval, tval); !res.has_value())
+            return ll::forwardError(res.error());
+    }
+
+    if (cacheable)
+        mBlockCache.erase(id);
 
     return {};
 }
@@ -1074,9 +1204,6 @@ ll::Expected<void> BlockStore::implSetProp(
 
     if (stmt->getChanges() == 0)
         return ll::makeErrorCodeError(BlockError::makeErrorCode(BlockError::BlockErrorCode::NotFound));
-
-    if (this->mayCache())
-        mBlockCache.erase(id);
 
     return {};
 }
@@ -1289,6 +1416,11 @@ ll::Expected<void> BlockStore::exec(std::string_view sql) {
     if (!lock.has_value())
         return ll::forwardError(lock.error());
 
+    auto cacheable = this->mayCache();
+    std::vector<std::unique_lock<std::shared_mutex>> gates;
+    if (cacheable)
+        gates = this->mGate.lockAll();
+
     auto guard = acquireConnection(this->mPool);
     if (!guard.has_value())
         return ll::forwardError(guard.error());
@@ -1297,8 +1429,8 @@ ll::Expected<void> BlockStore::exec(std::string_view sql) {
     if (rc != SQLITE_OK)
         return sqlError(*guard);
 
-    if (this->mayCache())
-        this->invalidateAll();
+    if (cacheable)
+        this->invalidateAllLocked();
 
     return {};
 }
@@ -1322,18 +1454,32 @@ ll::Expected<size_t> BlockStore::execCells(
 }
 
 ll::Expected<void> BlockStore::controlChildren(BlockId parent, BlockLifecycle to) {
+    auto lock = WriteLockGuard::acquire(*this->mPool);
+    if (!lock.has_value())
+        return ll::forwardError(lock.error());
+
+    auto cacheable = this->mayCache();
+    std::vector<std::unique_lock<std::shared_mutex>> gates;
+    if (cacheable)
+        gates = this->mGate.lockAll();
+
+    auto guard = acquireConnection(this->mPool);
+    if (!guard.has_value())
+        return ll::forwardError(guard.error());
+
     BlockProp params[] = {
         { 0, PayloadType::Int, static_cast<std::int64_t>(to), 0.0, {} },
         { 0, PayloadType::Int, SystemUtils::getEpochMilliseconds(), 0.0, {} },
         { 0, PayloadType::Int, parent, 0.0, {} },
     };
 
-    auto changed = this->execCells(
-        "controlChildren", "UPDATE block SET state=?,updated=? WHERE parent=? AND state<8", params);
+    auto changed = execPrepared(
+        *guard, "controlChildren", "UPDATE block SET state=?,updated=? WHERE parent=? AND state<8", params);
     if (!changed.has_value())
         return ll::forwardError(changed.error());
 
-    this->invalidateAll();
+    if (cacheable)
+        this->invalidateAllLocked();
 
     return {};
 }
@@ -1610,14 +1756,29 @@ bool BlockStore::mayCache() const noexcept {
 }
 
 void BlockStore::invalidate(BlockId id) {
-    mBlockCache.erase(id);
+    std::unique_lock gate(this->mGate.id(id));
+    this->invalidateLocked(id);
 }
 
 void BlockStore::invalidateName(BlockId parent, std::string_view name) {
-    mNameCache.erase(nameKey(parent, name));
+    std::unique_lock gate(this->mGate.name(nameKey(parent, name)));
+    this->invalidateNameLocked(parent, name);
 }
 
 void BlockStore::invalidateAll() {
+    auto gates = this->mGate.lockAll();
+    this->invalidateAllLocked();
+}
+
+void BlockStore::invalidateLocked(BlockId id) {
+    mBlockCache.erase(id);
+}
+
+void BlockStore::invalidateNameLocked(BlockId parent, std::string_view name) {
+    mNameCache.erase(nameKey(parent, name));
+}
+
+void BlockStore::invalidateAllLocked() {
     mBlockCache.clear();
     mNameCache.clear();
 }

@@ -54,18 +54,25 @@ namespace LOICollection::server::Plugins {
     }
 
     ll::Expected<std::unique_ptr<BehaviorEventLog>> BehaviorEventLog::create(BlockStore& store, std::string_view rootName) {
-        auto table = Table::open(store, rootName);
+        return create(std::shared_ptr<BlockStore>(&store, [](BlockStore*) -> void {}), rootName);
+    }
+
+    ll::Expected<std::unique_ptr<BehaviorEventLog>> BehaviorEventLog::create(std::shared_ptr<BlockStore> store, std::string_view rootName) {
+        if (!store)
+            return ll::makeStringError("block store is null");
+
+        auto table = Table::open(*store, rootName);
         if (!table.has_value())
             return ll::makeStringError(table.error().message());
 
-        auto log = std::unique_ptr<BehaviorEventLog>(new BehaviorEventLog(&store));
+        auto log = std::unique_ptr<BehaviorEventLog>(new BehaviorEventLog(std::move(store)));
         log->mTable = std::make_unique<Table>(std::move(*table));
         log->mRoot = log->mTable->root();
 
         return log;
     }
 
-    BehaviorEventLog::BehaviorEventLog(observer<BlockStore> store) : mStore(store) {}
+    BehaviorEventLog::BehaviorEventLog(std::shared_ptr<BlockStore> store) : mStore(std::move(store)) {}
     BehaviorEventLog::~BehaviorEventLog() = default;
 
     ll::Expected<std::int32_t> BehaviorEventLog::intern(std::string_view name) {

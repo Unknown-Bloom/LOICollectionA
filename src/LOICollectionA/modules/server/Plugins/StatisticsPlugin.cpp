@@ -457,11 +457,15 @@ namespace LOICollection::server::Plugins {
 
     void StatisticsPlugin::startWriteDatabaseTask() {
         auto interval = std::max(1, this->mImpl->options.RefreshIntervalInMinutes);
-        this->mImpl->mTimerManager->loopSchedule("WriteDatabaseTask", std::chrono::minutes(interval), [this]() -> void {
-            if (!this->mImpl->WriteDatabaseTaskRunning.load(std::memory_order_acquire))
+        this->mImpl->mTimerManager->loopSchedule("WriteDatabaseTask", std::chrono::minutes(interval), [weak = weak_from_this()]() -> void {
+            auto self = weak.lock();
+            if (!self)
                 return;
 
-            this->flushDatabase();
+            if (!self->mImpl->WriteDatabaseTaskRunning.load(std::memory_order_acquire))
+                return;
+
+            self->flushDatabase();
         });
     }
 
@@ -734,7 +738,7 @@ namespace LOICollection::server::Plugins {
 
         this->mImpl->WriteDatabaseTaskRunning.store(false, std::memory_order_release);
 
-        this->mImpl->mTimerManager->cancelAll();
+        this->mImpl->mTimerManager->cancelAndWaitAll();
         this->mImpl->mOnlineTime.clear();
         this->mImpl->mMovement.clear();
     }
@@ -951,8 +955,12 @@ namespace LOICollection::server::Plugins {
 
         if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
             this->unlistenEvent();
-            this->flushDatabase();
+        } else {
+            this->mImpl->WriteDatabaseTaskRunning.store(false, std::memory_order_release);
+            this->mImpl->mTimerManager->cancelAndWaitAll();
         }
+
+        this->flushDatabase();
 
         this->mImpl->db.reset();
         this->mImpl->db2.reset();
@@ -998,12 +1006,9 @@ namespace LOICollection::server::Plugins {
 
         this->unlistenEvent();
         this->flushDatabase();
+        this->mImpl->mRegistered.store(false, std::memory_order_release);
 
         return this->getDatabase()->exec("VACUUM;")
-            .transform([this]() -> bool {
-                this->mImpl->mRegistered.store(false, std::memory_order_release);
-
-                return true;
-            });
+            .transform([]() -> bool { return true; });
     }
 }

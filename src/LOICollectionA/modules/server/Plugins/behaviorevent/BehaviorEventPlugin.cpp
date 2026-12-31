@@ -167,6 +167,8 @@ namespace LOICollection::server::Plugins {
         std::atomic<bool> WriteDatabaseTaskRunning{ true };
         std::atomic<bool> CleanDatabaseTaskRunning{ true };
 
+        std::shared_ptr<std::atomic<bool>> mBacktrackToken{ std::make_shared<std::atomic<bool>>(true) };
+
         Impl() : mTimerManager(std::make_shared<TimerManager>(this->mExecutor)) {}
     };
 
@@ -312,74 +314,92 @@ namespace LOICollection::server::Plugins {
         return log.all(limit);
     }
 
+    void BehaviorEventPlugin::flushEvents() {
+        if (!this->isValid())
+            return;
+
+        Event mEvent{};
+
+        std::vector<Event> mEvents;
+        while (this->mImpl->mEvents.try_dequeue(mEvent))
+            mEvents.emplace_back(mEvent);
+
+        std::ranges::sort(mEvents.begin(), mEvents.end(), {}, [](const Event& mEvent) {
+            return std::tie(
+                mEvent.eventName, mEvent.eventTime, mEvent.eventType, mEvent.posX, mEvent.posY, mEvent.posZ,
+                mEvent.dimension, mEvent.extendedFields, mEvent.binaryFields,
+                mEvent.eventEpoch, mEvent.eventOrder
+            );
+        });
+        auto [first, last] = std::ranges::unique(mEvents.begin(), mEvents.end(), {}, [](const Event& mEvent) {
+            return std::tie(
+                mEvent.eventName, mEvent.eventTime, mEvent.eventType, mEvent.posX, mEvent.posY, mEvent.posZ,
+                mEvent.dimension, mEvent.extendedFields, mEvent.binaryFields
+            );
+        });
+        mEvents.erase(first, last);
+
+        if (mEvents.empty())
+            return;
+
+        std::vector<BehaviorEventLog::PreparedEvent> prepared;
+        prepared.reserve(mEvents.size());
+
+        for (const Event& mEvent : mEvents) {
+            BehaviorEventLog::PreparedEvent mPrepared;
+            mPrepared.name = mEvent.eventName;
+            mPrepared.type = mEvent.eventType;
+            mPrepared.timestamp = mEvent.eventEpoch;
+            mPrepared.order = mEvent.eventOrder > 0 ? mEvent.eventOrder : detail::nextEventOrder();
+            mPrepared.posX = mEvent.posX;
+            mPrepared.posY = mEvent.posY;
+            mPrepared.posZ = mEvent.posZ;
+            mPrepared.dimension = mEvent.dimension;
+            mPrepared.fields.emplace_back("event_time", mEvent.eventTime);
+
+            for (const auto& field : mEvent.extendedFields)
+                mPrepared.fields.emplace_back(field.first, field.second);
+
+            mPrepared.binaryFields = mEvent.binaryFields;
+            prepared.emplace_back(std::move(mPrepared));
+        }
+
+        if (auto r = this->getBehaviorEventLog()->appendMany(prepared); !r)
+            this->getLogger()->error("BehavorEventPlugin write failed: {}", r.error().message());
+    }
+
     void BehaviorEventPlugin::startWriteDatabaseTask() {
-        this->mImpl->mTimerManager->loopSchedule("WirteDatabaseTask", std::chrono::minutes(this->mImpl->options.RefreshIntervalInMinutes), [this]() -> void {
-            if (!this->mImpl->WriteDatabaseTaskRunning.load(std::memory_order_acquire))
-                return;
-            
-            if (!this->isValid())
+        this->mImpl->mTimerManager->loopSchedule("WirteDatabaseTask", std::chrono::minutes(this->mImpl->options.RefreshIntervalInMinutes), [weak = weak_from_this()]() -> void {
+            auto self = weak.lock();
+            if (!self)
                 return;
 
-            Event mEvent{};
-
-            std::vector<Event> mEvents;
-            while (this->mImpl->mEvents.try_dequeue(mEvent))
-                mEvents.emplace_back(mEvent);
-
-            std::ranges::sort(mEvents.begin(), mEvents.end(), {}, [](const Event& mEvent) {
-                return std::tie(
-                    mEvent.eventName, mEvent.eventTime, mEvent.eventType, mEvent.posX, mEvent.posY, mEvent.posZ,
-                    mEvent.dimension, mEvent.extendedFields, mEvent.binaryFields,
-                    mEvent.eventEpoch, mEvent.eventOrder
-                );
-            });
-            auto [first, last] = std::ranges::unique(mEvents.begin(), mEvents.end(), {}, [](const Event& mEvent) {
-                return std::tie(
-                    mEvent.eventName, mEvent.eventTime, mEvent.eventType, mEvent.posX, mEvent.posY, mEvent.posZ,
-                    mEvent.dimension, mEvent.extendedFields, mEvent.binaryFields
-                );
-            });
-            mEvents.erase(first, last);
-
-            if (mEvents.empty())
+            if (!self->mImpl->WriteDatabaseTaskRunning.load(std::memory_order_acquire))
                 return;
 
-            std::vector<BehaviorEventLog::PreparedEvent> prepared;
-            prepared.reserve(mEvents.size());
+            if (!self->isValid())
+                return;
 
-            for (const Event& mEvent : mEvents) {
-                BehaviorEventLog::PreparedEvent mPrepared;
-                mPrepared.name = mEvent.eventName;
-                mPrepared.type = mEvent.eventType;
-                mPrepared.timestamp = mEvent.eventEpoch;
-                mPrepared.order = mEvent.eventOrder > 0 ? mEvent.eventOrder : detail::nextEventOrder();
-                mPrepared.posX = mEvent.posX;
-                mPrepared.posY = mEvent.posY;
-                mPrepared.posZ = mEvent.posZ;
-                mPrepared.dimension = mEvent.dimension;
-                mPrepared.fields.emplace_back("event_time", mEvent.eventTime);
-
-                for (const auto& field : mEvent.extendedFields)
-                    mPrepared.fields.emplace_back(field.first, field.second);
-
-                mPrepared.binaryFields = mEvent.binaryFields;
-                prepared.emplace_back(std::move(mPrepared));
-            }
-
-            if (auto r = this->getBehaviorEventLog()->appendMany(prepared); !r)
-                this->getLogger()->error("BehavorEventPlugin write failed: {}", r.error().message());
+            self->flushEvents();
         });
     }
 
     void BehaviorEventPlugin::startCleanDatabaseTask() {
-        this->mImpl->mTimerManager->loopSchedule("CleanDatabaseTask", std::chrono::minutes(this->mImpl->options.CleanDatabaseInterval), [this]() -> void {
-            if (!this->mImpl->CleanDatabaseTaskRunning.load(std::memory_order_acquire))
+        this->mImpl->mTimerManager->loopSchedule("CleanDatabaseTask", std::chrono::minutes(this->mImpl->options.CleanDatabaseInterval), [weak = weak_from_this()]() -> void {
+            auto self = weak.lock();
+            if (!self)
                 return;
-            
-            this->getBehaviorEventLog()->count()
-                .and_then([this](size_t events) -> ll::Expected<void> {
-                    if (static_cast<int>(events) >= this->mImpl->options.CleanThresholdEvent)
-                        return this->clean(this->mImpl->options.OrganizeRetentionHours);
+
+            if (!self->mImpl->CleanDatabaseTaskRunning.load(std::memory_order_acquire))
+                return;
+
+            if (!self->isValid())
+                return;
+
+            self->getBehaviorEventLog()->count()
+                .and_then([self](size_t events) -> ll::Expected<void> {
+                    if (static_cast<int>(events) >= self->mImpl->options.CleanThresholdEvent)
+                        return self->clean(self->mImpl->options.OrganizeRetentionHours);
 
                     return {};
                 })
@@ -642,6 +662,7 @@ namespace LOICollection::server::Plugins {
     void BehaviorEventPlugin::listenEvent() {
         this->mImpl->WriteDatabaseTaskRunning.store(true, std::memory_order_release);
         this->mImpl->CleanDatabaseTaskRunning.store(true, std::memory_order_release);
+        this->mImpl->mBacktrackToken = std::make_shared<std::atomic<bool>>(true);
 
         this->startWriteDatabaseTask();
         this->startCleanDatabaseTask();
@@ -959,7 +980,10 @@ namespace LOICollection::server::Plugins {
         this->mImpl->WriteDatabaseTaskRunning.store(false, std::memory_order_release);
         this->mImpl->CleanDatabaseTaskRunning.store(false, std::memory_order_release);
 
-        this->mImpl->mTimerManager->cancelAll();
+        if (auto token = this->mImpl->mBacktrackToken)
+            token->store(false, std::memory_order_release);
+
+        this->mImpl->mTimerManager->cancelAndWaitAll();
     }
 
     ll::Expected<void> BehaviorEventPlugin::setExecutor(const ll::coro::Executor& executor) {
@@ -1163,6 +1187,7 @@ namespace LOICollection::server::Plugins {
 
         auto log = this->mImpl->log;
         auto logger = this->getLogger();
+        auto token = this->mImpl->mBacktrackToken;
 
         this->mImpl->mExecutor.execute([log = std::move(log), logger = std::move(logger), query = std::move(query)]() mutable {
             auto prepared = BehaviorEventBacktrack::prepare(*log, query, logger);
@@ -1174,12 +1199,17 @@ namespace LOICollection::server::Plugins {
             auto plan = std::move(*prepared);
             auto databaseUs = plan.databaseUs;
 
-            ll::coro::keepThis([log, logger, plan = std::move(plan), databaseUs]() -> ll::coro::CoroTask<> {
+            ll::coro::keepThis([log, logger, plan = std::move(plan), databaseUs, token]() -> ll::coro::CoroTask<> {
                 auto started = std::chrono::steady_clock::now();
                 std::int64_t applyUs = 0;
                 BehaviorEventRestoreResult applied;
 
                 for (std::size_t index = 0; index < plan.batches.size(); ++index) {
+                    if (token && !token->load(std::memory_order_acquire)) {
+                        logger->info("BehavorEventPlugin rollback cancelled");
+                        co_return;
+                    }
+
                     auto batchStarted = std::chrono::steady_clock::now();
                     auto current = BehaviorEventBacktrack::applyBatch(plan, index, logger);
                     applyUs += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - batchStarted).count();
@@ -1242,12 +1272,14 @@ namespace LOICollection::server::Plugins {
         if (!store)
             return ll::makeStringError(store.error().message());
 
-        auto log = BehaviorEventLog::create(**store, "Events");
+        auto blockStore = std::shared_ptr<BlockStore>(std::move(*store));
+
+        auto log = BehaviorEventLog::create(blockStore, "Events");
         if (!log)
             return ll::makeStringError(log.error().message());
 
         this->mImpl->pool = std::move(*pool);
-        this->mImpl->store = std::move(*store);
+        this->mImpl->store = std::move(blockStore);
         this->mImpl->log = std::shared_ptr<BehaviorEventLog>(std::move(*log));
 
         this->mImpl->logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
@@ -1260,8 +1292,18 @@ namespace LOICollection::server::Plugins {
         if (!this->mImpl->options.ModuleEnabled)
             return false;
 
-        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire)) {
             this->unlistenEvent();
+        } else {
+            this->mImpl->WriteDatabaseTaskRunning.store(false, std::memory_order_release);
+            this->mImpl->CleanDatabaseTaskRunning.store(false, std::memory_order_release);
+            if (auto token = this->mImpl->mBacktrackToken)
+                token->store(false, std::memory_order_release);
+            this->mImpl->mTimerManager->cancelAndWaitAll();
+        }
+
+        if (this->mImpl->log)
+            this->flushEvents();
 
         this->mImpl->log.reset();
         this->mImpl->store.reset();
@@ -1295,6 +1337,9 @@ namespace LOICollection::server::Plugins {
             return false;
 
         this->unlistenEvent();
+
+        if (this->mImpl->log)
+            this->flushEvents();
 
         this->mImpl->mRegistered.store(false, std::memory_order_release);
 

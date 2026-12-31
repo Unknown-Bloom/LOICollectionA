@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cassert>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include <ll/api/Expected.h>
 
@@ -42,7 +44,12 @@ public:
     LOICOLLECTION_A_NDAPI ll::Expected<bool> commit();
     LOICOLLECTION_A_NDAPI ll::Expected<bool> rollback();
 
-    LOICOLLECTION_A_NDAPI std::shared_ptr<SQLiteConnection> connection() const noexcept { return mConnection; }
+    LOICOLLECTION_A_NDAPI std::shared_ptr<SQLiteConnection> connection() const noexcept {
+#ifndef NDEBUG
+        assert(this->mOwner == std::this_thread::get_id());
+#endif
+        return mConnection;
+    }
 
 private:
     void finish();
@@ -55,4 +62,6 @@ private:
     bool mOwnsWrite = false;
     bool mNested = false;
     std::string mSavepoint;
+
+    std::thread::id mOwner = std::this_thread::get_id();
 };

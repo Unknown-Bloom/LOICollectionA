@@ -1,6 +1,7 @@
 #pragma once
 
 #include <span>
+#include <thread>
 #include <string>
 #include <unordered_set>
 #include <memory>
@@ -80,6 +81,8 @@ public:
 private:
     explicit WriteBatch(BlockStore& store, std::unique_ptr<StorageTransaction> txn);
 
+    void assertOwner() const noexcept;
+
     static std::string nextSavepoint();
 
     observer<BlockStore> mStore = nullptr;
@@ -95,4 +98,6 @@ private:
     std::vector<std::pair<BlockId, std::string>> mDirtyNames;
     bool mFullInvalidate = false;
     bool mFinished = false;
+
+    std::thread::id mOwner = std::this_thread::get_id();
 };

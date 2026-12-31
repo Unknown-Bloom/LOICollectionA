@@ -1,11 +1,14 @@
 #pragma once
 
+#include <array>
 #include <span>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <vector>
 #include <optional>
 #include <functional>
+#include <shared_mutex>
 #include <string_view>
 
 #include <ll/api/Expected.h>
@@ -24,6 +27,22 @@ class ConnectionPool;
 class SQLiteConnection;
 
 using BlockId = std::int64_t;
+
+namespace LOICollection::data::detail {
+    class BlockKeyGate {
+    public:
+        static constexpr std::size_t kShardCount = 32;
+
+        std::shared_mutex& id(BlockId value) const noexcept;
+        std::shared_mutex& name(std::string_view key) const noexcept;
+
+        std::vector<std::unique_lock<std::shared_mutex>> lockAll() const;
+
+    private:
+        mutable std::array<std::shared_mutex, kShardCount> mIdShards;
+        mutable std::array<std::shared_mutex, kShardCount> mNameShards;
+    };
+}
 
 inline constexpr std::int32_t kTypedRowKind = 1000000000;
 inline constexpr std::int32_t kTypedRecordKind = 1000000001;
@@ -190,7 +209,7 @@ private:
 
     ll::Expected<void> implCreateBlock(
         SQLiteConnection& conn, BlockId parent, std::int32_t kind, std::string_view name,
-        std::string_view payload, BlockId& id
+        std::string_view payload, BlockId& id, BlockRecord* cachedRecord = nullptr
     );
 
     ll::Expected<BlockId> implUpsertRow(SQLiteConnection& conn, BlockId parent, std::string_view name, std::string_view payload);
@@ -202,11 +221,17 @@ private:
     ll::Expected<void> implUnlink(SQLiteConnection& conn, BlockId src, BlockId dst, std::int32_t kind);
 
     ll::Expected<BlockRecord> readBlock(SQLiteConnection& conn, BlockId id);
+    ll::Expected<BlockRecord> loadLocked(BlockId id);
     ll::Expected<std::int32_t> resolveKey(SQLiteConnection& conn, std::string_view name);
+
+    void invalidateLocked(BlockId id);
+    void invalidateNameLocked(BlockId parent, std::string_view name);
+    void invalidateAllLocked();
 
     bool mayCache() const noexcept;
 
     std::shared_ptr<ConnectionPool> mPool;
+    LOICollection::data::detail::BlockKeyGate mGate;
     LRUCache<BlockId, BlockRecord> mBlockCache{2048};
     LRUKCache<std::string, BlockId> mNameCache{2048, 512, 2};
 };

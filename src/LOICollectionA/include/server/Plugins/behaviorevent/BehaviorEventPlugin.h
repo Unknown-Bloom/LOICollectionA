@@ -124,6 +124,7 @@ namespace LOICollection::server::Plugins {
 
         void startWriteDatabaseTask();
         void startCleanDatabaseTask();
+        void flushEvents();
 
         void registeryCommand();
         void listenEvent();
