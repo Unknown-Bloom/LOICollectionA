@@ -175,10 +175,8 @@ namespace LOICollection::data::sync::service_detail {
             if (state->completed)
                 return;
             state->completed = true;
-            if (state->timer) {
-                asio::error_code ec;
-                state->timer->cancel(ec);
-            }
+            if (state->timer)
+                state->timer->cancel();
             auto handler = std::move(state->onDone);
             if (handler)
                 handler(std::move(socket), error);

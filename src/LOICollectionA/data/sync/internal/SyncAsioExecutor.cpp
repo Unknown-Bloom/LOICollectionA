@@ -30,8 +30,7 @@ namespace LOICollection::data::sync::service_detail {
 
             void cancel() override {
                 this->mCancelled.store(true);
-                asio::error_code ec;
-                this->mTimer.cancel(ec);
+                this->mTimer.cancel();
             }
 
         private:
