@@ -113,6 +113,10 @@ namespace LOICollection::data::sync {
         }
 
         SyncConfig effective = config;
+        if (effective.identityFile.empty())
+            effective.identityFile = (dataDir / "sync" / "node_identity.key").string();
+        if (effective.trustStoreFile.empty())
+            effective.trustStoreFile = (dataDir / "sync" / "trusted_nodes.json").string();
         effective.datasets = datasets;
         if (jsonSource) {
             for (auto const& item : jsonDatasets)

@@ -6,10 +6,10 @@
 #include <utility>
 #include <vector>
 
-#include "LOICollectionA/utils/core/ChaCha20.h"
-#include "LOICollectionA/utils/core/Hmac.h"
+#include <sodium.h>
 
 #include "LOICollectionA/data/sync/SyncCodec.h"
+#include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncProtocol.h"
 
 namespace LOICollection::data::sync::detail {
@@ -117,70 +117,185 @@ namespace LOICollection::data::sync {
             return nonce;
         }
 
-        std::string handshakeTranscript(HandshakeHello const& initiator, HandshakeHello const& responder) {
-            std::string out = "LOI-SYNC";
-            out.append(reinterpret_cast<char const*>(initiator.nonce.data()), initiator.nonce.size());
-            out.append(reinterpret_cast<char const*>(responder.nonce.data()), responder.nonce.size());
-            ProtocolWriter writer;
-            writer.u64(initiator.nodeId);
-            writer.u64(responder.nodeId);
-            out += writer.take();
-            return out;
-        }
+    }
 
-        std::string nonceForSeq(std::uint64_t seq) {
-            std::string nonce(12, '\0');
-            for (int i = 0; i < 8; ++i)
-                nonce[4 + i] = static_cast<char>((seq >> (i * 8)) & 0xff);
-            return nonce;
-        }
+    static std::string bytesView(std::uint8_t const* data, std::size_t size) {
+        return std::string(reinterpret_cast<char const*>(data), size);
+    }
 
-        std::string headerFor(MessageType type, std::uint64_t seq) {
-            ProtocolWriter writer;
-            writer.u32(static_cast<std::uint32_t>(type));
-            writer.u64(seq);
-            return writer.take();
-        }
+    static bool isZeroArray(std::uint8_t const* data, std::size_t size) {
+        std::uint8_t acc = 0;
+        for (std::size_t i = 0; i < size; ++i)
+            acc |= data[i];
+        return acc == 0;
+    }
+
+    static std::string encodePeerBytes(HandshakePeer const& peer) {
+        detail::ProtocolWriter writer;
+        writer.u64(peer.nodeId);
+        writer.i64(peer.timestampMs);
+        writer.bytes(bytesView(peer.nonce.data(), peer.nonce.size()));
+        writer.bytes(bytesView(peer.identityKey.data(), peer.identityKey.size()));
+        writer.bytes(bytesView(peer.ephemeralKey.data(), peer.ephemeralKey.size()));
+        return writer.take();
+    }
+
+    static ll::Expected<HandshakePeer> decodePeerReader(detail::ProtocolReader& reader) {
+        HandshakePeer peer;
+        std::string nonce;
+        std::string identityKey;
+        std::string ephemeralKey;
+        if (!reader.u64(peer.nodeId) || !reader.i64(peer.timestampMs)
+            || !reader.bytes(nonce) || !reader.bytes(identityKey) || !reader.bytes(ephemeralKey))
+            return ll::makeStringError("truncated handshake peer block");
+        if (peer.nodeId == 0 || nonce.size() != 32 || identityKey.size() != 32 || ephemeralKey.size() != 32)
+            return ll::makeStringError("invalid handshake peer field length");
+
+        std::memcpy(peer.nonce.data(), nonce.data(), 32);
+        std::memcpy(peer.identityKey.data(), identityKey.data(), 32);
+        std::memcpy(peer.ephemeralKey.data(), ephemeralKey.data(), 32);
+        if (isZeroArray(peer.nonce.data(), 32) || isZeroArray(peer.identityKey.data(), 32)
+            || isZeroArray(peer.ephemeralKey.data(), 32))
+            return ll::makeStringError("handshake peer key or nonce is all zero");
+        return peer;
+    }
+
+    static std::string handshakeTranscriptV2(HandshakePeer const& initiator, HandshakePeer const& responder) {
+        detail::ProtocolWriter writer;
+        writer.bytes("LOI-SYNC-HANDSHAKE-V2");
+        writer.u32(2);
+        writer.bytes(encodePeerBytes(initiator));
+        writer.bytes(encodePeerBytes(responder));
+        return writer.take();
+    }
+
+    static void writeHeaderFields(std::string& out, std::uint32_t epoch, std::uint64_t seq) {
+        out.clear();
+        out.resize(12);
+        for (int i = 0; i < 4; ++i)
+            out[i] = static_cast<char>((epoch >> (i * 8)) & 0xff);
+        for (int i = 0; i < 8; ++i)
+            out[4 + i] = static_cast<char>((seq >> (i * 8)) & 0xff);
+    }
+
+    static bool readHeaderFields(std::string_view body, std::uint32_t& epoch, std::uint64_t& seq) {
+        if (body.size() < 12)
+            return false;
+        epoch = 0;
+        for (int i = 0; i < 4; ++i)
+            epoch |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(body[i])) << (i * 8);
+        seq = 0;
+        for (int i = 0; i < 8; ++i)
+            seq |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(body[4 + i])) << (i * 8);
+        return true;
     }
 
     ll::Expected<std::string> encodeHello(HandshakeHello const& hello) {
+        if (hello.version != 2)
+            return ll::makeStringError("unsupported handshake version");
         detail::ProtocolWriter writer;
         writer.u32(hello.version);
-        writer.u64(hello.nodeId);
-        detail::writeNonce(writer, hello.nonce);
+        writer.bytes(encodePeerBytes(hello.peer));
         return writer.take();
     }
 
     ll::Expected<HandshakeHello> decodeHello(std::string_view data) {
         detail::ProtocolReader reader(data);
         HandshakeHello hello;
-        if (!reader.u32(hello.version) || !reader.u64(hello.nodeId))
-            return ll::makeStringError("truncated handshake");
-
-        auto nonce = detail::readNonce(reader);
-        if (!nonce.has_value())
-            return ll::forwardError(nonce.error());
-        hello.nonce = *nonce;
+        if (!reader.u32(hello.version) || hello.version != 2)
+            return ll::makeStringError("unsupported handshake version");
+        auto peer = decodePeerReader(reader);
+        if (!peer.has_value())
+            return ll::forwardError(peer.error());
+        hello.peer = *peer;
         if (!reader.done())
             return ll::makeStringError("handshake has trailing bytes");
-
         return hello;
     }
 
-    std::string deriveSessionKey(
-        std::string_view secret, HandshakeHello const& initiator, HandshakeHello const& responder
-    ) {
-        return LOICollection::utils::Hmac::sha256(secret, detail::handshakeTranscript(initiator, responder));
+    ll::Expected<std::string> encodeHandshakeProof(HandshakeProof const& proof) {
+        detail::ProtocolWriter writer;
+        writer.bytes(encodePeerBytes(proof.peer));
+        writer.bytes(bytesView(proof.pskProof.data(), proof.pskProof.size()));
+        writer.bytes(bytesView(proof.signature.data(), proof.signature.size()));
+        return writer.take();
     }
 
-    std::string authTag(
-        std::string_view sessionKey, bool isInitiator, HandshakeHello const& initiatorHello,
-        HandshakeHello const& responderHello
+    ll::Expected<HandshakeProof> decodeHandshakeProof(std::string_view data) {
+        detail::ProtocolReader reader(data);
+        HandshakeProof proof;
+        auto peer = decodePeerReader(reader);
+        if (!peer.has_value())
+            return ll::forwardError(peer.error());
+        proof.peer = *peer;
+
+        std::string pskProof;
+        std::string signature;
+        if (!reader.bytes(pskProof) || !reader.bytes(signature) || !reader.done())
+            return ll::makeStringError("truncated or trailing handshake proof");
+        if (pskProof.size() != 32 || signature.size() != 64)
+            return ll::makeStringError("invalid handshake proof field length");
+
+        std::memcpy(proof.pskProof.data(), pskProof.data(), 32);
+        std::memcpy(proof.signature.data(), signature.data(), 64);
+        if (isZeroArray(proof.pskProof.data(), 32) || isZeroArray(proof.signature.data(), 64))
+            return ll::makeStringError("handshake proof field is all zero");
+        return proof;
+    }
+
+    std::array<std::uint8_t, 32> derivePskKey(std::string_view secret) {
+        std::string material = "LOI-SYNC-PSK-V2:";
+        material.append(secret);
+        auto key = SyncCrypto::hash(material);
+        SyncCrypto::wipe(material.data(), material.size());
+        return key;
+    }
+
+    std::array<std::uint8_t, 32> deriveHandshakeMaster(
+        std::array<std::uint8_t, 32> const& dhShared, std::array<std::uint8_t, 32> const& pskKey,
+        HandshakePeer const& initiator, HandshakePeer const& responder
     ) {
-        std::string data = "auth";
-        data.push_back(isInitiator ? 'I' : 'R');
-        data += detail::handshakeTranscript(initiatorHello, responderHello);
-        return LOICollection::utils::Hmac::sha256(sessionKey, data);
+        std::string ikm = bytesView(dhShared.data(), dhShared.size()) + bytesView(pskKey.data(), pskKey.size());
+        std::string salt = bytesView(initiator.nonce.data(), initiator.nonce.size())
+            + bytesView(responder.nonce.data(), responder.nonce.size());
+        std::string info = "LOI-SYNC-MASTER-V2:";
+        info += handshakeTranscriptV2(initiator, responder);
+        auto expanded = SyncCrypto::hkdfSha256(ikm, salt, info, 32);
+        SyncCrypto::wipe(ikm.data(), ikm.size());
+
+        std::array<std::uint8_t, 32> out{};
+        if (expanded.size() == 32)
+            std::memcpy(out.data(), expanded.data(), 32);
+        SyncCrypto::wipe(expanded.data(), expanded.size());
+        return out;
+    }
+
+    std::array<std::uint8_t, 32> handshakePskProof(std::array<std::uint8_t, 32> const& masterKey, bool isInitiator) {
+        std::string label = isInitiator ? "LOI-SYNC-PSK-PROOF-I-V2" : "LOI-SYNC-PSK-PROOF-R-V2";
+        return SyncCrypto::keyedHash(bytesView(masterKey.data(), masterKey.size()), label);
+    }
+
+    std::string handshakeSignPayload(
+        std::array<std::uint8_t, 32> const& masterKey, bool isInitiator,
+        HandshakePeer const& initiator, HandshakePeer const& responder
+    ) {
+        std::string out = isInitiator ? "LOI-SYNC-SIGN-I-V2" : "LOI-SYNC-SIGN-R-V2";
+        auto masterView = bytesView(masterKey.data(), masterKey.size());
+        auto keyConfirm = SyncCrypto::keyedHash(masterView, "LOI-SYNC-SIGN-CONFIRM-V2");
+        out.append(bytesView(keyConfirm.data(), keyConfirm.size()));
+        out += handshakeTranscriptV2(initiator, responder);
+        return out;
+    }
+
+    std::array<std::uint8_t, 64> deriveSessionSecrets(std::array<std::uint8_t, 32> const& masterKey) {
+        std::array<std::uint8_t, 64> out{};
+        auto expanded = SyncCrypto::hkdfSha256(
+            bytesView(masterKey.data(), masterKey.size()), {}, "LOI-SYNC-SESSION-SECRETS-V2", 64
+        );
+        if (expanded.size() == 64)
+            std::memcpy(out.data(), expanded.data(), 64);
+        SyncCrypto::wipe(expanded.data(), expanded.size());
+        return out;
     }
 
     ll::Expected<std::string> encodeMessage(SyncMessage const& message) {
@@ -341,82 +456,214 @@ namespace LOICollection::data::sync {
         return frame;
     }
 
-    SecureSession::SecureSession(std::string_view sessionKey, bool initiator) : mInitiator(initiator) {
-        auto derive = [&](std::string_view label) -> std::string {
-            return LOICollection::utils::Hmac::sha256(sessionKey, label);
-        };
+    SecureSession::SecureSession(std::string_view sessionKey, bool initiator) {
+        auto seed = SyncCrypto::keyedHash(
+            "LOI-SYNC-SESSION-SEED-V2", sessionKey
+        );
+        auto expanded = SyncCrypto::hkdfSha256(
+            bytesView(seed.data(), seed.size()), {}, "LOI-SYNC-LEGACY-WRAP-V2", 64
+        );
+        SyncCrypto::wipe(seed.data(), seed.size());
 
-        if (initiator) {
-            this->mSendEnc = derive("i2r-enc");
-            this->mSendMac = derive("i2r-mac");
-            this->mRecvEnc = derive("r2i-enc");
-            this->mRecvMac = derive("r2i-mac");
-        } else {
-            this->mSendEnc = derive("r2i-enc");
-            this->mSendMac = derive("r2i-mac");
-            this->mRecvEnc = derive("i2r-enc");
-            this->mRecvMac = derive("i2r-mac");
+        std::array<std::uint8_t, 32> i2r{};
+        std::array<std::uint8_t, 32> r2i{};
+        if (expanded.size() == 64) {
+            std::memcpy(i2r.data(), expanded.data(), 32);
+            std::memcpy(r2i.data(), expanded.data() + 32, 32);
         }
+        SyncCrypto::wipe(expanded.data(), expanded.size());
+
+        if (initiator)
+            this->initKeys(i2r, r2i);
+        else
+            this->initKeys(r2i, i2r);
+        SyncCrypto::wipe(i2r.data(), i2r.size());
+        SyncCrypto::wipe(r2i.data(), r2i.size());
+    }
+
+    SecureSession::SecureSession(
+        std::array<std::uint8_t, 32> const& sendKey, std::array<std::uint8_t, 32> const& recvKey,
+        std::uint64_t rekeyFrameLimit, std::uint64_t rekeyByteLimit
+    ) {
+        this->initKeys(sendKey, recvKey);
+        this->mRekeyFrameLimit = rekeyFrameLimit > 0 ? rekeyFrameLimit : 65536;
+        this->mRekeyByteLimit = rekeyByteLimit > 0 ? rekeyByteLimit : (256ull << 20);
+    }
+
+    void SecureSession::initKeys(
+        std::array<std::uint8_t, 32> const& sendKey, std::array<std::uint8_t, 32> const& recvKey
+    ) {
+        SyncCrypto::ensureInitialized();
+        this->mSendKey = sendKey;
+        this->mRecvKey = recvKey;
+        auto sendNonce = SyncCrypto::keyedHash(
+            bytesView(sendKey.data(), sendKey.size()), "LOI-SYNC-NONCE-BASE-SEND"
+        );
+        auto recvNonce = SyncCrypto::keyedHash(
+            bytesView(recvKey.data(), recvKey.size()), "LOI-SYNC-NONCE-BASE-RECV"
+        );
+        std::memcpy(this->mSendNonce.data(), sendNonce.data(), 16);
+        std::memcpy(this->mRecvNonce.data(), recvNonce.data(), 16);
+        SyncCrypto::wipe(sendNonce.data(), sendNonce.size());
+        SyncCrypto::wipe(recvNonce.data(), recvNonce.size());
+        this->mSendSeq = 0;
+        this->mRecvSeq = 0;
+        this->mSendEpochFrames = 0;
+        this->mSendEpochBytes = 0;
+        this->mSendEpoch = 0;
+        this->mRecvEpoch = 0;
+        this->mRekeyFrameLimit = 65536;
+        this->mRekeyByteLimit = 256ull << 20;
         this->mReady = true;
     }
 
     void SecureSession::reset() {
-        this->mSendEnc.clear();
-        this->mSendMac.clear();
-        this->mRecvEnc.clear();
-        this->mRecvMac.clear();
+        SyncCrypto::wipe(this->mSendKey.data(), this->mSendKey.size());
+        SyncCrypto::wipe(this->mRecvKey.data(), this->mRecvKey.size());
+        SyncCrypto::wipe(this->mSendNonce.data(), this->mSendNonce.size());
+        SyncCrypto::wipe(this->mRecvNonce.data(), this->mRecvNonce.size());
         this->mSendSeq = 0;
         this->mRecvSeq = 0;
+        this->mSendEpochFrames = 0;
+        this->mSendEpochBytes = 0;
+        this->mSendEpoch = 0;
+        this->mRecvEpoch = 0;
         this->mReady = false;
+    }
+
+    void SecureSession::advanceSendKey() {
+        auto keyView = bytesView(this->mSendKey.data(), this->mSendKey.size());
+        auto nextKey = SyncCrypto::keyedHash(keyView, "LOI-SYNC-V2-REKEY-KEY");
+        auto nextNonceHash = SyncCrypto::keyedHash(keyView, "LOI-SYNC-V2-REKEY-NONCE");
+        this->mSendKey = nextKey;
+        std::memcpy(this->mSendNonce.data(), nextNonceHash.data(), 16);
+        SyncCrypto::wipe(nextKey.data(), nextKey.size());
+        SyncCrypto::wipe(nextNonceHash.data(), nextNonceHash.size());
+        this->mSendEpoch += 1;
+        this->mSendEpochFrames = 0;
+        this->mSendEpochBytes = 0;
+    }
+
+    void SecureSession::deriveNextRecv(
+        std::array<std::uint8_t, 32>& outKey, std::array<std::uint8_t, 16>& outNonce
+    ) const {
+        auto keyView = bytesView(this->mRecvKey.data(), this->mRecvKey.size());
+        outKey = SyncCrypto::keyedHash(keyView, "LOI-SYNC-V2-REKEY-KEY");
+        auto nextNonceHash = SyncCrypto::keyedHash(keyView, "LOI-SYNC-V2-REKEY-NONCE");
+        std::memcpy(outNonce.data(), nextNonceHash.data(), 16);
+        SyncCrypto::wipe(nextNonceHash.data(), nextNonceHash.size());
     }
 
     ll::Expected<std::string> SecureSession::seal(MessageType type, std::string_view payload) {
         if (!this->mReady)
             return ll::makeStringError("secure session is not ready");
+        if (payload.size() > 64u * 1024u * 1024u)
+            return ll::makeStringError("payload exceeds session limit");
 
-        const auto seq = ++this->mSendSeq;
-        auto header = detail::headerFor(type, seq);
-        auto nonce = detail::nonceForSeq(seq);
-        auto cipher = LOICollection::utils::ChaCha20::crypt(this->mSendEnc, nonce, 0, payload);
-        auto mac = LOICollection::utils::Hmac::sha256(this->mSendMac, header + cipher);
+        if (this->mSendEpochFrames >= this->mRekeyFrameLimit || this->mSendEpochBytes >= this->mRekeyByteLimit)
+            this->advanceSendKey();
+
+        std::uint64_t seq = this->mSendSeq + 1;
+        std::string header;
+        writeHeaderFields(header, this->mSendEpoch, seq);
+
+        std::array<std::uint8_t, 24> nonce{};
+        std::memcpy(nonce.data(), this->mSendNonce.data(), 16);
+        std::memcpy(nonce.data() + 16, header.data() + 4, 8);
+
+        detail::ProtocolWriter writer;
+        writer.u32(static_cast<std::uint32_t>(type));
+        std::string plain = writer.take();
+        plain.append(payload);
+
+        std::string cipher(plain.size(), '\0');
+        std::array<std::uint8_t, 16> mac{};
+        unsigned long long macLen = 0;
+        int rc = crypto_aead_xchacha20poly1305_ietf_encrypt_detached(
+            reinterpret_cast<unsigned char*>(cipher.data()), mac.data(), &macLen,
+            reinterpret_cast<unsigned char const*>(plain.data()), static_cast<unsigned long long>(plain.size()),
+            reinterpret_cast<unsigned char const*>(header.data()), 12,
+            nullptr, nonce.data(), this->mSendKey.data()
+        );
+        SyncCrypto::wipe(plain.data(), plain.size());
+        if (rc != 0 || macLen != mac.size())
+            return ll::makeStringError("AEAD encryption failed");
 
         std::string body = header;
-        body += cipher;
-        body += mac;
+        body.append(cipher);
+        body.append(reinterpret_cast<char const*>(mac.data()), mac.size());
+
+        this->mSendSeq = seq;
+        this->mSendEpochFrames += 1;
+        this->mSendEpochBytes += payload.size() + 32;
         return body;
     }
 
     ll::Expected<FrameData> SecureSession::open(std::string_view body) {
         if (!this->mReady)
             return ll::makeStringError("secure session is not ready");
-        if (body.size() < 4 + 8 + 32)
+        if (body.size() < 32)
             return ll::makeStringError("secure frame is too short");
 
-        detail::ProtocolReader reader(body);
-        std::uint32_t rawType = 0;
+        std::uint32_t epoch = 0;
         std::uint64_t seq = 0;
-        if (!reader.u32(rawType) || !reader.u64(seq))
+        if (!readHeaderFields(body, epoch, seq))
             return ll::makeStringError("truncated secure header");
-        if (rawType == 0 || rawType > static_cast<std::uint32_t>(MessageType::Pong))
-            return ll::makeStringError("invalid secure frame type");
         if (seq != this->mRecvSeq + 1)
             return ll::makeStringError("secure frame sequence mismatch");
+        if (epoch < this->mRecvEpoch || epoch > this->mRecvEpoch + 1)
+            return ll::makeStringError("secure frame epoch mismatch");
 
-        auto rest = body.substr(12);
-        auto header = body.substr(0, 12);
-        auto cipher = rest.substr(0, rest.size() - 32);
-        auto mac = rest.substr(rest.size() - 32);
-        auto expected = LOICollection::utils::Hmac::sha256(this->mRecvMac, body.substr(0, body.size() - 32));
-        if (!LOICollection::utils::Hmac::constantTimeEquals(mac, expected))
-            return ll::makeStringError("secure frame authentication failed");
+        std::array<std::uint8_t, 24> nonce{};
+        std::array<std::uint8_t, 32> trialKey{};
+        std::array<std::uint8_t, 16> trialNonce{};
 
-        auto nonce = detail::nonceForSeq(seq);
-        auto plain = LOICollection::utils::ChaCha20::crypt(this->mRecvEnc, nonce, 0, cipher);
-        this->mRecvSeq = seq;
+        std::uint8_t const* useKey = this->mRecvKey.data();
+        if (epoch == this->mRecvEpoch) {
+            std::memcpy(nonce.data(), this->mRecvNonce.data(), 16);
+        } else {
+            this->deriveNextRecv(trialKey, trialNonce);
+            std::memcpy(nonce.data(), trialNonce.data(), 16);
+            useKey = trialKey.data();
+        }
+        std::memcpy(nonce.data() + 16, body.data() + 4, 8);
+
+        std::size_t cipherLen = body.size() - 12 - 16;
+        std::string plain(cipherLen, '\0');
+        int rc = crypto_aead_xchacha20poly1305_ietf_decrypt_detached(
+            reinterpret_cast<unsigned char*>(plain.data()), nullptr,
+            reinterpret_cast<unsigned char const*>(body.data()) + 12, static_cast<unsigned long long>(cipherLen),
+            reinterpret_cast<unsigned char const*>(body.data()) + 12 + cipherLen,
+            reinterpret_cast<unsigned char const*>(body.data()), 12,
+            nonce.data(), useKey
+        );
+
+        if (rc == 0 && epoch != this->mRecvEpoch) {
+            this->mRecvKey = trialKey;
+            this->mRecvNonce = trialNonce;
+            this->mRecvEpoch = epoch;
+        }
+        SyncCrypto::wipe(trialKey.data(), trialKey.size());
+        SyncCrypto::wipe(trialNonce.data(), trialNonce.size());
+
+        if (rc != 0) {
+            SyncCrypto::wipe(plain.data(), plain.size());
+            return ll::makeStringError("secure frame AEAD authentication failed");
+        }
+
+        std::uint32_t rawType = 0;
+        for (int i = 0; i < 4; ++i)
+            rawType |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(plain[i])) << (i * 8);
+        if (rawType == 0 || rawType > static_cast<std::uint32_t>(MessageType::Pong)) {
+            SyncCrypto::wipe(plain.data(), plain.size());
+            return ll::makeStringError("invalid secure frame type");
+        }
 
         FrameData frame;
         frame.type = static_cast<MessageType>(rawType);
-        frame.payload = std::move(plain);
+        frame.payload = plain.substr(4);
+        SyncCrypto::wipe(plain.data(), plain.size());
+        this->mRecvSeq = seq;
         return frame;
     }
 }

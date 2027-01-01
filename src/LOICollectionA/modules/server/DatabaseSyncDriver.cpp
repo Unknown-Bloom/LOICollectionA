@@ -29,6 +29,11 @@ namespace LOICollection {
         syncConfig.bindAddress = config.BindAddress;
         syncConfig.port = config.Port;
         syncConfig.secret = config.Secret;
+        syncConfig.trustOnFirstUse = config.TrustOnFirstUse;
+        syncConfig.handshakeTimeoutMs = config.HandshakeTimeoutMs;
+        syncConfig.maxConcurrentHandshakes = config.MaxConcurrentHandshakes;
+        syncConfig.handshakeClockSkewMs = config.HandshakeClockSkewMs;
+        syncConfig.maxHlcSkewMs = config.MaxHlcSkewMs;
         syncConfig.datasets = config.Datasets;
         syncConfig.playerShards = config.PlayerShards;
         syncConfig.tree.maxDepth = config.Tree.MaxDepth;
@@ -49,6 +54,7 @@ namespace LOICollection {
             entry.id = node.NodeId;
             entry.address = node.Address;
             entry.port = node.Port;
+            entry.publicKey = node.PublicKey;
             syncConfig.nodes.push_back(std::move(entry));
         }
 

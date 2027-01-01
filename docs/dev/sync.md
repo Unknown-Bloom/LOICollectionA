@@ -17,7 +17,7 @@
 | 网络分区后收敛 | 每节点独立记录变更日志，重连后按向量缺口补发或走快照 |
 | 不复制物理 SQL | 只同步“表名 + 规范行键 + 列值”的逻辑行，本地重新物化为块模型与 side 表 |
 | 跨服玩家身份一致 | 以正版 `xuid` 为规范身份，`uuid` 仅作本地映射 |
-| 安全传输 | 预共享密钥（PSK）握手、ChaCha20 加密、HMAC-SHA256 认证、防重放 |
+| 安全传输 | libsodium 密码套件：Ed25519 双向签名认证 + 临时 X25519 ECDHE 前向保密 + HKDF-SHA256（混合 PSK）+ XChaCha20-Poly1305 AEAD，首次连接公钥钉住（TOFU / Pinning）、防重放与自动密钥轮换 |
 | 低侵入 | 业务模块继续使用 `TypedTable` / `TimeFold`，同步由存储层自动捕获 |
 
 边界说明：
@@ -148,8 +148,13 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
     "BindAddress": "127.0.0.1",
     "Port": 24457,
     "Secret": "",
+    "TrustOnFirstUse": true,
+    "HandshakeTimeoutMs": 8000,
+    "MaxConcurrentHandshakes": 64,
+    "HandshakeClockSkewMs": 60000,
+    "MaxHlcSkewMs": 300000,
     "Nodes": [
-        { "NodeId": 1, "Address": "127.0.0.1", "Port": 24457 }
+        { "NodeId": 1, "Address": "127.0.0.1", "Port": 24457, "PublicKey": "" }
     ],
     "Datasets": [
         "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"
@@ -172,8 +177,13 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | `Enabled` | `false` | 是否启用数据库同步 |
 | `NodeId` | `1` | 本节点唯一 ID，必须出现在 `Nodes` 中且非 0 |
 | `BindAddress` / `Port` | `127.0.0.1` / `24457` | 本节点监听地址与端口 |
-| `Secret` | 空 | 预共享密钥（PSK），启用时至少 32 字节；所有节点必须一致 |
-| `Nodes` | `[]` | 集群静态成员列表，每项含 `NodeId`、`Address`、`Port`；必须包含本节点 |
+| `Secret` | 空 | 预共享密钥（PSK）因子，启用时至少 32 字节；所有节点必须一致。强烈建议使用 `openssl rand -hex 32` 生成的高熵随机串 |
+| `TrustOnFirstUse` | `true` | 是否允许首次连接在验证签名 + PSK 通过后自动钉住对端公钥（TOFU）；设为 `false` 时只接受 `Nodes.PublicKey` 或 `trusted_nodes.json` 中已有的公钥 |
+| `HandshakeTimeoutMs` | `8000` | 单次握手总时长预算（毫秒，最小 1000），共享截止时间不因慢速发字节而延长 |
+| `MaxConcurrentHandshakes` | `64` | 同时处于握手阶段的连接数上限，超过立即拒绝 |
+| `HandshakeClockSkewMs` | `60000` | 握手时间戳允许的最大时钟偏差（毫秒），超窗或重放 nonce 直接拒绝 |
+| `MaxHlcSkewMs` | `300000` | 远端变更批次 HLC 墙钟相对本地时间的最大允许偏移（毫秒），超出视为时钟投毒拒绝入队（0 关闭） |
+| `Nodes` | `[]` | 集群静态成员列表，每项含 `NodeId`、`Address`、`Port` 及可选 `PublicKey`（对端 64 位十六进制 Ed25519 公钥）；必须包含本节点 |
 | `Datasets` | 七个内置库 | 参与同步的数据集名称：内置 SQLite 数据集为 `data:<数据库文件名去掉 .db>`（如 `data:settings`，旧配置裸名 `settings` 会自动规范化），JSON 数据集填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`（需显式添加，不在默认列表中） |
 | `PlayerShards` | `64` | 玩家租约的分片数量，按 `xuid` 哈希到分片 |
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | 分发树的最大深度与单节点最大子节点数 |
@@ -187,7 +197,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 
 部署要求：
 
-1. 所有节点的 `Secret`、`Nodes` 列表必须完全一致，`NodeId` 与监听端口互不重复；
+1. 所有节点的 `Secret`、`Nodes` 列表必须完全一致，`NodeId` 与监听端口互不重复；节点公钥通过启动日志 `DatabaseSync node Ed25519 public key: <hex>` 查看；
 2. 节点间需放通各自的 TCP 监听端口；建议 `BindAddress` 仅绑定内网地址或用防火墙限制来源；
 3. 同一份 `datasets` 列表（含启用的 `json:*` 数据集）应保持一致；建议投票节点为奇数；
 4. 首次启用前请备份 `data` 目录。节点各自已有的数据会在首次同步时通过日志或快照按单元格 LWW 合并，不会互相删除整个库。
@@ -230,10 +240,41 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 
 ## 7. 安全传输
 
-- **握手**：客户端与服务端各自发送 `Hello{version, nodeId, nonce32}`，双方用 PSK 计算 `HMAC-SHA256(PSK, "LOI-SYNC" || nonce_n || nonce_m)` 派生会话密钥，并互发 `authTag` 校验对端身份；任一环节失败即断开。
-- **加密与认证**：握手后的每个帧为 `[u32 type][u64 seq][ChaCha20 密文][32B HMAC-SHA256]`，采用 Encrypt-then-MAC；收发方向使用各自独立的加密与 MAC 密钥。
-- **防重放**：每帧 `seq` 必须严格等于上次接收序号 + 1，重复、乱序或篡改（MAC 不匹配）的帧直接拒绝并断连。
-- **长度限制**：单帧超过 `Transport.MaxFrameBytes` 会被拒绝；发送队列带有背压等待，队列积压时不会无界占用内存。
+同步协议 v2 基于 [libsodium](https://doc.libsodium.org/)（NaCl 现代维护版，经第三方安全审计）原语构建，密码学结构对标 TLS 1.3（`TLS_CHACHA20_POLY1305_SHA256`）并采用 24 字节随机基 nonce 消除 nonce 复用风险。不再使用自实现流密码拼接 HMAC，也不再共享一把对称密钥冒充任意节点。
+
+### 7.1 长期身份与首次连接严格认证（TOFU / Pinning）
+
+- **每节点独立 Ed25519 长期密钥对**：首次启动同步时自动生成 32 字节种子并派生密钥对，原子写入 `data/sync/node_identity.key`（十六进制种子，文件权限设为仅属主可读写），重启后保持不变。长期私钥仅用于签名，绝不参与加密或密钥协商；若文件损坏则报错拒绝启动，绝不静默重建更换身份。
+- **首次连接最严验证**：握手阶段集中完成全部高成本验证——双向 **Ed25519 签名**（私钥持有证明）+ **预共享密钥 `Secret`（PSK）证明**（双因子认证，且响应方的 PSK 证明先于发起方发出，发起方不会向冒充者泄露自己的证明）+ 时间戳新鲜度窗口（`HandshakeClockSkewMs`）+ CSPRNG 32 字节 nonce 防重放缓存。TOFU 信任项**只在签名、PSK 全部验证通过且加密确认帧互通成功后才原子写入磁盘**，未通过认证的连接绝不会污染信任库。
+- **公钥钉住（Pinning）与 TOFU 两种模式**：
+  - **显式 Pinning（最高强度）**：在 `Nodes[i].PublicKey` 填入对端 64 位 hex Ed25519 公钥。无论 `trusted_nodes.json` 如何，都只接受该公钥签名的握手。
+  - **首次信任钉住（TOFU，`TrustOnFirstUse: true`，默认）**：对未填 `PublicKey` 的节点，第一次握手全因子验证通过后，把 `nodeId → Ed25519 公钥` 原子持久化到 `data/sync/trusted_nodes.json`（并发首次连接由文件锁内“先到先得、后到冲突拒绝”保护），并在日志打印钉住的公钥指纹供核对。此后所有重连强制要求公钥与首次钉住值一致——即使日后 `Secret` 泄露，攻击者没有首次那台服务器的 Ed25519 私钥也无法接入。信任库文件损坏时同步报错拒绝启动，不会退回 TOFU 重新学习。
+  - **严格白名单模式（`TrustOnFirstUse: false`）**：禁止自动学习新公钥，只接受配置 `PublicKey` 或此前已写入 `trusted_nodes.json` 的公钥。
+
+### 7.2 握手流程与完全前向保密（PFS）
+
+每次连接建立全新临时 **X25519 ECDHE** 密钥对，临时私钥用完立即 `sodium_memzero` 擦除：
+
+1. 发起方 `I → R` 发送 `Hello`（`version = 2`，含 `nodeId`、时间戳、随机 `nonceI`、本机 Ed25519 公钥、临时 X25519 公钥）。拒绝旧版本握手，防协议降级。
+2. 响应方 `R` 校验白名单、时间戳窗口、nonce 未重放、公钥钉住预检后，生成自身 `nonceR` 与临时 X25519 公钥，计算 `dh = X25519(ephSkR, ephPkI)`（libsodium 底层拒绝低阶点与全零共享秘密），通过 **HKDF-SHA256** 提取并扩展派生 `masterKey`（IKM 混合 `dh || H(Secret)`，salt 为 `nonceI || nonceR`，info 绑定完整 transcript：协议版本、双方 `nodeId`、时间戳、随机 nonce、长期公钥、临时公钥）。随后回送 `Auth`（含 R 的身份/临时公钥/nonce、`pskProofR`、用 `identitySkR` 对绑定 `masterKey` 与 transcript 的消息签名 `sigR`）。
+3. 发起方 `I` 先验证 `pskProofR`（常量时间比较）确认对端持有 `Secret`，再验证 `sigR`，再检查 R 公钥钉住；通过后发送 `Ready` 帧（内含 I 的 `pskProofI` 与 `sigI`）。
+4. 响应方 `R` 验证 I 的 PSK 证明、Ed25519 签名并原子完成 TOFU 公钥落盘后，派生会话密钥并用加密通道回送 `Ready("ok")` 确认帧；发起方成功解密该帧后才把连接标记为可用。
+
+**前向保密**：会话密钥只来源于每次全新的临时 ECDH 和 PSK，长期 Ed25519 私钥只用于签名。即使未来长期私钥或 `Secret` 泄露，攻击者也无法解密此前录制下来的历史会话流量。`version` 与全部身份参数均纳入 transcript 哈希，杜绝降级与参数篡改。
+
+### 7.3 稳态高性能加密与自动密钥轮换
+
+- **AEAD 算法**：**XChaCha20-Poly1305-IETF**（`crypto_aead_xchacha20poly1305_ietf_*`，256-bit 密钥、192-bit nonce），单次调用同时完成加密与完整性认证。在现代 x86_64 SIMD 上吞吐达 GB/s 级，而握手期的非对称运算（亚毫秒级）只在建连时执行一次，不占用稳态同步性能。
+- **帧格式**：`[u32 epoch][u64 seq][ciphertext][16B Poly1305 tag]`。明文为 `[u32 type][payload]`——**消息类型也在密文内加密隐藏**；AAD 绑定 `[epoch][seq]` 头部。固定开销仅 28 字节（低于旧版的 44 字节）。
+- **nonce 构造**：`16B 派生随机前缀 || 8B seq（单调递增）`，同一密钥下 nonce 绝不重复。
+- **自动 Rekey（前向链式轮换）**：单方向每发送 **65,536 帧**或累计 **256 MiB** 密文，自动通过密钥派生函数从前代密钥推出下一代密钥与 nonce 前缀，并立即擦除旧密钥；接收端在 TCP 有序流上随下一帧平滑切换新 epoch（仅在新密钥 AEAD 验证通过后才提交密钥状态，篡改 epoch 字段不会造成状态错位）。
+- **双向密钥分离**：发起方发送密钥（`i2r`）与响应方发送密钥（`r2i`）由 HKDF 独立派生，互不相同。
+
+### 7.4 入口防 DoS 与数据面内控
+
+- **握手入口防护**：握手帧硬上限 **64 KiB**（远大于实际几百字节的握手包），接收缓冲区按**实际读到的字节分块增长**，不对声明长度提前分配内存；整次握手共享**总时长 deadline**（`HandshakeTimeoutMs`），慢速滴漏（Slowloris）无法靠逐包续命；限制并发握手数（`MaxConcurrentHandshakes`），并对来源 IP 施加令牌桶限速（突发 16、速率 8/s）和认证失败临时封禁（连续 5 次失败封禁 60 秒），IP 状态表有容量清理上限。
+- **线程与异常安全**：握手工作线程不再堆入只进不出的 `std::thread` 容器，采用 `detach` + 活动计数 + 条件变量回收，`stop()` 会等待所有进行中的握手退出后再销毁状态；所有握手工作线程入口均有异常兜底，任何畸形输入或系统资源异常不会触发 `std::terminate` 崩溃服务端。
+- **数据面防护**：除帧序号严格连续（`seq == mRecvSeq + 1`）与 AEAD 标签校验外，远端变更 `origin` 必须是 `Nodes` 白名单成员且不允许本机自源回流；HLC 墙钟偏离本地物理时间超过 `MaxHlcSkewMs` 的批次直接拒收，防时钟投毒锁死全库；服务端对同一连接的 `SnapshotRequest` 按数据集做最小 2 秒节流，防止快照扫库放大攻击。仍建议在防火墙/安全组层面只放通集群节点的来源 IP。
 
 ## 8. 运维与排查
 
@@ -276,6 +317,8 @@ JSON 数据集不使用上述业务库内系统表，统一存放在 `data/sync/
 - `SyncCryptoTest`：SHA-256、HMAC-SHA256、ChaCha20 标准向量；
 - `SyncProtocolTest`：`ChangeSet` / `SyncMessage` 编解码往返，`SecureSession` 篡改帧拒绝与重放拒绝；
 - `SyncStorageTest`：外层事务合并嵌套保存点与回滚丢弃、双库日志收敛与玩家认领、TimeFold 绝对值捕获与应用。
+
+`tests/common/data/sync/SyncSecurityTest.cpp` 覆盖协议 v2 安全路径：HKDF-SHA256 RFC 5869 官方向量、Ed25519 身份文件持久化与篡改拒绝、X25519 ECDH 与 PSK/签名绑定、XChaCha20-Poly1305 `SecureSession` 密文隐藏类型、epoch/密文篡改拒绝不污染接收状态、跨 Rekey 连续通信、TOFU 首次钉住持久化与重启后公钥锁定。
 
 `tests/common/data/sync/JsonSyncTest.cpp` 覆盖 JSON 同步路径：本地 diff 与日志裁剪、CDK `player` / `player_xuid` 并发并集与重复应用幂等、坏数据行跳过且不阻塞 `seq`、journal 同步后快照一致与水位单调推进、`playerdata` 暂存认领与无 xuid 回退键迁移。
 

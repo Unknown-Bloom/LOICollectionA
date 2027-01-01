@@ -307,6 +307,7 @@ namespace Config {
         std::uint64_t NodeId = 0;
         std::string Address;
         std::uint16_t Port = 0;
+        std::string PublicKey;
     };
 
     struct C_DatabaseSyncTree {
@@ -338,6 +339,11 @@ namespace Config {
         std::string BindAddress = "127.0.0.1";
         std::uint16_t Port = 24457;
         std::string Secret;
+        bool TrustOnFirstUse = true;
+        int HandshakeTimeoutMs = 8000;
+        int MaxConcurrentHandshakes = 64;
+        int HandshakeClockSkewMs = 60000;
+        int MaxHlcSkewMs = 300000;
         std::vector<C_DatabaseSyncNode> Nodes{};
         std::vector<std::string> Datasets{
             "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"

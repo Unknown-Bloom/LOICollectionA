@@ -17,7 +17,7 @@
 | Convergence after partitions | Each node keeps its own change journal; on reconnect, vector gaps are refilled or a snapshot is sent |
 | No physical SQL replication | Only logical rows ("table + canonical row key + column values") are synced, then materialized locally into the block model and side tables |
 | Consistent player identity across servers | Licensed `xuid` is the canonical identity; `uuid` is only a local mapping |
-| Secure transport | Pre-shared key (PSK) handshake, ChaCha20 encryption, HMAC-SHA256 authentication, anti-replay |
+| Secure transport | libsodium suite: mutual Ed25519 signatures + ephemeral X25519 ECDHE (PFS) + HKDF-SHA256 (with PSK) + XChaCha20-Poly1305 AEAD, first-use key pinning (TOFU / pinning), anti-replay and automatic key rekeying |
 | Low intrusion | Modules keep using `TypedTable` / `TimeFold`; the storage layer captures changes automatically |
 
 Boundaries:
@@ -149,8 +149,13 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
     "BindAddress": "127.0.0.1",
     "Port": 24457,
     "Secret": "",
+    "TrustOnFirstUse": true,
+    "HandshakeTimeoutMs": 8000,
+    "MaxConcurrentHandshakes": 64,
+    "HandshakeClockSkewMs": 60000,
+    "MaxHlcSkewMs": 300000,
     "Nodes": [
-        { "NodeId": 1, "Address": "127.0.0.1", "Port": 24457 }
+        { "NodeId": 1, "Address": "127.0.0.1", "Port": 24457, "PublicKey": "" }
     ],
     "Datasets": [
         "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"
@@ -173,8 +178,13 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 | `Enabled` | `false` | Whether database sync is enabled |
 | `NodeId` | `1` | Unique ID of this node; must appear in `Nodes` and be non-zero |
 | `BindAddress` / `Port` | `127.0.0.1` / `24457` | Listen address and port of this node |
-| `Secret` | empty | Pre-shared key (PSK); at least 32 bytes when enabled and identical on all nodes |
-| `Nodes` | `[]` | Static cluster membership; each entry has `NodeId`, `Address`, `Port`; must include this node |
+| `Secret` | empty | Pre-shared key (PSK) factor; at least 32 bytes when enabled and identical on all nodes. Generate a high-entropy value with `openssl rand -hex 32` |
+| `TrustOnFirstUse` | `true` | Allow pinning a peer's public key on first verified handshake (signature + PSK); when `false`, only keys in `Nodes.PublicKey` or `trusted_nodes.json` are accepted |
+| `HandshakeTimeoutMs` | `8000` | Total handshake time budget in ms (min 1000); shared deadline is never extended by slow trickles |
+| `MaxConcurrentHandshakes` | `64` | Maximum simultaneous in-progress handshakes; excess connections are closed immediately |
+| `HandshakeClockSkewMs` | `60000` | Maximum allowed handshake timestamp skew in ms; out-of-window timestamps and replayed nonces are rejected |
+| `MaxHlcSkewMs` | `300000` | Maximum allowed wall-clock offset of remote change HLCs in ms; out-of-window batches are rejected to prevent clock poisoning (0 disables) |
+| `Nodes` | `[]` | Static cluster membership; each entry has `NodeId`, `Address`, `Port`, and optional `PublicKey` (64 hex chars of peer Ed25519 key); must include this node |
 | `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite datasets as `data:<file stem>` (e.g. `data:settings`; legacy bare names like `settings` are normalized automatically), JSON datasets as `json:cdk` / `json:notice` / `json:script` / `json:playerdata` (must be added explicitly; not in defaults) |
 | `PlayerShards` | `64` | Number of player lease shards; `xuid` is hashed into a shard |
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | Maximum depth of the distribution tree and maximum children per node |
@@ -188,7 +198,7 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 
 Deployment requirements:
 
-1. All nodes must share the same `Secret` and `Nodes` list, with unique `NodeId` values and listening ports;
+1. All nodes must share the same `Secret` and `Nodes` list, with unique `NodeId` values and listening ports; view each node's public key in the startup log line `DatabaseSync node Ed25519 public key: <hex>`;
 2. TCP ports must be reachable between nodes; binding `BindAddress` to an internal address or restricting sources with a firewall is recommended;
 3. Keep the same `datasets` list (including enabled `json:*` datasets) on all nodes; an odd number of voters is recommended;
 4. Back up the `data` directory before enabling it for the first time. Existing data on each node is merged by cell-level LWW through journals or snapshots during the first sync, so whole databases are not wiped.
@@ -231,10 +241,41 @@ The sync layer lives in `src/LOICollectionA/data/sync/`; modules need no busines
 
 ## 7. Secure Transport
 
-- **Handshake**: client and server each send `Hello{version, nodeId, nonce32}`; both derive a session key with `HMAC-SHA256(PSK, "LOI-SYNC" || nonce_n || nonce_m)` and exchange `authTag` values to verify each other's identity. Any failure closes the connection.
-- **Encryption and authentication**: each frame after the handshake is `[u32 type][u64 seq][ChaCha20 ciphertext][32B HMAC-SHA256]`, using Encrypt-then-MAC with independent encryption and MAC keys per direction.
-- **Anti-replay**: each frame's `seq` must strictly equal the last received sequence + 1; duplicate, out-of-order, or tampered frames (MAC mismatch) are rejected and the connection is closed.
-- **Size limits**: frames larger than `Transport.MaxFrameBytes` are rejected; the send queue applies backpressure instead of growing without bound.
+Protocol v2 is built on [libsodium](https://doc.libsodium.org/) primitives (the maintained, third-party-audited NaCl library). Its cryptographic design mirrors TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`) while using XChaCha20's 24-byte nonce to eliminate nonce-reuse risk. Custom stream-cipher + HMAC framing and shared single-symmetric-key impersonation have been removed.
+
+### 7.1 Long-term identity and strict first-connection verification (TOFU / pinning)
+
+- **Independent Ed25519 keypair per node**: on first sync start a 32-byte seed and keypair are generated and atomically written to `data/sync/node_identity.key` (hex seed, owner-only permissions), staying stable across restarts. The long-term private key signs only; it never encrypts traffic or negotiates keys. A corrupted key file causes a startup error rather than silently rotating identity.
+- **Heaviest checks at handshake time**: all expensive verification happens during the handshake — mutual **Ed25519 signatures** (private-key possession) plus **`Secret` (PSK) proofs** (two factors; the responder proves the PSK first so the initiator never reveals its proof to an impostor), timestamp freshness (`HandshakeClockSkewMs`), and a CSPRNG 32-byte nonce replay cache. TOFU pins are **atomically persisted to disk only after signatures, PSK proofs, and the encrypted confirmation round-trip all succeed**, so failed attempts can never poison the trust store.
+- **Pinning vs. TOFU**:
+  - **Explicit pinning (strongest)**: set `Nodes[i].PublicKey` to the peer's 64-char hex Ed25519 public key; only signatures from that key are ever accepted.
+  - **Trust On First Use (TOFU, `TrustOnFirstUse: true`, default)**: for nodes without `PublicKey`, the first fully verified connection atomically saves `nodeId → Ed25519 public key` into `data/sync/trusted_nodes.json` (first-writer-wins with conflict rejection under a mutex) and logs the pinned fingerprint. Every reconnect must match the pinned key — even if `Secret` later leaks, an attacker without the original node's Ed25519 private key cannot connect. A corrupted trust-store file aborts sync startup instead of silently re-learning keys.
+  - **Strict allowlist (`TrustOnFirstUse: false`)**: never learn new keys automatically; accept only keys configured in `PublicKey` or already present in `trusted_nodes.json`.
+
+### 7.2 Handshake flow and perfect forward secrecy (PFS)
+
+Every connection generates a fresh ephemeral **X25519 ECDHE** keypair and wipes the ephemeral private key with `sodium_memzero` immediately after use:
+
+1. `I → R` `Hello` (`version = 2`): `nodeId`, timestamp, random `nonceI`, long-term Ed25519 public key, ephemeral X25519 public key. Legacy handshake versions are rejected (anti-downgrade).
+2. Responder verifies node allowlist, timestamp window, nonce uniqueness, and key-pin precheck, then generates `nonceR` and its ephemeral X25519 pair, computes `dh = X25519(ephSkR, ephPkI)` (libsodium rejects low-order points and all-zero secrets), and derives `masterKey` via **HKDF-SHA256** over `dh || H(Secret)` with salt `nonceI || nonceR` and info bound to the full transcript (version, both nodeIds, timestamps, nonces, long-term keys, ephemeral keys). It replies `Auth` containing its public parameters, `pskProofR`, and `sigR` (Ed25519 signature over a domain-separated payload binding `masterKey` and the transcript).
+3. Initiator verifies `pskProofR` first (constant-time comparison) to confirm the responder holds `Secret`, then verifies `sigR`, then checks the pinned key for `R`. It replies `Ready` carrying its `pskProofI` and `sigI`.
+4. Responder verifies `pskProofI` and `sigI`, atomically commits any new TOFU pin, derives the session keys, and replies with an encrypted `Ready("ok")` frame on the session channel. The initiator marks the connection usable only after decrypting that frame successfully.
+
+**Forward secrecy**: session keys derive exclusively from fresh ephemeral ECDH and the PSK; long-term Ed25519 keys only sign. Even if long-term private keys or `Secret` are compromised later, previously recorded traffic cannot be decrypted. The protocol `version` and all identity parameters are hashed into the transcript to prevent downgrade and parameter-tampering attacks.
+
+### 7.3 High-performance data plane and automatic rekeying
+
+- **AEAD primitive**: **XChaCha20-Poly1305-IETF** (`crypto_aead_xchacha20poly1305_ietf_*`, 256-bit key, 192-bit nonce) encrypts and authenticates in a single pass. Throughput reaches GB/s on SIMD x86_64, and asymmetric operations (sub-millisecond) run only once per connection setup.
+- **Frame layout**: `[u32 epoch][u64 seq][ciphertext][16B Poly1305 tag]` with plaintext `[u32 type][payload]` — the **message type is encrypted inside the ciphertext** as well — and AAD binding `[epoch][seq]`. Fixed overhead is only 28 bytes (down from 44).
+- **Nonce**: `16-byte derived prefix || 8-byte monotonically increasing seq`, never reused under the same key.
+- **Automatic rekey (forward ratchet)**: after **65,536 frames** or **256 MiB** per direction, the sender derives the next key and nonce prefix from the current key and wipes the old key. The receiver transitions on the TCP-ordered stream and commits the new epoch key **only after AEAD verification succeeds**, so forged epoch fields cannot desynchronize state.
+- **Direction separation**: initiator-to-responder (`i2r`) and responder-to-initiator (`r2i`) keys are derived independently via HKDF.
+
+### 7.4 Ingress DoS hardening and data-plane controls
+
+- **Handshake ingress protection**: handshake frames are capped at **64 KiB** (actual handshakes are a few hundred bytes); receive buffers grow in chunks proportional to **bytes actually received** rather than pre-allocating declared lengths; one **shared handshake deadline** (`HandshakeTimeoutMs`) prevents Slowloris drip-feeds from extending timeouts; concurrent handshakes are capped (`MaxConcurrentHandshakes`), and per-source IP token-bucket rate limiting (burst 16, 8/s) plus temporary bans (60s after 5 failed handshakes) apply, with bounded state-map cleanup.
+- **Thread and exception safety**: handshake workers use `detach` with an active-count condition variable rather than an ever-growing `std::vector<std::thread>`; `stop()` waits for in-flight handshakes to exit before tearing down state. Worker entry points catch all exceptions so malformed inputs or resource errors cannot trigger `std::terminate`.
+- **Data-plane controls**: frames require strictly contiguous `seq` and valid AEAD tags. Remote change origins must be in `Nodes` and self-origin loops from our own `nodeId` are rejected; change batches whose HLC wall clock deviates from local time by more than `MaxHlcSkewMs` are rejected to prevent clock-poisoning lockups. Server-side `SnapshotRequest` handling is throttled to at most one snapshot per dataset per 2 seconds per connection. Restricting source IPs to cluster peers via firewall/security groups is still strongly recommended.
 
 ## 8. Operations and Troubleshooting
 
@@ -277,6 +318,8 @@ Common issues:
 - `SyncCryptoTest`: standard vectors for SHA-256, HMAC-SHA256, and ChaCha20;
 - `SyncProtocolTest`: `ChangeSet` / `SyncMessage` encode-decode round trips, `SecureSession` rejection of tampered frames and replays;
 - `SyncStorageTest`: outer transaction merging nested savepoints and discarding on rollback, convergence between two databases and player claiming, absolute-value capture and application for TimeFold.
+
+`tests/common/data/sync/SyncSecurityTest.cpp` covers protocol v2 security paths: RFC 5869 HKDF-SHA256 official vector, Ed25519 identity persistence and tamper rejection, X25519 ECDH binding with PSK and signatures, XChaCha20-Poly1305 `SecureSession` hiding message types inside ciphertext, epoch/ciphertext tamper rejection without corrupting receiver state, continuous traffic across key rekeys, and TOFU first-use pinning surviving restarts with impersonation rejected.
 
 `tests/common/data/sync/JsonSyncTest.cpp` covers JSON sync paths: local diff and journal trimming, CDK `player` / `player_xuid` concurrent union and idempotent replay, skipping invalid rows without blocking `seq`, journal convergence matching snapshots with monotonic watermarks, and `playerdata` stashing, claiming, and fallback-key migration.
 

@@ -33,8 +33,10 @@
 #include "LOICollectionA/data/sqlite/block/BlockStore.h"
 #include "LOICollectionA/data/sqlite/block/WriteBatch.h"
 
+#include "LOICollectionA/data/sync/Hlc.h"
 #include "LOICollectionA/data/sync/IdentityStore.h"
 #include "LOICollectionA/data/sync/SqliteSyncSource.h"
+#include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncCapture.h"
 #include "LOICollectionA/data/sync/SyncJournal.h"
 #include "LOICollectionA/data/sync/SyncProtocol.h"
@@ -50,7 +52,7 @@ namespace LOICollection::data::sync {
         constexpr std::size_t kSnapshotRowsPerChunk = 256;
         constexpr std::size_t kSnapshotChunkBytes = 180u << 10;
         constexpr std::size_t kChangeBatchRows = 64;
-        constexpr int kHandshakeTimeoutMs = 5000;
+        constexpr std::size_t kHandshakeMaxFrameBytes = 64u << 10;
         constexpr int kTickIntervalMs = 20;
 
         int64_t steadyMs() {
@@ -71,13 +73,26 @@ namespace LOICollection::data::sync {
         }
 
         std::array<std::uint8_t, 32> randomNonce() {
-            static thread_local std::mt19937_64 rng(std::random_device{}());
-            std::array<std::uint8_t, 32> nonce{};
-            for (std::size_t i = 0; i < nonce.size(); i += 8) {
-                auto value = rng();
-                std::memcpy(nonce.data() + i, &value, 8);
-            }
-            return nonce;
+            return SyncCrypto::randomNonce();
+        }
+
+        std::string socketRemoteAddress(asio::ip::tcp::socket const& socket) {
+            asio::error_code ec;
+            auto endpoint = socket.remote_endpoint(ec);
+            if (ec)
+                return {};
+            return endpoint.address().to_string(ec);
+        }
+
+        std::string arrayBytes(std::uint8_t const* data, std::size_t size) {
+            return std::string(reinterpret_cast<char const*>(data), size);
+        }
+
+        bool sameHandshakePeer(HandshakePeer const& a, HandshakePeer const& b) {
+            return a.nodeId == b.nodeId && a.timestampMs == b.timestampMs
+                && SyncCrypto::constantTimeEquals(arrayBytes(a.nonce.data(), 32), arrayBytes(b.nonce.data(), 32))
+                && SyncCrypto::constantTimeEquals(arrayBytes(a.identityKey.data(), 32), arrayBytes(b.identityKey.data(), 32))
+                && SyncCrypto::constantTimeEquals(arrayBytes(a.ephemeralKey.data(), 32), arrayBytes(b.ephemeralKey.data(), 32));
         }
 
         std::size_t approximateRowBytes(RowChange const& row) {
@@ -124,6 +139,7 @@ namespace LOICollection::data::sync {
         std::unordered_map<std::string, std::unordered_map<OriginId, Seq>> sentMax;
         std::unordered_map<std::string, int64_t> lastVectorSent;
         std::unordered_map<std::string, int64_t> lastSnapshotRequest;
+        std::unordered_map<std::string, int64_t> lastSnapshotServe;
         std::unordered_set<std::string> blockedDatasets;
 
         void close() {
@@ -185,11 +201,27 @@ namespace LOICollection::data::sync {
         std::atomic<bool> running{ false };
         std::atomic<bool> stopping{ false };
 
+        struct IpRateState {
+            double tokens = 16.0;
+            int64_t lastRefill = 0;
+            int failures = 0;
+            int64_t banUntil = 0;
+        };
+
         std::thread acceptThread;
         std::thread tickThread;
         std::vector<std::thread> dialThreads;
         std::mutex workersMutex;
-        std::vector<std::thread> workers;
+        std::condition_variable workersCv;
+        int activeHandshakes = 0;
+
+        NodeIdentity identity{};
+        std::array<std::uint8_t, 32> pskKey{};
+        TrustStore trustStore;
+        std::mutex rateMutex;
+        std::unordered_map<std::string, IpRateState> ipStates;
+        std::mutex nonceMutex;
+        std::unordered_map<std::string, int64_t> seenNonces;
 
         std::mutex connMutex;
         std::unordered_map<NodeId, std::shared_ptr<Connection>> connections;
@@ -218,10 +250,10 @@ namespace LOICollection::data::sync {
 
         Impl(SyncConfig const& cfg, SyncRuntime& rt) : config(cfg), runtime(rt) {}
 
-        bool readFrameTimeout(
-            asio::ip::tcp::socket& socket, int timeoutMs, std::string& out
+        bool readFrameDeadline(
+            asio::ip::tcp::socket& socket, std::chrono::steady_clock::time_point deadline,
+            std::size_t maxBytes, std::string& out
         ) {
-            auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
             asio::error_code ec;
             socket.non_blocking(true, ec);
             if (ec)
@@ -251,16 +283,35 @@ namespace LOICollection::data::sync {
             char header[4];
             bool ok = readExact(header, 4);
             std::uint32_t length = ok ? readU32(header) : 0;
-            if (ok && (length == 0 || length > this->config.transport.maxFrameBytes))
+            if (ok && (length == 0 || length > maxBytes))
                 ok = false;
+
+            out.clear();
             if (ok) {
-                out.resize(length);
-                ok = readExact(out.data(), length);
+                std::array<char, 16384> chunk{};
+                std::size_t remaining = length;
+                out.reserve(std::min<std::size_t>(length, sizeof(chunk)));
+                while (remaining > 0 && ok) {
+                    std::size_t step = std::min<std::size_t>(remaining, sizeof(chunk));
+                    ok = readExact(chunk.data(), step);
+                    if (ok)
+                        out.append(chunk.data(), step);
+                    remaining -= step;
+                }
             }
 
             asio::error_code ignored;
             socket.non_blocking(false, ignored);
             return ok;
+        }
+
+        bool readFrameTimeout(
+            asio::ip::tcp::socket& socket, int timeoutMs, std::string& out
+        ) {
+            return this->readFrameDeadline(
+                socket, std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs),
+                this->config.transport.maxFrameBytes, out
+            );
         }
 
         bool readFrame(asio::ip::tcp::socket& socket, std::string& out) {
@@ -347,11 +398,12 @@ namespace LOICollection::data::sync {
             return this->writeFrame(socket, encodePlainBody(type, payload));
         }
 
-        bool readPlain(
-            asio::ip::tcp::socket& socket, int timeoutMs, FrameData& out
+        bool readPlainDeadline(
+            asio::ip::tcp::socket& socket, std::chrono::steady_clock::time_point deadline,
+            std::size_t maxBytes, FrameData& out
         ) {
             std::string body;
-            if (!this->readFrameTimeout(socket, timeoutMs, body))
+            if (!this->readFrameDeadline(socket, deadline, maxBytes, body))
                 return false;
             auto decoded = decodePlainBody(body);
             if (!decoded.has_value())
@@ -360,80 +412,332 @@ namespace LOICollection::data::sync {
             return true;
         }
 
+        int handshakeTimeoutBudgetMs() const noexcept {
+            return this->config.handshakeTimeoutMs >= 1000 ? this->config.handshakeTimeoutMs : 8000;
+        }
+
+        int handshakeClockSkewBudgetMs() const noexcept {
+            return this->config.handshakeClockSkewMs >= 1000 ? this->config.handshakeClockSkewMs : 60000;
+        }
+
+        bool timestampFresh(std::int64_t timestampMs) const noexcept {
+            auto now = HlcClock::nowMilliseconds();
+            auto skew = static_cast<std::int64_t>(this->handshakeClockSkewBudgetMs());
+            return timestampMs >= now - skew && timestampMs <= now + skew;
+        }
+
+        bool markNonceUsed(std::array<std::uint8_t, 32> const& nonce) {
+            auto now = steadyMs();
+            auto ttl = static_cast<int64_t>(this->handshakeClockSkewBudgetMs()) * 2;
+            std::lock_guard lock(this->nonceMutex);
+            for (auto it = this->seenNonces.begin(); it != this->seenNonces.end();) {
+                if (it->second <= now)
+                    it = this->seenNonces.erase(it);
+                else
+                    ++it;
+            }
+            if (this->seenNonces.size() >= 65536)
+                return false;
+            auto key = arrayBytes(nonce.data(), nonce.size());
+            if (this->seenNonces.find(key) != this->seenNonces.end())
+                return false;
+            this->seenNonces.emplace(std::move(key), now + ttl);
+            return true;
+        }
+
+        bool checkPeerIdentityAllowed(NodeId peerId, std::array<std::uint8_t, 32> const& publicKey) {
+            if (peerId == 0 || peerId == this->config.nodeId)
+                return false;
+            auto const* nodeCfg = this->config.findNode(peerId);
+            if (nodeCfg == nullptr)
+                return false;
+            if (!nodeCfg->publicKey.empty()) {
+                auto expected = SyncCrypto::fromHex32(nodeCfg->publicKey);
+                if (!expected.has_value())
+                    return false;
+                return SyncCrypto::constantTimeEquals(
+                    arrayBytes(publicKey.data(), publicKey.size()), arrayBytes(expected->data(), expected->size())
+                );
+            }
+            return this->trustStore.verifyOrPin(peerId, publicKey, this->config.trustOnFirstUse, false);
+        }
+
+        bool confirmPeerIdentity(NodeId peerId, std::array<std::uint8_t, 32> const& publicKey) {
+            auto const* nodeCfg = this->config.findNode(peerId);
+            if (nodeCfg == nullptr)
+                return false;
+            if (!nodeCfg->publicKey.empty())
+                return this->checkPeerIdentityAllowed(peerId, publicKey);
+
+            bool firstTime = !this->trustStore.lookup(peerId).has_value();
+            bool ok = this->trustStore.verifyOrPin(peerId, publicKey, this->config.trustOnFirstUse, true);
+            if (ok && firstTime) {
+                this->runtime.logInfo(
+                    "DatabaseSync pinned first-seen public key for node " + std::to_string(peerId) + ": "
+                    + SyncCrypto::toHex(publicKey.data(), publicKey.size())
+                );
+            }
+            return ok;
+        }
+
+        bool checkIngressRateLimit(std::string const& ip) {
+            if (ip.empty())
+                return false;
+            auto now = steadyMs();
+            std::lock_guard lock(this->rateMutex);
+            if (this->ipStates.size() > 4096) {
+                for (auto it = this->ipStates.begin(); it != this->ipStates.end();) {
+                    if (it->second.banUntil < now && it->second.failures == 0 && it->second.tokens >= 15.0)
+                        it = this->ipStates.erase(it);
+                    else
+                        ++it;
+                }
+            }
+            auto& entry = this->ipStates[ip];
+            if (entry.lastRefill == 0) {
+                entry.lastRefill = now;
+                entry.tokens = 16.0;
+            }
+            if (entry.banUntil > now)
+                return false;
+
+            double elapsed = static_cast<double>(now - entry.lastRefill) / 1000.0;
+            if (elapsed > 0.0) {
+                entry.tokens = std::min(16.0, entry.tokens + elapsed * 8.0);
+                entry.lastRefill = now;
+            }
+            if (entry.tokens < 1.0)
+                return false;
+            entry.tokens -= 1.0;
+            return true;
+        }
+
+        void recordAuthFailure(std::string const& ip) {
+            if (ip.empty())
+                return;
+            auto now = steadyMs();
+            std::lock_guard lock(this->rateMutex);
+            auto& entry = this->ipStates[ip];
+            if (entry.lastRefill == 0)
+                entry.lastRefill = now;
+            entry.failures += 1;
+            if (entry.failures >= 5) {
+                entry.banUntil = now + 60000;
+                entry.failures = 0;
+            }
+        }
+
+        void recordAuthSuccess(std::string const& ip) {
+            if (ip.empty())
+                return;
+            std::lock_guard lock(this->rateMutex);
+            auto it = this->ipStates.find(ip);
+            if (it != this->ipStates.end()) {
+                it->second.failures = 0;
+                it->second.banUntil = 0;
+            }
+        }
+
         bool responderHandshake(
             asio::ip::tcp::socket& socket, NodeId& remoteNode, SecureSession& session
         ) {
+            auto deadline = std::chrono::steady_clock::now()
+                + std::chrono::milliseconds(this->handshakeTimeoutBudgetMs());
             FrameData helloFrame;
-            if (!this->readPlain(socket, kHandshakeTimeoutMs, helloFrame)
+            if (!this->readPlainDeadline(socket, deadline, kHandshakeMaxFrameBytes, helloFrame)
                 || helloFrame.type != MessageType::Hello)
                 return false;
-            auto remoteHello = decodeHello(helloFrame.payload);
-            if (!remoteHello.has_value() || remoteHello->version != 1
-                || remoteHello->nodeId == 0 || remoteHello->nodeId == this->config.nodeId
-                || this->config.findNode(remoteHello->nodeId) == nullptr)
+            auto decodedHello = decodeHello(helloFrame.payload);
+            if (!decodedHello.has_value())
+                return false;
+            auto remoteHello = std::move(*decodedHello);
+            if (remoteHello.peer.nodeId == this->config.nodeId
+                || this->config.findNode(remoteHello.peer.nodeId) == nullptr
+                || !this->timestampFresh(remoteHello.peer.timestampMs))
+                return false;
+            if (!this->markNonceUsed(remoteHello.peer.nonce))
+                return false;
+            if (!this->checkPeerIdentityAllowed(remoteHello.peer.nodeId, remoteHello.peer.identityKey))
                 return false;
 
-            HandshakeHello localHello;
-            localHello.version = 1;
-            localHello.nodeId = this->config.nodeId;
-            localHello.nonce = randomNonce();
-            auto encodedHello = encodeHello(localHello);
-            if (!encodedHello.has_value() || !this->sendPlain(socket, MessageType::Hello, *encodedHello))
+            HandshakePeer localPeer;
+            localPeer.nodeId = this->config.nodeId;
+            localPeer.timestampMs = HlcClock::nowMilliseconds();
+            localPeer.nonce = randomNonce();
+            localPeer.identityKey = this->identity.publicKey;
+            auto eph = SyncCrypto::generateEphemeral();
+            localPeer.ephemeralKey = eph.publicKey;
+
+            auto dh = SyncCrypto::deriveShared(eph.secretKey, remoteHello.peer.ephemeralKey);
+            SyncCrypto::wipe(eph.secretKey.data(), eph.secretKey.size());
+            if (!dh.has_value())
                 return false;
 
-            std::string key = deriveSessionKey(this->config.secret, *remoteHello, localHello);
-            FrameData authFrame;
-            if (!this->readPlain(socket, kHandshakeTimeoutMs, authFrame)
-                || authFrame.type != MessageType::Auth)
-                return false;
-            std::string expectedInitiator = authTag(key, true, *remoteHello, localHello);
-            if (!LOICollection::utils::Hmac::constantTimeEquals(authFrame.payload, expectedInitiator))
-                return false;
+            auto master = deriveHandshakeMaster(*dh, this->pskKey, remoteHello.peer, localPeer);
+            SyncCrypto::wipe(dh->data(), dh->size());
 
-            std::string responderTag = authTag(key, false, *remoteHello, localHello);
-            if (!this->sendPlain(socket, MessageType::Auth, responderTag))
-                return false;
+            HandshakeProof localProof;
+            localProof.peer = localPeer;
+            localProof.pskProof = handshakePskProof(master, false);
+            auto sigPayloadR = handshakeSignPayload(master, false, remoteHello.peer, localPeer);
+            localProof.signature = SyncCrypto::sign(sigPayloadR, this->identity.secretKey);
 
-            remoteNode = remoteHello->nodeId;
-            session = SecureSession(key, false);
+            auto encodedProof = encodeHandshakeProof(localProof);
+            if (!encodedProof.has_value() || !this->sendPlain(socket, MessageType::Auth, *encodedProof)) {
+                SyncCrypto::wipe(master.data(), master.size());
+                return false;
+            }
+
+            FrameData proofFrame;
+            if (!this->readPlainDeadline(socket, deadline, kHandshakeMaxFrameBytes, proofFrame)
+                || proofFrame.type != MessageType::Ready) {
+                SyncCrypto::wipe(master.data(), master.size());
+                return false;
+            }
+            auto decodedProof = decodeHandshakeProof(proofFrame.payload);
+            if (!decodedProof.has_value()) {
+                SyncCrypto::wipe(master.data(), master.size());
+                return false;
+            }
+            auto const& remoteProof = *decodedProof;
+            if (!sameHandshakePeer(remoteProof.peer, remoteHello.peer)
+                || !this->timestampFresh(remoteProof.peer.timestampMs)) {
+                SyncCrypto::wipe(master.data(), master.size());
+                return false;
+            }
+
+            auto expectedPskI = handshakePskProof(master, true);
+            bool pskOk = SyncCrypto::constantTimeEquals(
+                arrayBytes(expectedPskI.data(), 32), arrayBytes(remoteProof.pskProof.data(), 32)
+            );
+            bool sigOk = false;
+            if (pskOk) {
+                auto sigPayloadI = handshakeSignPayload(master, true, remoteHello.peer, localPeer);
+                sigOk = SyncCrypto::verify(remoteProof.signature, sigPayloadI, remoteProof.peer.identityKey);
+            }
+            if (!pskOk || !sigOk
+                || !this->confirmPeerIdentity(remoteHello.peer.nodeId, remoteProof.peer.identityKey)) {
+                SyncCrypto::wipe(master.data(), master.size());
+                return false;
+            }
+
+            auto secrets = deriveSessionSecrets(master);
+            SyncCrypto::wipe(master.data(), master.size());
+            std::array<std::uint8_t, 32> i2r{};
+            std::array<std::uint8_t, 32> r2i{};
+            std::memcpy(i2r.data(), secrets.data(), 32);
+            std::memcpy(r2i.data(), secrets.data() + 32, 32);
+            SyncCrypto::wipe(secrets.data(), secrets.size());
+            session = SecureSession(r2i, i2r);
+            SyncCrypto::wipe(i2r.data(), i2r.size());
+            SyncCrypto::wipe(r2i.data(), r2i.size());
+
+            auto confirmFrame = session.seal(MessageType::Ready, "ok");
+            if (!confirmFrame.has_value() || !this->writeFrame(socket, *confirmFrame)) {
+                session.reset();
+                return false;
+            }
+
+            remoteNode = remoteHello.peer.nodeId;
             return true;
         }
 
         bool initiatorHandshake(
             asio::ip::tcp::socket& socket, NodeId expectedNode, SecureSession& session
         ) {
+            auto deadline = std::chrono::steady_clock::now()
+                + std::chrono::milliseconds(this->handshakeTimeoutBudgetMs());
             HandshakeHello localHello;
-            localHello.version = 1;
-            localHello.nodeId = this->config.nodeId;
-            localHello.nonce = randomNonce();
+            localHello.version = 2;
+            localHello.peer.nodeId = this->config.nodeId;
+            localHello.peer.timestampMs = HlcClock::nowMilliseconds();
+            localHello.peer.nonce = randomNonce();
+            localHello.peer.identityKey = this->identity.publicKey;
+            auto eph = SyncCrypto::generateEphemeral();
+            localHello.peer.ephemeralKey = eph.publicKey;
+
             auto encodedHello = encodeHello(localHello);
-            if (!encodedHello.has_value() || !this->sendPlain(socket, MessageType::Hello, *encodedHello))
+            if (!encodedHello.has_value() || !this->sendPlain(socket, MessageType::Hello, *encodedHello)) {
+                SyncCrypto::wipe(eph.secretKey.data(), eph.secretKey.size());
                 return false;
-
-            FrameData helloFrame;
-            if (!this->readPlain(socket, kHandshakeTimeoutMs, helloFrame)
-                || helloFrame.type != MessageType::Hello)
-                return false;
-            auto remoteHello = decodeHello(helloFrame.payload);
-            if (!remoteHello.has_value() || remoteHello->version != 1
-                || remoteHello->nodeId != expectedNode
-                || this->config.findNode(remoteHello->nodeId) == nullptr)
-                return false;
-
-            std::string key = deriveSessionKey(this->config.secret, localHello, *remoteHello);
-            std::string tag = authTag(key, true, localHello, *remoteHello);
-            if (!this->sendPlain(socket, MessageType::Auth, tag))
-                return false;
+            }
 
             FrameData authFrame;
-            if (!this->readPlain(socket, kHandshakeTimeoutMs, authFrame)
-                || authFrame.type != MessageType::Auth)
+            if (!this->readPlainDeadline(socket, deadline, kHandshakeMaxFrameBytes, authFrame)
+                || authFrame.type != MessageType::Auth) {
+                SyncCrypto::wipe(eph.secretKey.data(), eph.secretKey.size());
                 return false;
-            std::string expected = authTag(key, false, localHello, *remoteHello);
-            if (!LOICollection::utils::Hmac::constantTimeEquals(authFrame.payload, expected))
+            }
+            auto decodedProof = decodeHandshakeProof(authFrame.payload);
+            if (!decodedProof.has_value()) {
+                SyncCrypto::wipe(eph.secretKey.data(), eph.secretKey.size());
+                return false;
+            }
+            auto remoteProof = std::move(*decodedProof);
+            if (remoteProof.peer.nodeId != expectedNode || !this->timestampFresh(remoteProof.peer.timestampMs)) {
+                SyncCrypto::wipe(eph.secretKey.data(), eph.secretKey.size());
+                return false;
+            }
+
+            auto dh = SyncCrypto::deriveShared(eph.secretKey, remoteProof.peer.ephemeralKey);
+            SyncCrypto::wipe(eph.secretKey.data(), eph.secretKey.size());
+            if (!dh.has_value())
                 return false;
 
-            session = SecureSession(key, true);
+            auto master = deriveHandshakeMaster(*dh, this->pskKey, localHello.peer, remoteProof.peer);
+            SyncCrypto::wipe(dh->data(), dh->size());
+
+            auto expectedPskR = handshakePskProof(master, false);
+            bool pskOk = SyncCrypto::constantTimeEquals(
+                arrayBytes(expectedPskR.data(), 32), arrayBytes(remoteProof.pskProof.data(), 32)
+            );
+            bool sigOk = false;
+            if (pskOk) {
+                auto sigPayloadR = handshakeSignPayload(master, false, localHello.peer, remoteProof.peer);
+                sigOk = SyncCrypto::verify(remoteProof.signature, sigPayloadR, remoteProof.peer.identityKey);
+            }
+            if (!pskOk || !sigOk
+                || !this->checkPeerIdentityAllowed(expectedNode, remoteProof.peer.identityKey)) {
+                SyncCrypto::wipe(master.data(), master.size());
+                return false;
+            }
+
+            HandshakeProof localProof;
+            localProof.peer = localHello.peer;
+            localProof.pskProof = handshakePskProof(master, true);
+            auto sigPayloadI = handshakeSignPayload(master, true, localHello.peer, remoteProof.peer);
+            localProof.signature = SyncCrypto::sign(sigPayloadI, this->identity.secretKey);
+            auto encodedProof = encodeHandshakeProof(localProof);
+            if (!encodedProof.has_value() || !this->sendPlain(socket, MessageType::Ready, *encodedProof)) {
+                SyncCrypto::wipe(master.data(), master.size());
+                return false;
+            }
+
+            auto secrets = deriveSessionSecrets(master);
+            SyncCrypto::wipe(master.data(), master.size());
+            std::array<std::uint8_t, 32> i2r{};
+            std::array<std::uint8_t, 32> r2i{};
+            std::memcpy(i2r.data(), secrets.data(), 32);
+            std::memcpy(r2i.data(), secrets.data() + 32, 32);
+            SyncCrypto::wipe(secrets.data(), secrets.size());
+            session = SecureSession(i2r, r2i);
+            SyncCrypto::wipe(i2r.data(), i2r.size());
+            SyncCrypto::wipe(r2i.data(), r2i.size());
+
+            std::string body;
+            if (!this->readFrameDeadline(socket, deadline, this->config.transport.maxFrameBytes, body)) {
+                session.reset();
+                return false;
+            }
+            auto confirm = session.open(body);
+            if (!confirm.has_value() || confirm->type != MessageType::Ready || confirm->payload != "ok") {
+                session.reset();
+                return false;
+            }
+            if (!this->confirmPeerIdentity(expectedNode, remoteProof.peer.identityKey)) {
+                session.reset();
+                return false;
+            }
             return true;
         }
 
@@ -1130,6 +1434,24 @@ namespace LOICollection::data::sync {
         ) {
             if (changeSet.origin == 0 || changeSet.seq == 0)
                 return;
+            if (changeSet.origin == this->config.nodeId || this->config.findNode(changeSet.origin) == nullptr) {
+                this->runtime.logWarn(
+                    "DatabaseSync rejected changeset from unauthorized origin "
+                    + std::to_string(changeSet.origin)
+                );
+                return;
+            }
+            if (this->config.maxHlcSkewMs > 0) {
+                auto nowMs = HlcClock::nowMilliseconds();
+                auto skew = static_cast<std::int64_t>(this->config.maxHlcSkewMs);
+                if (changeSet.hlc.wall < nowMs - skew || changeSet.hlc.wall > nowMs + skew) {
+                    this->runtime.logWarn(
+                        "DatabaseSync rejected changeset with out-of-window HLC from origin "
+                        + std::to_string(changeSet.origin) + " wall " + std::to_string(changeSet.hlc.wall)
+                    );
+                    return;
+                }
+            }
 
             auto src = this->sourceFor(dataset);
             if (!src)
@@ -1245,6 +1567,19 @@ namespace LOICollection::data::sync {
         }
 
         void handleSnapshotRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+            {
+                std::lock_guard lock(conn->dataMutex);
+                auto now = steadyMs();
+                auto it = conn->lastSnapshotServe.find(message.dataset);
+                if (it != conn->lastSnapshotServe.end() && now - it->second < 2000) {
+                    this->runtime.logWarn(
+                        "DatabaseSync throttled snapshot request from node " + std::to_string(conn->nodeId)
+                    );
+                    return;
+                }
+                conn->lastSnapshotServe[message.dataset] = now;
+            }
+
             auto* dataset = this->runtime.dataset(message.dataset);
             if (dataset == nullptr) {
                 SyncMessage error;
@@ -1744,19 +2079,64 @@ namespace LOICollection::data::sync {
         }
 
         void handleAccepted(asio::ip::tcp::socket socket) {
+            std::string remoteIp = socketRemoteAddress(socket);
             SecureSession session;
             NodeId remote = 0;
-            if (!this->responderHandshake(socket, remote, session)) {
+            bool ok = false;
+            try {
+                ok = this->responderHandshake(socket, remote, session);
+            } catch (...) {
+                ok = false;
+            }
+            if (!ok) {
+                this->recordAuthFailure(remoteIp);
                 asio::error_code ignored;
                 socket.close(ignored);
                 return;
             }
 
+            this->recordAuthSuccess(remoteIp);
             auto conn = std::make_shared<Connection>(this->io);
             conn->nodeId = remote;
             conn->socket = std::move(socket);
             conn->session = std::move(session);
             this->attachConnection(conn);
+        }
+
+        void handleAcceptedGuarded(asio::ip::tcp::socket socket) {
+            try {
+                this->handleAccepted(std::move(socket));
+            } catch (...) {
+            }
+            {
+                std::lock_guard lock(this->workersMutex);
+                if (this->activeHandshakes > 0)
+                    this->activeHandshakes -= 1;
+            }
+            this->workersCv.notify_all();
+        }
+
+        bool spawnHandshakeWorker(asio::ip::tcp::socket socket) {
+            {
+                std::lock_guard lock(this->workersMutex);
+                if (this->activeHandshakes >= this->config.maxConcurrentHandshakes)
+                    return false;
+                this->activeHandshakes += 1;
+            }
+            try {
+                std::thread([this, socket = std::move(socket)]() mutable -> void {
+                    this->handleAcceptedGuarded(std::move(socket));
+                }).detach();
+                return true;
+            } catch (...) {
+                {
+                    std::lock_guard lock(this->workersMutex);
+                    if (this->activeHandshakes > 0)
+                        this->activeHandshakes -= 1;
+                }
+                this->workersCv.notify_all();
+                return false;
+            }
         }
 
         void acceptLoop() {
@@ -1779,10 +2159,12 @@ namespace LOICollection::data::sync {
 
                 asio::error_code ignored;
                 socket.non_blocking(false, ignored);
-                std::lock_guard lock(this->workersMutex);
-                this->workers.emplace_back([this, socket = std::move(socket)]() mutable -> void {
-                    this->handleAccepted(std::move(socket));
-                });
+                std::string remoteIp = socketRemoteAddress(socket);
+                if (!this->checkIngressRateLimit(remoteIp) || !this->spawnHandshakeWorker(std::move(socket))) {
+                    asio::error_code closeEc;
+                    socket.close(closeEc);
+                    continue;
+                }
             }
         }
 
@@ -1815,6 +2197,28 @@ namespace LOICollection::data::sync {
     ll::Expected<void> SyncService::start() {
         if (this->mImpl->running.load())
             return {};
+
+        SyncCrypto::ensureInitialized();
+        auto identityPath = this->mImpl->config.identityFile;
+        if (identityPath.empty())
+            identityPath = "data/sync/node_identity.key";
+        auto loadedIdentity = SyncCrypto::loadOrCreateIdentity(identityPath);
+        if (!loadedIdentity.has_value())
+            return ll::forwardError(loadedIdentity.error());
+        this->mImpl->identity = *loadedIdentity;
+
+        auto trustPath = this->mImpl->config.trustStoreFile;
+        if (trustPath.empty())
+            trustPath = "data/sync/trusted_nodes.json";
+        auto loadedTrust = this->mImpl->trustStore.load(trustPath);
+        if (!loadedTrust.has_value())
+            return ll::forwardError(loadedTrust.error());
+
+        this->mImpl->pskKey = derivePskKey(this->mImpl->config.secret);
+        this->mImpl->runtime.logInfo(
+            "DatabaseSync node Ed25519 public key: "
+            + SyncCrypto::toHex(this->mImpl->identity.publicKey.data(), this->mImpl->identity.publicKey.size())
+        );
 
         asio::error_code ec;
         auto address = asio::ip::make_address(this->mImpl->config.bindAddress, ec);
@@ -1904,11 +2308,10 @@ namespace LOICollection::data::sync {
         this->mImpl->dialThreads.clear();
 
         {
-            std::lock_guard lock(this->mImpl->workersMutex);
-            for (auto& thread : this->mImpl->workers)
-                if (thread.joinable())
-                    thread.join();
-            this->mImpl->workers.clear();
+            std::unique_lock lock(this->mImpl->workersMutex);
+            this->mImpl->workersCv.wait_for(lock, std::chrono::seconds(15), [&]() -> bool {
+                return this->mImpl->activeHandshakes <= 0;
+            });
         }
 
         for (auto& conn : conns) {

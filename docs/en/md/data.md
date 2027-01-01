@@ -269,12 +269,18 @@ When you upgrade the plugin version, newly added configuration items are automat
             "NodeId": 1, // Unique ID of this node (must appear in Nodes)
             "BindAddress": "127.0.0.1", // Listen address of this node
             "Port": 24457, // Listen port of this node
-            "Secret": "", // Pre-shared key (at least 32 bytes when enabled; identical on all nodes)
+            "Secret": "", // Pre-shared key factor (at least 32 bytes when enabled; identical on all nodes; generate with openssl rand -hex 32)
+            "TrustOnFirstUse": true, // Pin peer public key after verified first handshake; false = strict allowlist only
+            "HandshakeTimeoutMs": 8000, // Total handshake time budget in ms
+            "MaxConcurrentHandshakes": 64, // Maximum concurrent handshakes
+            "HandshakeClockSkewMs": 60000, // Maximum handshake timestamp skew in ms
+            "MaxHlcSkewMs": 300000, // Maximum remote HLC clock skew in ms (anti clock-poisoning)
             "Nodes": [ // Static cluster member list (must include this node)
                 {
                     "NodeId": 1, // Node ID
                     "Address": "127.0.0.1", // Node address
-                    "Port": 24457 // Node port
+                    "Port": 24457, // Node port
+                    "PublicKey": "" // Optional: peer Ed25519 public key (64 hex chars) for strict pinning
                 }
             ],
             "Datasets": [ // Datasets to synchronize (built-in SQLite as data:<db name>; json:cdk etc. may also be added explicitly)
@@ -398,8 +404,11 @@ Since 1.19.0, multiple server instances can form a cluster through `ServerConfig
 | `Enabled` | `false` | Whether database sync is enabled |
 | `NodeId` | `1` | Unique ID of this node; must appear in `Nodes` and be non-zero |
 | `BindAddress` / `Port` | `127.0.0.1` / `24457` | Listen address and port of this node; nodes must be able to reach each other |
-| `Secret` | empty | Pre-shared key; at least 32 bytes when enabled and identical on all nodes |
-| `Nodes` | `[]` | Static cluster member list (`NodeId`, `Address`, `Port`); must include this node |
+| `Secret` | empty | Pre-shared key factor; at least 32 bytes when enabled and identical on all nodes (high entropy recommended) |
+| `TrustOnFirstUse` | `true` | Pin peer key after strict first-use verification (TOFU); `false` for strict public-key allowlist |
+| `HandshakeTimeoutMs` / `MaxConcurrentHandshakes` | `8000` / `64` | Total handshake budget and concurrent handshake limit (64 KiB handshake frame cap against Slowloris/memory amplification) |
+| `HandshakeClockSkewMs` / `MaxHlcSkewMs` | `60000` / `300000` | Handshake timestamp window and remote HLC clock-poisoning guard in ms |
+| `Nodes` | `[]` | Static cluster member list (`NodeId`, `Address`, `Port`, optional `PublicKey` 64 hex Ed25519 key); must include this node |
 | `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite as `data:<db name>` (e.g. `data:settings`, legacy bare names normalized automatically) or `json:cdk` / `json:notice` / `json:script` / `json:playerdata`; keep them consistent across nodes |
 | `PlayerShards` | `64` | Number of player shards hashed by `xuid` |
 | `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | Maximum depth of the hierarchical distribution tree and maximum children per node |
@@ -410,7 +419,7 @@ Since 1.19.0, multiple server instances can form a cluster through `ServerConfig
 Enabling steps:
 
 1. Assign a unique `NodeId` and listening port to each server, and list all members (including itself) in `Nodes` on every server;
-2. Set the same `Secret` of at least 32 bytes on all servers and open the TCP listening ports between nodes;
+2. Set the same high-entropy `Secret` of at least 32 bytes on all servers (recommended: `openssl rand -hex 32`) and open the TCP listening ports between nodes (restrict source IPs to cluster peers in your firewall). Transport encryption uses libsodium (mutual Ed25519 signatures + ephemeral X25519 ECDHE forward secrecy + XChaCha20-Poly1305 AEAD): each server auto-generates `data/sync/node_identity.key` on first start and logs `DatabaseSync node Ed25519 public key`. By default `TrustOnFirstUse` pins each peer's key into `data/sync/trusted_nodes.json` after its first fully verified handshake (you can also pre-fill `Nodes.PublicKey` to enforce pinning from the start). Legacy PSK-only handshakes are no longer accepted; upgrade all cluster nodes together;
 3. Set `Enabled` to `true` and restart the servers; an odd number of voting nodes is recommended;
 4. Back up the `data` directory before enabling it for the first time. Existing data on each node is merged by cell-level LWW during the first sync, and whole databases are not deleted.
 

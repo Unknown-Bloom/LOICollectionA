@@ -40,10 +40,23 @@ namespace LOICollection::data::sync {
         Pong = 30
     };
 
-    struct HandshakeHello {
-        std::uint32_t version = 1;
+    struct HandshakePeer {
         NodeId nodeId = 0;
+        std::int64_t timestampMs = 0;
         std::array<std::uint8_t, 32> nonce{};
+        std::array<std::uint8_t, 32> identityKey{};
+        std::array<std::uint8_t, 32> ephemeralKey{};
+    };
+
+    struct HandshakeHello {
+        std::uint32_t version = 2;
+        HandshakePeer peer;
+    };
+
+    struct HandshakeProof {
+        HandshakePeer peer;
+        std::array<std::uint8_t, 32> pskProof{};
+        std::array<std::uint8_t, 64> signature{};
     };
 
     struct VectorExtent {
@@ -81,13 +94,23 @@ namespace LOICollection::data::sync {
 
     LOICOLLECTION_A_NDAPI ll::Expected<std::string> encodeHello(HandshakeHello const& hello);
     LOICOLLECTION_A_NDAPI ll::Expected<HandshakeHello> decodeHello(std::string_view data);
+    LOICOLLECTION_A_NDAPI ll::Expected<std::string> encodeHandshakeProof(HandshakeProof const& proof);
+    LOICOLLECTION_A_NDAPI ll::Expected<HandshakeProof> decodeHandshakeProof(std::string_view data);
 
-    LOICOLLECTION_A_NDAPI std::string deriveSessionKey(
-        std::string_view secret, HandshakeHello const& initiator, HandshakeHello const& responder
+    LOICOLLECTION_A_NDAPI std::array<std::uint8_t, 32> derivePskKey(std::string_view secret);
+    LOICOLLECTION_A_NDAPI std::array<std::uint8_t, 32> deriveHandshakeMaster(
+        std::array<std::uint8_t, 32> const& dhShared, std::array<std::uint8_t, 32> const& pskKey,
+        HandshakePeer const& initiator, HandshakePeer const& responder
     );
-    LOICOLLECTION_A_NDAPI std::string authTag(
-        std::string_view sessionKey, bool isInitiator, HandshakeHello const& initiatorHello,
-        HandshakeHello const& responderHello
+    LOICOLLECTION_A_NDAPI std::array<std::uint8_t, 32> handshakePskProof(
+        std::array<std::uint8_t, 32> const& masterKey, bool isInitiator
+    );
+    LOICOLLECTION_A_NDAPI std::string handshakeSignPayload(
+        std::array<std::uint8_t, 32> const& masterKey, bool isInitiator,
+        HandshakePeer const& initiator, HandshakePeer const& responder
+    );
+    LOICOLLECTION_A_NDAPI std::array<std::uint8_t, 64> deriveSessionSecrets(
+        std::array<std::uint8_t, 32> const& masterKey
     );
 
     LOICOLLECTION_A_NDAPI ll::Expected<std::string> encodeMessage(SyncMessage const& message);
@@ -100,6 +123,10 @@ namespace LOICollection::data::sync {
     public:
         SecureSession() = default;
         SecureSession(std::string_view sessionKey, bool initiator);
+        SecureSession(
+            std::array<std::uint8_t, 32> const& sendKey, std::array<std::uint8_t, 32> const& recvKey,
+            std::uint64_t rekeyFrameLimit = 0, std::uint64_t rekeyByteLimit = 0
+        );
 
         LOICOLLECTION_A_NDAPI ll::Expected<std::string> seal(MessageType type, std::string_view payload);
         LOICOLLECTION_A_NDAPI ll::Expected<FrameData> open(std::string_view body);
@@ -107,13 +134,24 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_API void reset();
 
     private:
-        bool mInitiator = false;
-        std::string mSendEnc;
-        std::string mSendMac;
-        std::string mRecvEnc;
-        std::string mRecvMac;
+        void initKeys(std::array<std::uint8_t, 32> const& sendKey, std::array<std::uint8_t, 32> const& recvKey);
+        void advanceSendKey();
+        void deriveNextRecv(
+            std::array<std::uint8_t, 32>& outKey, std::array<std::uint8_t, 16>& outNonce
+        ) const;
+
+        std::array<std::uint8_t, 32> mSendKey{};
+        std::array<std::uint8_t, 32> mRecvKey{};
+        std::array<std::uint8_t, 16> mSendNonce{};
+        std::array<std::uint8_t, 16> mRecvNonce{};
         std::uint64_t mSendSeq = 0;
         std::uint64_t mRecvSeq = 0;
+        std::uint64_t mSendEpochFrames = 0;
+        std::uint64_t mSendEpochBytes = 0;
+        std::uint32_t mSendEpoch = 0;
+        std::uint32_t mRecvEpoch = 0;
+        std::uint64_t mRekeyFrameLimit = 65536;
+        std::uint64_t mRekeyByteLimit = 256ull << 20;
         bool mReady = false;
     };
 }

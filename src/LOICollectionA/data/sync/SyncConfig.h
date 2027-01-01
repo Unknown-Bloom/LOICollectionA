@@ -15,6 +15,7 @@ namespace LOICollection::data::sync {
         NodeId id = 0;
         std::string address;
         std::uint16_t port = 0;
+        std::string publicKey;
     };
 
     struct SyncTreeConfig {
@@ -46,6 +47,13 @@ namespace LOICollection::data::sync {
         std::string bindAddress = "127.0.0.1";
         std::uint16_t port = 24457;
         std::string secret;
+        std::string identityFile;
+        std::string trustStoreFile;
+        bool trustOnFirstUse = true;
+        int handshakeTimeoutMs = 8000;
+        int maxConcurrentHandshakes = 64;
+        int handshakeClockSkewMs = 60000;
+        int maxHlcSkewMs = 300000;
         std::vector<SyncNodeConfig> nodes;
         std::vector<std::string> datasets;
         int playerShards = 64;
