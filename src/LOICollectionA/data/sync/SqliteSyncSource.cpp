@@ -1995,6 +1995,8 @@ namespace LOICollection::data::sync {
                 if (schema.rowXuidSlot().has_value()) {
                     if (!xuid.empty())
                         change.key = IdentityStore::canonicalKey(xuid);
+                    else if (IdentityStore::isCanonicalKey(rowKey))
+                        change.key = rowKey;
                     else
                         change.key = IdentityStore::localKey(
                             SyncRuntime::getInstance().config().nodeId, rowKey
