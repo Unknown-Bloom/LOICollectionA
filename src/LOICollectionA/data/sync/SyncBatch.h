@@ -74,13 +74,18 @@ namespace LOICollection::data::sync {
     LOICOLLECTION_A_NDAPI ll::Expected<BatchEnvelope> makeFullEnvelope(
         BatchRecord const& record, std::vector<ChangeSet> const& changeSets
     );
+    LOICOLLECTION_A_NDAPI ll::Expected<BatchEnvelope> buildFullEnvelope(
+        std::string_view dataset, OriginId origin, std::vector<ChangeSet> const& changeSets,
+        NodeIdentity const& identity, BatchRecord* record = nullptr
+    );
     LOICOLLECTION_A_NDAPI ll::Expected<BatchEnvelope> makePartialEnvelope(
         BatchRecord const& record, std::vector<ChangeSet> const& changeSets,
         Seq fromSeq, Seq toSeq
     );
     LOICOLLECTION_A_NDAPI ll::Expected<bool> verifyBatchEnvelope(
         BatchEnvelope const& envelope, std::string_view expectedDataset,
-        std::array<std::uint8_t, 32> const& publicKey, std::size_t maxPayloadBytes
+        std::array<std::uint8_t, 32> const& publicKey, std::size_t maxPayloadBytes,
+        std::vector<ChangeSet>* decoded = nullptr, BatchRecord* record = nullptr
     );
 
     LOICOLLECTION_A_NDAPI ll::Expected<std::string> encodeBatchEnvelope(

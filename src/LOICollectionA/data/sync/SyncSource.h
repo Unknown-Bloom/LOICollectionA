@@ -53,6 +53,9 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_NDAPI virtual ll::Expected<std::vector<JournalExtent>> journalExtents(
             DatasetState& dataset
         );
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<std::optional<JournalExtent>> journalExtentFor(
+            DatasetState& dataset, OriginId origin
+        );
         LOICOLLECTION_A_NDAPI virtual ll::Expected<Seq> journalCountCutoff(
             DatasetState& dataset, OriginId origin, std::size_t keep
         );

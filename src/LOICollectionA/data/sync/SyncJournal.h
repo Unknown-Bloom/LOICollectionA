@@ -68,6 +68,9 @@ namespace LOICollection::data::sync::journal {
         BlockStore& store, OriginId origin, Seq fromSeq, Seq toSeq, std::size_t limit
     );
     LOICOLLECTION_A_NDAPI ll::Expected<std::vector<JournalExtent>> journalExtents(BlockStore& store);
+    LOICOLLECTION_A_NDAPI ll::Expected<std::optional<JournalExtent>> journalExtentFor(
+        BlockStore& store, OriginId origin
+    );
     LOICOLLECTION_A_NDAPI ll::Expected<Seq> journalCountCutoff(
         BlockStore& store, OriginId origin, std::size_t keep
     );

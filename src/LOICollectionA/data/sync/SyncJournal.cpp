@@ -548,6 +548,43 @@ namespace LOICollection::data::sync::journal {
         return out;
     }
 
+    ll::Expected<std::optional<JournalExtent>> journalExtentFor(
+        BlockStore& store, OriginId origin
+    ) {
+        std::optional<JournalExtent> out;
+        BlockProp param{ 0, PayloadType::Int, static_cast<std::int64_t>(origin), 0.0, {} };
+        auto result = store.withQuery(
+            "syncJournalExtentFor",
+            "SELECT MIN(seq),MAX(seq) FROM _sync_journal WHERE origin=?",
+            std::span<const BlockProp>(&param, 1),
+            [&](SQLite::Statement& statement) {
+                if (statement.getColumn(0).isNull() || statement.getColumn(1).isNull())
+                    return;
+                JournalExtent extent;
+                extent.origin = origin;
+                extent.minSeq = static_cast<Seq>(statement.getColumn(0).getInt64());
+                extent.maxSeq = static_cast<Seq>(statement.getColumn(1).getInt64());
+                out = extent;
+            }
+        );
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+
+        auto floor = readCompactionFloor(store, origin);
+        if (!floor.has_value())
+            return ll::forwardError(floor.error());
+        if (floor->has_value()) {
+            if (!out.has_value()) {
+                JournalExtent extent;
+                extent.origin = origin;
+                out = extent;
+            }
+            out->floorSeq = floor->value().seq;
+            out->floorHlc = floor->value().hlc;
+        }
+        return out;
+    }
+
     ll::Expected<Seq> journalCountCutoff(
         BlockStore& store, OriginId origin, std::size_t keep
     ) {

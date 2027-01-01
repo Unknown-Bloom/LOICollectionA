@@ -350,7 +350,6 @@ namespace LOICollection::data::sync::service_detail {
         auto src = this->mCore.sourceFor(dataset);
         if (!src)
             return;
-        bool appliedAny = false;
         struct Gap {
             OriginId origin = 0;
             Seq from = 0;
@@ -403,7 +402,6 @@ namespace LOICollection::data::sync::service_detail {
                         );
                         continue;
                     }
-                    appliedAny = true;
                     if (!pending.contains(applied + 1) && applied < highest)
                         gaps.push_back(Gap{ origin, applied + 1, std::min<Seq>(highest, applied + kMaxBatchLeaves) });
                 } else if (pending.contains(applied + 1)) {
@@ -415,8 +413,6 @@ namespace LOICollection::data::sync::service_detail {
                     this->mPending[dataset.name].erase(origin);
             }
         }
-        if (appliedAny)
-            this->markDirtyDataset(dataset.name);
         if (!this->mLink)
             return;
         for (auto const& gap : gaps) {
@@ -459,10 +455,9 @@ namespace LOICollection::data::sync::service_detail {
             auto changes = src->readJournal(*dataset, message.origin, from, to, kMaxBatchLeaves);
             if (!changes.has_value() || changes->empty())
                 return;
-            auto record = buildBatch(dataset->name, message.origin, *changes, this->mCore.identity);
-            if (!record.has_value())
-                return;
-            auto envelope = makeFullEnvelope(*record, *changes);
+            auto envelope = buildFullEnvelope(
+                dataset->name, message.origin, *changes, this->mCore.identity
+            );
             if (!envelope.has_value())
                 return;
             envelopes.push_back(std::move(*envelope));
@@ -586,7 +581,12 @@ namespace LOICollection::data::sync::service_detail {
                 }
                 continue;
             }
-            auto verified = verifyBatchEnvelope(envelope, header.dataset, *publicKey, this->mCore.config.transport.packBytes);
+            std::vector<ChangeSet> changes;
+            BatchRecord verifiedRecord;
+            auto verified = verifyBatchEnvelope(
+                envelope, header.dataset, *publicKey, this->mCore.config.transport.packBytes,
+                &changes, &verifiedRecord
+            );
             if (!verified.has_value() || !verified.value()) {
                 this->mCore.runtime.recordVerifyFailure();
                 this->mCore.warnThrottled(
@@ -597,24 +597,16 @@ namespace LOICollection::data::sync::service_detail {
                 continue;
             }
             bool valid = true;
-            std::vector<ChangeSet> changes;
-            changes.reserve(envelope.leaves.size());
-            for (auto const& leaf : envelope.leaves) {
-                auto changeSet = decodeChangeSet(leaf.payload);
-                if (!changeSet.has_value()) {
+            for (auto const& changeSet : changes) {
+                if (this->mCore.wallAhead(changeSet.hlc.wall, nowMs)
+                    || !this->mCore.validChangeSetRows(changeSet, nowMs)) {
                     valid = false;
                     break;
                 }
-                if (this->mCore.wallAhead(changeSet->hlc.wall, nowMs)
-                    || !this->mCore.validChangeSetRows(*changeSet, nowMs)) {
-                    valid = false;
-                    break;
-                }
-                if (!changeSet->rows.empty()) {
-                    auto lag = nowMs > changeSet->hlc.wall ? nowMs - changeSet->hlc.wall : 0;
+                if (!changeSet.rows.empty()) {
+                    auto lag = nowMs > changeSet.hlc.wall ? nowMs - changeSet.hlc.wall : 0;
                     this->mCore.runtime.recordApplyLagMs(lag);
                 }
-                changes.push_back(std::move(*changeSet));
             }
             if (!valid) {
                 this->mCore.runtime.recordVerifyFailure();
@@ -624,14 +616,8 @@ namespace LOICollection::data::sync::service_detail {
                 );
                 continue;
             }
-            if (!envelope.partial && changes.size() == header.leafCount) {
-                BatchRecord record;
-                record.header = header;
-                record.leafHashes.reserve(envelope.leaves.size());
-                for (auto const& leaf : envelope.leaves)
-                    record.leafHashes.push_back(batchLeafHash(leaf.payload));
-                this->cacheBatch(header.dataset, record, nowSteady);
-            }
+            if (!envelope.partial && changes.size() == header.leafCount)
+                this->cacheBatch(header.dataset, verifiedRecord, nowSteady);
             anyAccepted = true;
             {
                 std::lock_guard lock(this->mCacheMutex);
@@ -907,27 +893,17 @@ namespace LOICollection::data::sync::service_detail {
                 if (it != this->mDirtySince.end())
                     dirtySince = it->second;
             }
-            auto extents = src->journalExtents(*dataset);
-            if (!extents.has_value())
+            auto extent = src->journalExtentFor(*dataset, self);
+            if (!extent.has_value())
                 continue;
-            Seq minSeq = 0;
-            Seq floorSeq = 0;
-            Seq maxSeq = 0;
-            bool found = false;
-            for (auto const& extent : *extents) {
-                if (extent.origin == self) {
-                    minSeq = extent.minSeq;
-                    floorSeq = extent.floorSeq;
-                    maxSeq = extent.maxSeq;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found || maxSeq == 0) {
+            if (!extent->has_value() || extent->value().maxSeq == 0) {
                 std::lock_guard lock(this->mStateMutex);
                 this->mDirtySince.erase(name);
                 continue;
             }
+            Seq minSeq = extent->value().minSeq;
+            Seq floorSeq = extent->value().floorSeq;
+            Seq maxSeq = extent->value().maxSeq;
             Seq sealed = 0;
             {
                 std::lock_guard lock(this->mStateMutex);
@@ -968,23 +944,18 @@ namespace LOICollection::data::sync::service_detail {
                 }
                 if (batch.empty())
                     break;
-                auto record = buildBatch(dataset->name, self, batch, this->mCore.identity);
-                if (!record.has_value()) {
-                    this->mCore.warnThrottled(
-                        "seal-build:" + dataset->name,
-                        "DatabaseSync batch build failed for " + dataset->name + ": " + record.error().message()
-                    );
-                    break;
-                }
-                auto envelope = makeFullEnvelope(*record, batch);
+                BatchRecord record;
+                auto envelope = buildFullEnvelope(
+                    dataset->name, self, batch, this->mCore.identity, &record
+                );
                 if (!envelope.has_value()) {
                     this->mCore.warnThrottled(
-                        "seal-envelope:" + dataset->name,
-                        "DatabaseSync batch envelope failed for " + dataset->name + ": " + envelope.error().message()
+                        "seal-build:" + dataset->name,
+                        "DatabaseSync batch build failed for " + dataset->name + ": " + envelope.error().message()
                     );
                     break;
                 }
-                this->cacheBatch(dataset->name, *record, now);
+                this->cacheBatch(dataset->name, record, now);
                 sealed = batch.back().seq;
                 from = sealed + 1;
                 produced += 1;

@@ -1172,6 +1172,47 @@ namespace LOICollection::data::sync {
                 return out;
             }
 
+            ll::Expected<std::optional<JournalExtent>> journalExtentFor(
+                DatasetState& dataset, OriginId origin
+            ) {
+                std::lock_guard lock(this->mMutex);
+                if (!this->mDb)
+                    return ll::makeStringError("json sync store is not open");
+                try {
+                    std::optional<JournalExtent> out;
+                    SQLite::Statement q(
+                        *this->mDb,
+                        "SELECT MIN(seq),MAX(seq) FROM js_journal WHERE ds=? AND origin=?"
+                    );
+                    q.bind(1, dataset.name);
+                    q.bind(2, static_cast<long long>(origin));
+                    if (q.executeStep() && !q.getColumn(0).isNull() && !q.getColumn(1).isNull()) {
+                        JournalExtent extent;
+                        extent.origin = origin;
+                        extent.minSeq = static_cast<Seq>(q.getColumn(0).getInt64());
+                        extent.maxSeq = static_cast<Seq>(q.getColumn(1).getInt64());
+                        out = extent;
+                    }
+                    for (auto const& floor : this->floorsLocked(dataset.name)) {
+                        if (floor.origin != origin)
+                            continue;
+                        if (!out.has_value()) {
+                            JournalExtent extent;
+                            extent.origin = origin;
+                            out = extent;
+                        }
+                        out->floorSeq = floor.seq;
+                        out->floorHlc = floor.hlc;
+                        break;
+                    }
+                    return out;
+                } catch (SQLite::Exception const& e) {
+                    return ll::makeStringError(
+                        std::string("json journalExtentFor failed: ") + e.what()
+                    );
+                }
+            }
+
             ll::Expected<Seq> journalCountCutoff(
                 DatasetState& dataset, OriginId origin, std::size_t keep
             ) {
@@ -1292,8 +1333,8 @@ namespace LOICollection::data::sync {
                 }
             }
 
-            ll::Expected<void> applyBatch(
-                DatasetState& dataset, ChangeSet const& changeSet,
+            ll::Expected<void> applyBatchRange(
+                DatasetState& dataset, std::vector<ChangeSet const*> const& changeSets,
                 bool writeJournal, bool updateApplied
             ) {
                 std::lock_guard lock(this->mMutex);
@@ -1301,77 +1342,13 @@ namespace LOICollection::data::sync {
                     return ll::makeStringError("json sync store is not open");
                 if (!isSupportedDatasetName(dataset.name))
                     return {};
-
-                if (updateApplied && (changeSet.origin == 0 || changeSet.seq == 0))
-                    return {};
-                if (changeSet.rows.empty() && !writeJournal && !updateApplied)
+                if (changeSets.empty())
                     return {};
 
-                std::vector<RowChange> cleanRows;
-                std::vector<IncomingSlot> valid;
-                cleanRows.reserve(changeSet.rows.size());
-                std::size_t skipped = 0;
                 auto& runtime = SyncRuntime::getInstance();
-                bool localOrigin = changeSet.origin == runtime.config().nodeId;
-
-                for (auto const& row : changeSet.rows) {
-                    auto parsed = parseIncomingRow(dataset.name, row);
-                    if (!parsed.has_value()) {
-                        ++skipped;
-                        runtime.recordApplySkipped();
-                        continue;
-                    }
-                    parsed->version = CellVersion{
-                        changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin, row.fence
-                    };
-                    if (!row.versions.empty())
-                        parsed->version = row.versions[0];
-                    else if (row.origin != 0 && row.hlc.wall != 0)
-                        parsed->version = CellVersion{ row.hlc.wall, row.hlc.logic, row.origin };
-                    if (parsed->version.fence == 0)
-                        parsed->version.fence = row.fence;
-                    if (row.fence != 0) {
-                        auto xuid = IdentityStore::xuidFromCanonical(row.key);
-                        if (xuid.has_value() && !runtime.acceptRemoteFence(*xuid, row.fence)) {
-                            runtime.recordFenceRejected();
-                            ++skipped;
-                            runtime.recordApplySkipped();
-                            continue;
-                        }
-                    }
-                    auto policy = runtime.tablePolicy(dataset.name, row.table);
-                    if (policy == SyncTablePolicy::LocalOnly) {
-                        if (!localOrigin)
-                            runtime.recordPolicyRejected();
-                        continue;
-                    }
-                    if (policy == SyncTablePolicy::SingleWriter
-                        && parsed->version.node != runtime.tableOwner(dataset.name)) {
-                        runtime.recordPolicyRejected();
-                        continue;
-                    }
-                    if (parsed->tomb) {
-                        RowChange clean;
-                        clean.table = parsed->tbl;
-                        clean.key = parsed->key;
-                        clean.kind = ChangeKind::Delete;
-                        cleanRows.push_back(std::move(clean));
-                    } else {
-                        RowChange clean;
-                        clean.table = parsed->tbl;
-                        clean.key = parsed->key;
-                        clean.kind = ChangeKind::Upsert;
-                        clean.cells.push_back(slotIntCell(0, parsed->tag));
-                        clean.cells.push_back(slotTextCell(1, parsed->tag <= kTagSetMember ? parsed->val : std::string{}));
-                        cleanRows.push_back(std::move(clean));
-                    }
-                    valid.push_back(std::move(*parsed));
-                }
-
-                dataset.hlc.observe(changeSet.hlc);
-                bool anyChanged = false;
                 std::set<std::string> changedTables;
-
+                std::vector<std::pair<OriginId, std::size_t>> skippedOrigins;
+                Seq maxOwnSeq = 0;
                 try {
                     SQLite::Transaction txn(*this->mDb);
                     SQLite::Statement cellStmt(
@@ -1389,71 +1366,146 @@ namespace LOICollection::data::sync {
                         " AND excluded.node>=js_cells.node)))"
                     );
 
-                    if (writeJournal) {
-                        ChangeSet filtered;
-                        filtered.origin = changeSet.origin;
-                        filtered.seq = changeSet.seq;
-                        filtered.hlc = changeSet.hlc;
-                        filtered.rows = localOrigin ? std::move(cleanRows) : changeSet.rows;
-                        if (localOrigin) {
-                            auto identity = SyncRuntime::getInstance().ensureNodeIdentity();
-                            if (!identity.has_value())
-                                return ll::forwardError(identity.error());
-                            signChangeSet(dataset.name, filtered, *identity);
-                        } else {
-                            filtered.signature = changeSet.signature;
+                    for (auto const* changeSetPtr : changeSets) {
+                        ChangeSet const& changeSet = *changeSetPtr;
+                        if (updateApplied && (changeSet.origin == 0 || changeSet.seq == 0))
+                            continue;
+                        if (changeSet.rows.empty() && !writeJournal && !updateApplied)
+                            continue;
+
+                        std::vector<RowChange> cleanRows;
+                        std::vector<IncomingSlot> valid;
+                        cleanRows.reserve(changeSet.rows.size());
+                        std::size_t skipped = 0;
+                        bool localOrigin = changeSet.origin == runtime.config().nodeId;
+
+                        for (auto const& row : changeSet.rows) {
+                            auto parsed = parseIncomingRow(dataset.name, row);
+                            if (!parsed.has_value()) {
+                                ++skipped;
+                                runtime.recordApplySkipped();
+                                continue;
+                            }
+                            parsed->version = CellVersion{
+                                changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin, row.fence
+                            };
+                            if (!row.versions.empty())
+                                parsed->version = row.versions[0];
+                            else if (row.origin != 0 && row.hlc.wall != 0)
+                                parsed->version = CellVersion{ row.hlc.wall, row.hlc.logic, row.origin };
+                            if (parsed->version.fence == 0)
+                                parsed->version.fence = row.fence;
+                            if (row.fence != 0) {
+                                auto xuid = IdentityStore::xuidFromCanonical(row.key);
+                                if (xuid.has_value() && !runtime.acceptRemoteFence(*xuid, row.fence)) {
+                                    runtime.recordFenceRejected();
+                                    ++skipped;
+                                    runtime.recordApplySkipped();
+                                    continue;
+                                }
+                            }
+                            auto policy = runtime.tablePolicy(dataset.name, row.table);
+                            if (policy == SyncTablePolicy::LocalOnly) {
+                                if (!localOrigin)
+                                    runtime.recordPolicyRejected();
+                                continue;
+                            }
+                            if (policy == SyncTablePolicy::SingleWriter
+                                && parsed->version.node != runtime.tableOwner(dataset.name)) {
+                                runtime.recordPolicyRejected();
+                                continue;
+                            }
+                            if (parsed->tomb) {
+                                RowChange clean;
+                                clean.table = parsed->tbl;
+                                clean.key = parsed->key;
+                                clean.kind = ChangeKind::Delete;
+                                cleanRows.push_back(std::move(clean));
+                            } else {
+                                RowChange clean;
+                                clean.table = parsed->tbl;
+                                clean.key = parsed->key;
+                                clean.kind = ChangeKind::Upsert;
+                                clean.cells.push_back(slotIntCell(0, parsed->tag));
+                                clean.cells.push_back(slotTextCell(
+                                    1, parsed->tag <= kTagSetMember ? parsed->val : std::string{}
+                                ));
+                                cleanRows.push_back(std::move(clean));
+                            }
+                            valid.push_back(std::move(*parsed));
                         }
-                        auto encoded = encodeChangeSet(filtered);
-                        if (!encoded.has_value())
-                            return ll::forwardError(encoded.error());
 
-                        SQLite::Statement journalStmt(
-                            *this->mDb,
-                            "INSERT OR REPLACE INTO js_journal(ds,origin,seq,hlc_wall,hlc_logic,payload)"
-                            " VALUES(?,?,?,?,?,?)"
-                        );
-                        journalStmt.bind(1, dataset.name);
-                        journalStmt.bind(2, static_cast<long long>(changeSet.origin));
-                        journalStmt.bind(3, static_cast<long long>(changeSet.seq));
-                        journalStmt.bind(4, static_cast<long long>(changeSet.hlc.wall));
-                        journalStmt.bind(5, static_cast<long long>(changeSet.hlc.logic));
-                        journalStmt.bind(6, encoded->data(), static_cast<int>(encoded->size()));
-                        journalStmt.exec();
-                    }
+                        dataset.hlc.observe(changeSet.hlc);
 
-                    for (auto const& slot : valid) {
-                        cellStmt.reset();
-                        cellStmt.clearBindings();
-                        cellStmt.bind(1, dataset.name);
-                        cellStmt.bind(2, slot.tbl);
-                        cellStmt.bind(3, slot.key);
-                        cellStmt.bind(4, slot.tomb ? 1 : 0);
-                        cellStmt.bind(5, slot.tag);
-                        cellStmt.bind(6, slot.val);
-                        cellStmt.bind(7, static_cast<long long>(slot.version.wall));
-                        cellStmt.bind(8, static_cast<long long>(slot.version.logic));
-                        cellStmt.bind(9, static_cast<long long>(slot.version.node));
-                        cellStmt.bind(10, static_cast<long long>(slot.version.fence));
-                        int affected = cellStmt.exec();
-                        if (affected > 0) {
-                            anyChanged = true;
-                            changedTables.insert(slot.tbl);
-                            runtime.recordApplyRows();
-                        } else {
-                            runtime.recordApplySkipped();
+                        if (writeJournal) {
+                            ChangeSet filtered;
+                            filtered.origin = changeSet.origin;
+                            filtered.seq = changeSet.seq;
+                            filtered.hlc = changeSet.hlc;
+                            filtered.rows = localOrigin ? std::move(cleanRows) : changeSet.rows;
+                            if (localOrigin) {
+                                auto identity = SyncRuntime::getInstance().ensureNodeIdentity();
+                                if (!identity.has_value())
+                                    return ll::forwardError(identity.error());
+                                signChangeSet(dataset.name, filtered, *identity);
+                            } else {
+                                filtered.signature = changeSet.signature;
+                            }
+                            auto encoded = encodeChangeSet(filtered);
+                            if (!encoded.has_value())
+                                return ll::forwardError(encoded.error());
+
+                            SQLite::Statement journalStmt(
+                                *this->mDb,
+                                "INSERT OR REPLACE INTO js_journal(ds,origin,seq,hlc_wall,hlc_logic,payload)"
+                                " VALUES(?,?,?,?,?,?)"
+                            );
+                            journalStmt.bind(1, dataset.name);
+                            journalStmt.bind(2, static_cast<long long>(changeSet.origin));
+                            journalStmt.bind(3, static_cast<long long>(changeSet.seq));
+                            journalStmt.bind(4, static_cast<long long>(changeSet.hlc.wall));
+                            journalStmt.bind(5, static_cast<long long>(changeSet.hlc.logic));
+                            journalStmt.bind(6, encoded->data(), static_cast<int>(encoded->size()));
+                            journalStmt.exec();
                         }
-                    }
 
-                    if (updateApplied) {
-                        SQLite::Statement appliedStmt(
-                            *this->mDb,
-                            "INSERT INTO js_applied(ds,origin,seq) VALUES(?,?,?)"
-                            " ON CONFLICT(ds,origin) DO UPDATE SET seq=MAX(seq,excluded.seq)"
-                        );
-                        appliedStmt.bind(1, dataset.name);
-                        appliedStmt.bind(2, static_cast<long long>(changeSet.origin));
-                        appliedStmt.bind(3, static_cast<long long>(changeSet.seq));
-                        appliedStmt.exec();
+                        for (auto const& slot : valid) {
+                            cellStmt.reset();
+                            cellStmt.clearBindings();
+                            cellStmt.bind(1, dataset.name);
+                            cellStmt.bind(2, slot.tbl);
+                            cellStmt.bind(3, slot.key);
+                            cellStmt.bind(4, slot.tomb ? 1 : 0);
+                            cellStmt.bind(5, slot.tag);
+                            cellStmt.bind(6, slot.val);
+                            cellStmt.bind(7, static_cast<long long>(slot.version.wall));
+                            cellStmt.bind(8, static_cast<long long>(slot.version.logic));
+                            cellStmt.bind(9, static_cast<long long>(slot.version.node));
+                            cellStmt.bind(10, static_cast<long long>(slot.version.fence));
+                            int affected = cellStmt.exec();
+                            if (affected > 0) {
+                                changedTables.insert(slot.tbl);
+                                runtime.recordApplyRows();
+                            } else {
+                                runtime.recordApplySkipped();
+                            }
+                        }
+
+                        if (updateApplied) {
+                            SQLite::Statement appliedStmt(
+                                *this->mDb,
+                                "INSERT INTO js_applied(ds,origin,seq) VALUES(?,?,?)"
+                                " ON CONFLICT(ds,origin) DO UPDATE SET seq=MAX(seq,excluded.seq)"
+                            );
+                            appliedStmt.bind(1, dataset.name);
+                            appliedStmt.bind(2, static_cast<long long>(changeSet.origin));
+                            appliedStmt.bind(3, static_cast<long long>(changeSet.seq));
+                            appliedStmt.exec();
+                            if (changeSet.origin == this->mNodeId)
+                                maxOwnSeq = std::max(maxOwnSeq, changeSet.seq);
+                        }
+                        if (skipped > 0)
+                            skippedOrigins.emplace_back(changeSet.origin, skipped);
                     }
 
                     this->writeStateStmtLocked(dataset.name, "hlc", hlcText(dataset.hlc.last()));
@@ -1465,19 +1517,37 @@ namespace LOICollection::data::sync {
                 for (auto const& tbl : changedTables)
                     this->projectTableLocked(dataset, tbl);
 
-                if (updateApplied && changeSet.origin == this->mNodeId) {
+                if (maxOwnSeq > 0) {
                     std::lock_guard stateLock(dataset.mutex);
-                    dataset.lastSeq = std::max(dataset.lastSeq, changeSet.seq);
+                    dataset.lastSeq = std::max(dataset.lastSeq, maxOwnSeq);
                 }
-                if (skipped > 0) {
+                for (auto const& [origin, skipped] : skippedOrigins) {
                     SyncRuntime::getInstance().logWarn(
                         "DatabaseSync json dataset '" + dataset.name + "' skipped "
                         + std::to_string(skipped) + " invalid rows from origin "
-                        + std::to_string(changeSet.origin)
+                        + std::to_string(origin)
                     );
                 }
-                (void)anyChanged;
                 return {};
+            }
+
+            ll::Expected<void> applyBatch(
+                DatasetState& dataset, ChangeSet const& changeSet,
+                bool writeJournal, bool updateApplied
+            ) {
+                std::vector<ChangeSet const*> changeSets{ &changeSet };
+                return this->applyBatchRange(dataset, changeSets, writeJournal, updateApplied);
+            }
+
+            ll::Expected<void> applyBatchMany(
+                DatasetState& dataset, std::vector<ChangeSet> const& changes,
+                bool writeJournal, bool updateApplied
+            ) {
+                std::vector<ChangeSet const*> changeSets;
+                changeSets.reserve(changes.size());
+                for (auto const& changeSet : changes)
+                    changeSets.push_back(&changeSet);
+                return this->applyBatchRange(dataset, changeSets, writeJournal, updateApplied);
             }
 
             ll::Expected<OriginDigest> originDigest(DatasetState& dataset, OriginId origin) {
@@ -2604,6 +2674,14 @@ namespace LOICollection::data::sync {
         return this->mEngine->journalExtents(dataset);
     }
 
+    ll::Expected<std::optional<JournalExtent>> JsonSyncSource::journalExtentFor(
+        DatasetState& dataset, OriginId origin
+    ) {
+        if (!this->mEngine)
+            return ll::makeStringError("json sync archive is not initialized");
+        return this->mEngine->journalExtentFor(dataset, origin);
+    }
+
     ll::Expected<Seq> JsonSyncSource::journalCountCutoff(
         DatasetState& dataset, OriginId origin, std::size_t keep
     ) {
@@ -2635,6 +2713,15 @@ namespace LOICollection::data::sync {
         if (!this->mEngine)
             return ll::makeStringError("json sync engine is not open");
         return this->mEngine->applyBatch(dataset, changeSet, writeJournal, updateApplied);
+    }
+
+    ll::Expected<void> JsonSyncSource::applyBatchMany(
+        DatasetState& dataset, std::vector<ChangeSet> const& changeSets,
+        bool writeJournal, bool updateApplied
+    ) {
+        if (!this->mEngine)
+            return ll::makeStringError("json sync engine is not open");
+        return this->mEngine->applyBatchMany(dataset, changeSets, writeJournal, updateApplied);
     }
 
     ll::Expected<void> JsonSyncSource::installSnapshot(

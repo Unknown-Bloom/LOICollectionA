@@ -179,7 +179,9 @@ namespace LOICollection::data::sync {
         }
 
         ll::Expected<BatchHeader> headerFrom(
-            std::string_view dataset, OriginId origin, std::vector<ChangeSet> const& changeSets
+            std::string_view dataset, OriginId origin, std::vector<ChangeSet> const& changeSets,
+            std::vector<std::string>* encodedOut = nullptr,
+            std::vector<std::array<std::uint8_t, 32>>* hashesOut = nullptr
         ) {
             if (changeSets.empty())
                 return ll::makeStringError("cannot build empty batch");
@@ -205,8 +207,12 @@ namespace LOICollection::data::sync {
                     return ll::forwardError(encoded.error());
                 header.payloadBytes += encoded->size();
                 hashes.push_back(batchLeafHash(*encoded));
+                if (encodedOut)
+                    encodedOut->push_back(std::move(*encoded));
             }
             header.root = batchMerkleRoot(hashes);
+            if (hashesOut)
+                *hashesOut = std::move(hashes);
             return header;
         }
     }
@@ -347,20 +353,39 @@ namespace LOICollection::data::sync {
         std::string_view dataset, OriginId origin, std::vector<ChangeSet> const& changeSets,
         NodeIdentity const& identity
     ) {
-        auto header = headerFrom(dataset, origin, changeSets);
+        std::vector<std::array<std::uint8_t, 32>> hashes;
+        auto header = headerFrom(dataset, origin, changeSets, nullptr, &hashes);
         if (!header.has_value())
             return ll::forwardError(header.error());
         signBatchHeader(*header, identity);
         BatchRecord record;
         record.header = *header;
-        record.leafHashes.reserve(changeSets.size());
-        for (auto const& changeSet : changeSets) {
-            auto encoded = encodeSanitized(changeSet);
-            if (!encoded.has_value())
-                return ll::forwardError(encoded.error());
-            record.leafHashes.push_back(batchLeafHash(*encoded));
-        }
+        record.leafHashes = std::move(hashes);
         return record;
+    }
+
+    ll::Expected<BatchEnvelope> buildFullEnvelope(
+        std::string_view dataset, OriginId origin, std::vector<ChangeSet> const& changeSets,
+        NodeIdentity const& identity, BatchRecord* record
+    ) {
+        std::vector<std::string> encoded;
+        encoded.reserve(changeSets.size());
+        std::vector<std::array<std::uint8_t, 32>> hashes;
+        auto header = headerFrom(dataset, origin, changeSets, &encoded, &hashes);
+        if (!header.has_value())
+            return ll::forwardError(header.error());
+        signBatchHeader(*header, identity);
+        if (record) {
+            record->header = *header;
+            record->leafHashes = std::move(hashes);
+        }
+        BatchEnvelope envelope;
+        envelope.header = *header;
+        envelope.partial = false;
+        envelope.leaves.reserve(encoded.size());
+        for (std::size_t i = 0; i < encoded.size(); ++i)
+            envelope.leaves.push_back(BatchLeaf{ static_cast<std::uint16_t>(i), std::move(encoded[i]), {} });
+        return envelope;
     }
 
     ll::Expected<BatchEnvelope> makeFullEnvelope(
@@ -416,7 +441,8 @@ namespace LOICollection::data::sync {
 
     ll::Expected<bool> verifyBatchEnvelope(
         BatchEnvelope const& envelope, std::string_view expectedDataset,
-        std::array<std::uint8_t, 32> const& publicKey, std::size_t maxPayloadBytes
+        std::array<std::uint8_t, 32> const& publicKey, std::size_t maxPayloadBytes,
+        std::vector<ChangeSet>* decoded, BatchRecord* record
     ) {
         auto const& header = envelope.header;
         if (!expectedDataset.empty() && header.dataset != expectedDataset)
@@ -438,6 +464,8 @@ namespace LOICollection::data::sync {
                 return false;
             hashes.resize(header.leafCount);
         }
+        if (decoded)
+            decoded->clear();
         std::uint64_t payloadBytes = 0;
         bool firstLeaf = true;
         std::size_t previousIndex = 0;
@@ -463,6 +491,8 @@ namespace LOICollection::data::sync {
             } else {
                 hashes[leaf.index] = hash;
             }
+            if (decoded)
+                decoded->push_back(std::move(*changeSet));
         }
         if (envelope.partial ? payloadBytes > header.payloadBytes : payloadBytes != header.payloadBytes)
             return false;
@@ -473,6 +503,10 @@ namespace LOICollection::data::sync {
                     std::string_view(reinterpret_cast<char const*>(header.root.data()), header.root.size())
                 ))
                 return false;
+            if (record) {
+                record->header = header;
+                record->leafHashes = std::move(hashes);
+            }
         }
         return true;
     }

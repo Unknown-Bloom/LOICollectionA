@@ -880,6 +880,14 @@ namespace LOICollection::data::sync {
         return journal::journalExtents(*dataset.store);
     }
 
+    ll::Expected<std::optional<JournalExtent>> SqliteSyncSource::journalExtentFor(
+        DatasetState& dataset, OriginId origin
+    ) {
+        if (!dataset.store)
+            return ll::makeStringError("sync dataset store is missing");
+        return journal::journalExtentFor(*dataset.store, origin);
+    }
+
     ll::Expected<Seq> SqliteSyncSource::journalCountCutoff(
         DatasetState& dataset, OriginId origin, std::size_t keep
     ) {
@@ -948,6 +956,13 @@ namespace LOICollection::data::sync {
         bool writeJournal, bool updateApplied
     ) {
         return source::applyChangeSet(dataset, changeSet, writeJournal, updateApplied);
+    }
+
+    ll::Expected<void> SqliteSyncSource::applyBatchMany(
+        DatasetState& dataset, std::vector<ChangeSet> const& changeSets,
+        bool writeJournal, bool updateApplied
+    ) {
+        return source::applyChangeSets(dataset, changeSets, writeJournal, updateApplied);
     }
 
     ll::Expected<OriginDigest> SqliteSyncSource::originDigest(DatasetState& dataset, OriginId origin) {
@@ -1321,41 +1336,44 @@ namespace LOICollection::data::sync {
             return {};
         }
 
-        ll::Expected<void> applyChangeSet(
-            DatasetState& dataset, ChangeSet const& changeSet, bool writeJournal, bool updateApplied
-        ) {
-            if (!dataset.store)
-                return ll::makeStringError("sync dataset store is missing");
-
-            if (changeSet.rows.empty() && !writeJournal && !updateApplied)
-                return {};
-
-            std::vector<std::string> tableNames;
-            for (auto const& row : changeSet.rows)
-                if (std::find(tableNames.begin(), tableNames.end(), row.table) == tableNames.end())
-                    tableNames.push_back(row.table);
-
+        struct PreparedTables {
             std::vector<std::pair<std::string, TableEntry>> tables;
-            tables.reserve(tableNames.size());
-            for (auto const& table : tableNames) {
+            std::unordered_map<std::string_view, TableEntry const*> index;
+        };
+
+        ll::Expected<PreparedTables> prepareTables(
+            DatasetState& dataset, std::vector<ChangeSet const*> const& changeSets
+        ) {
+            PreparedTables prepared;
+            std::vector<std::string> names;
+            for (auto const* changeSet : changeSets) {
+                for (auto const& row : changeSet->rows) {
+                    if (std::find(names.begin(), names.end(), row.table) == names.end())
+                        names.push_back(row.table);
+                }
+            }
+            prepared.tables.reserve(names.size());
+            for (auto const& table : names) {
                 auto entry = ensureTable(dataset, table);
                 if (!entry.has_value())
                     return ll::forwardError(entry.error());
-                tables.emplace_back(table, std::move(*entry));
+                prepared.tables.emplace_back(table, std::move(*entry));
             }
+            prepared.index.reserve(prepared.tables.size());
+            for (auto const& [name, entry] : prepared.tables)
+                prepared.index.emplace(name, &entry);
+            return prepared;
+        }
 
-            std::unordered_map<std::string_view, TableEntry const*> tableIndex;
-            tableIndex.reserve(tables.size());
-            for (auto const& [name, entry] : tables)
-                tableIndex.emplace(name, &entry);
+        ll::Expected<bool> applyChangeSetInBatch(
+            DatasetState& dataset, WriteBatch& batch, SQLiteConnection& conn,
+            ChangeSet const& changeSet, bool writeJournal, bool updateApplied,
+            std::unordered_map<std::string_view, TableEntry const*> const& tableIndex,
+            std::optional<Hlc> const& retention
+        ) {
+            if (changeSet.rows.empty() && !writeJournal && !updateApplied)
+                return false;
 
-            ApplyGuard guard;
-            auto retention = detail::retentionHlcOf(dataset);
-            auto batch = WriteBatch::begin(*dataset.store);
-            if (!batch.has_value())
-                return ll::forwardError(batch.error());
-
-            auto& conn = (*batch)->connection();
             std::unordered_map<std::string, std::vector<std::string>> keysByTable;
             std::unordered_map<std::string, std::unordered_set<std::string>> seenByTable;
             for (auto const& row : changeSet.rows) {
@@ -1364,10 +1382,7 @@ namespace LOICollection::data::sync {
                     keysByTable[row.table].push_back(row.key);
             }
             std::unordered_map<std::string, journal::CellVersionMap> versionsByTable;
-            for (auto const& table : tableNames) {
-                std::vector<std::string> emptyKeys;
-                auto keyIt = keysByTable.find(table);
-                auto const& keys = keyIt == keysByTable.end() ? emptyKeys : keyIt->second;
+            for (auto const& [table, keys] : keysByTable) {
                 auto loaded = journal::readCellVersionsBatch(conn, table, keys);
                 if (!loaded.has_value())
                     return ll::forwardError(loaded.error());
@@ -1417,8 +1432,8 @@ namespace LOICollection::data::sync {
 
                 auto& versions = versionsByTable[row.table];
                 ll::Expected<bool> applied = entry->timeFold
-                    ? applyTimeFoldRow(**batch, conn, dataset, *entry, row, incoming, retention, versions)
-                    : applyNormalRow(**batch, conn, dataset, *entry, row, incoming, retention, versions);
+                    ? applyTimeFoldRow(batch, conn, dataset, *entry, row, incoming, retention, versions)
+                    : applyNormalRow(batch, conn, dataset, *entry, row, incoming, retention, versions);
                 if (!applied.has_value())
                     return ll::forwardError(applied.error());
                 if (applied.value()) {
@@ -1434,6 +1449,35 @@ namespace LOICollection::data::sync {
                 if (!applied.has_value())
                     return ll::forwardError(applied.error());
             }
+            return changed;
+        }
+
+        ll::Expected<void> applyChangeSet(
+            DatasetState& dataset, ChangeSet const& changeSet, bool writeJournal, bool updateApplied
+        ) {
+            if (!dataset.store)
+                return ll::makeStringError("sync dataset store is missing");
+            if (changeSet.rows.empty() && !writeJournal && !updateApplied)
+                return {};
+
+            std::vector<ChangeSet const*> list{ &changeSet };
+            auto prepared = prepareTables(dataset, list);
+            if (!prepared.has_value())
+                return ll::forwardError(prepared.error());
+
+            ApplyGuard guard;
+            auto retention = detail::retentionHlcOf(dataset);
+            auto batch = WriteBatch::begin(*dataset.store);
+            if (!batch.has_value())
+                return ll::forwardError(batch.error());
+            auto& conn = (*batch)->connection();
+
+            auto applied = applyChangeSetInBatch(
+                dataset, **batch, conn, changeSet, writeJournal, updateApplied,
+                prepared->index, retention
+            );
+            if (!applied.has_value())
+                return ll::forwardError(applied.error());
 
             auto committed = (*batch)->commit();
             if (!committed.has_value())
@@ -1441,10 +1485,60 @@ namespace LOICollection::data::sync {
 
             if (!changeSet.rows.empty()) {
                 SyncRuntime::getInstance().observeHlc(dataset.name, changeSet.hlc);
-                if (changed)
+                if (applied.value())
                     bumpTypedTableRevision();
             }
+            return {};
+        }
 
+        ll::Expected<void> applyChangeSets(
+            DatasetState& dataset, std::vector<ChangeSet> const& changeSets,
+            bool writeJournal, bool updateApplied
+        ) {
+            if (!dataset.store)
+                return ll::makeStringError("sync dataset store is missing");
+
+            std::vector<ChangeSet const*> list;
+            list.reserve(changeSets.size());
+            for (auto const& changeSet : changeSets)
+                if (!changeSet.rows.empty() || writeJournal || updateApplied)
+                    list.push_back(&changeSet);
+            if (list.empty())
+                return {};
+            if (list.size() == 1)
+                return applyChangeSet(dataset, *list.front(), writeJournal, updateApplied);
+
+            auto prepared = prepareTables(dataset, list);
+            if (!prepared.has_value())
+                return ll::forwardError(prepared.error());
+
+            ApplyGuard guard;
+            auto retention = detail::retentionHlcOf(dataset);
+            auto batch = WriteBatch::begin(*dataset.store);
+            if (!batch.has_value())
+                return ll::forwardError(batch.error());
+            auto& conn = (*batch)->connection();
+
+            bool changed = false;
+            for (auto const* changeSet : list) {
+                auto applied = applyChangeSetInBatch(
+                    dataset, **batch, conn, *changeSet, writeJournal, updateApplied,
+                    prepared->index, retention
+                );
+                if (!applied.has_value())
+                    return ll::forwardError(applied.error());
+                changed = changed || applied.value();
+            }
+
+            auto committed = (*batch)->commit();
+            if (!committed.has_value())
+                return ll::forwardError(committed.error());
+
+            for (auto const* changeSet : list)
+                if (!changeSet->rows.empty())
+                    SyncRuntime::getInstance().observeHlc(dataset.name, changeSet->hlc);
+            if (changed)
+                bumpTypedTableRevision();
             return {};
         }
 

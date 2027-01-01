@@ -62,6 +62,9 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_NDAPI ll::Expected<std::vector<JournalExtent>> journalExtents(
             DatasetState& dataset
         ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<std::optional<JournalExtent>> journalExtentFor(
+            DatasetState& dataset, OriginId origin
+        ) override;
         LOICOLLECTION_A_NDAPI ll::Expected<Seq> journalCountCutoff(
             DatasetState& dataset, OriginId origin, std::size_t keep
         ) override;
@@ -73,6 +76,10 @@ namespace LOICollection::data::sync {
         ) override;
         LOICOLLECTION_A_NDAPI ll::Expected<void> applyBatch(
             DatasetState& dataset, ChangeSet const& changeSet,
+            bool writeJournal, bool updateApplied
+        ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<void> applyBatchMany(
+            DatasetState& dataset, std::vector<ChangeSet> const& changeSets,
             bool writeJournal, bool updateApplied
         ) override;
         LOICOLLECTION_A_NDAPI ll::Expected<void> installSnapshot(

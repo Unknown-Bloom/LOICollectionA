@@ -1,4 +1,5 @@
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -46,6 +47,18 @@ namespace LOICollection::data::sync {
 
     ll::Expected<std::vector<JournalExtent>> ISyncSource::journalExtents(DatasetState&) {
         return source_detail_ns::unsupported();
+    }
+
+    ll::Expected<std::optional<JournalExtent>> ISyncSource::journalExtentFor(
+        DatasetState& dataset, OriginId origin
+    ) {
+        auto extents = this->journalExtents(dataset);
+        if (!extents.has_value())
+            return ll::forwardError(extents.error());
+        for (auto const& extent : *extents)
+            if (extent.origin == origin)
+                return std::optional<JournalExtent>{ extent };
+        return std::optional<JournalExtent>{};
     }
 
     ll::Expected<Seq> ISyncSource::journalCountCutoff(DatasetState&, OriginId, std::size_t) {
