@@ -97,6 +97,7 @@
 
 - 节点落后太多、所需区间已被裁剪时，会向对端发送 `SnapshotRequest`，对端以 `SnapshotBegin → SnapshotChunk → SnapshotEnd` 分块发送各表的当前行集；快照行同样按单元格 LWW 合并，应用幂等。
 - **快照会话状态机**：接收方仅在已主动发出 `SnapshotRequest` 后接受 `SnapshotBegin`，并用随机令牌绑定本次会话；后续 `SnapshotChunk` 与 `SnapshotEnd` 必须携带同一令牌且处于接收态，未请求、令牌不符或重复结束的快照帧一律拒收并限频告警。快照块内 `ChangeSet.origin` 必须等于提供快照的对端，行级 origin、`CellVersion.node` 必须在 `Nodes` 白名单内且 HLC 不得超前于本地窗口；`SnapshotEnd` 的 `applied` 先按白名单（成员且非本机、非 0）过滤，再于会话结束时原子写入水位。会话 30 秒无进展自动失效，允许重新请求。
+- **快照块签名**：每个 `SnapshotChunk` 的 `ChangeSet` 由快照提供方按其节点身份私钥签名（域分离载荷含数据集名、`origin`、HLC 与全部行），接收方用 `conn->nodeId` 的钉住公钥逐块验签；未签名、签名不符或公钥未钉住的块整块拒收并限频告警。该签名证明快照块确由该对端签发且内容未被篡改；被请求的快照源仍被视为该数据集的快照权威，因此仅应向可信上游节点发起快照请求。
 - 主服周期性计算日志裁剪水位：对每个 `origin` 取本地与所有已知节点已应用序号的最小值，裁剪该水位以下的日志，并受 `Journal.RetentionHours` / `Journal.MaxEntries` 约束。
 - 裁剪只发生在主服且要求所有节点均已上报已应用向量；未知节点不会导致日志被误删。
 
@@ -285,6 +286,8 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 - `TreeUpdate` 只接受 Leader 自身发出（`leaderId == nodeId == conn->nodeId`），且边集必须全部落在 `Nodes` 白名单内、无自环、无重复节点、能回溯到 Leader（无环）；非法树不会改写本机的父节点与子节点。
 - 单条控制消息的 term 相对本机跃迁上限为 4（`kMaxTermJump`），超过即拒收，避免恶意节点用超大 term 反复打断合法主服。
 - `LeaseRequest` 的 `origin` 必须等于连接身份；快照与增量处理中任何依赖 `origin` 的判断都只认 `Nodes` 白名单内的节点。
+- **选举凭证**：`VoteResponse` 的赞成票附带投票者对 `(term, candidate)` 的 Ed25519 签名；候选人集齐法定人数签名后，在 `Heartbeat` / `TreeUpdate` 中附带这些 `VoteProof`。接收方逐票校验投票者在 `Nodes` 白名单内、公钥已钉住、签名绑定当前 `term` 与 `leaderId`，并确认去重后的票数达到法定人数，否则拒收该控制消息并限频告警；仅持单个合法身份的节点无法跳过投票自封 Leader，也无法伪造合法树更新。
+- **健康主服保护**：节点记录最近一次合法 Leader 心跳或树更新的时间（`lastLeaderContact`，自身为主服同样视为活跃）。主服活跃期间收到的 `VoteRequest` 直接拒绝且不提升本地 term；`VoteResponse` 仅在与当前 term 相等时参与计票，较高 term 的响应不再触发退位。伪造高 term 的投票消息无法再把健康主服拉下台。
 
 ## 8. 运维与排查
 

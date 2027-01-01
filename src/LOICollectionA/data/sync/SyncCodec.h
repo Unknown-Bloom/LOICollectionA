@@ -23,6 +23,14 @@ namespace LOICollection::data::sync {
     LOICOLLECTION_A_NDAPI bool verifyChangeSetSignature(
         std::string_view dataset, ChangeSet const& changeSet, std::array<std::uint8_t, 32> const& publicKey
     );
+    LOICOLLECTION_A_NDAPI std::string encodeVoteSigningPayload(std::uint64_t term, NodeId candidate);
+    LOICOLLECTION_A_NDAPI std::array<std::uint8_t, 64> signVote(
+        std::uint64_t term, NodeId candidate, NodeIdentity const& identity
+    );
+    LOICOLLECTION_A_NDAPI bool verifyVote(
+        std::uint64_t term, NodeId candidate, std::array<std::uint8_t, 64> const& signature,
+        std::array<std::uint8_t, 32> const& publicKey
+    );
 
     LOICOLLECTION_A_NDAPI ll::Expected<std::string> encodeTableSchema(TableSchema const& schema);
     LOICOLLECTION_A_NDAPI ll::Expected<TableSchema> decodeTableSchema(std::string_view data);

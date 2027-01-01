@@ -266,11 +266,14 @@ namespace LOICollection::data::sync {
         int64_t electionDeadline = 0;
         int64_t lastHeartbeat = 0;
         int64_t lastTreeBroadcast = 0;
+        int64_t lastLeaderContact = 0;
         int64_t lastTrim = 0;
         int64_t lastDataTick = 0;
         int64_t probeAt = 0;
         bool probeLogged = false;
         std::unordered_set<NodeId> votes;
+        std::unordered_map<NodeId, std::array<std::uint8_t, 64>> voteProofs;
+        std::vector<VoteProof> leaderProofs;
         std::unordered_map<OriginId, std::uint64_t> leaseEpoch;
 
         std::mutex applyMutex;
@@ -1150,6 +1153,7 @@ namespace LOICollection::data::sync {
             message.epoch = this->epoch;
             message.nodeId = this->config.nodeId;
             message.leaderId = this->config.nodeId;
+            message.proofs = this->leaderProofs;
             return message;
         }
 
@@ -1160,6 +1164,7 @@ namespace LOICollection::data::sync {
             message.nodeId = this->config.nodeId;
             message.leaderId = this->config.nodeId;
             message.tree = this->tree;
+            message.proofs = this->leaderProofs;
             return message;
         }
 
@@ -1268,9 +1273,15 @@ namespace LOICollection::data::sync {
             this->leaderId = this->config.nodeId;
             this->epoch = std::max<std::uint64_t>(this->epoch + 1, this->term);
             this->votedFor = this->config.nodeId;
+            this->voteProofs[this->config.nodeId] = signVote(this->term, this->config.nodeId, this->identity);
+            this->leaderProofs.clear();
+            for (auto const& [voter, signature] : this->voteProofs)
+                if (this->votes.contains(voter))
+                    this->leaderProofs.push_back(VoteProof{ voter, signature });
             this->buildTreeLocked();
             this->lastHeartbeat = steadyMs();
             this->lastTreeBroadcast = this->lastHeartbeat;
+            this->lastLeaderContact = this->lastHeartbeat;
             this->runtime.logInfo(
                 "DatabaseSync node " + std::to_string(this->config.nodeId)
                 + " became leader at term " + std::to_string(this->term)
@@ -1285,6 +1296,8 @@ namespace LOICollection::data::sync {
             this->isLeader = false;
             this->leaderId = 0;
             this->votes.clear();
+            this->voteProofs.clear();
+            this->leaderProofs.clear();
             this->electionDeadline = this->nextElectionDeadline();
         }
 
@@ -1378,8 +1391,20 @@ namespace LOICollection::data::sync {
             std::uint64_t ourSeq = this->localMaxSeq();
             SyncMessage response;
             response.nodeId = this->config.nodeId;
+            bool granted = false;
             {
                 std::lock_guard lock(this->controlMutex);
+                auto now = steadyMs();
+                auto protectedWindow = static_cast<int64_t>(this->config.election.electionTimeoutMinMs);
+                if (this->isLeader || (this->lastLeaderContact != 0
+                        && now - this->lastLeaderContact < protectedWindow)) {
+                    this->warnThrottled(
+                        "vote-active-leader:" + std::to_string(conn->nodeId),
+                        "DatabaseSync rejected vote request while leader is active from node "
+                        + std::to_string(conn->nodeId)
+                    );
+                    return;
+                }
                 if (message.term > this->term && message.term - this->term > kMaxTermJump) {
                     this->warnThrottled(
                         "vote-term:" + std::to_string(conn->nodeId),
@@ -1394,6 +1419,8 @@ namespace LOICollection::data::sync {
                     this->leaderId = 0;
                     this->votedFor = 0;
                     this->votes.clear();
+                    this->voteProofs.clear();
+                    this->leaderProofs.clear();
                     this->electionDeadline = this->nextElectionDeadline();
                 }
                 response.term = this->term;
@@ -1403,10 +1430,15 @@ namespace LOICollection::data::sync {
                         this->votedFor = message.nodeId;
                         this->electionDeadline = this->nextElectionDeadline();
                         response.flag = true;
+                        granted = true;
                     }
                 }
                 response.leaderId = this->leaderId;
             }
+            if (granted)
+                response.proofs.push_back(VoteProof{
+                    this->config.nodeId, signVote(response.term, message.nodeId, this->identity)
+                });
             response.valueA = ourSeq;
             this->sendMessage(conn, MessageType::VoteResponse, response);
         }
@@ -1420,23 +1452,44 @@ namespace LOICollection::data::sync {
                 );
                 return;
             }
+            std::array<std::uint8_t, 64> voteSignature{};
+            bool hasProof = false;
+            for (auto const& proof : message.proofs) {
+                if (proof.voter != conn->nodeId)
+                    continue;
+                auto publicKey = this->publicKeyFor(proof.voter);
+                if (!publicKey.has_value())
+                    continue;
+                if (!verifyVote(message.term, this->config.nodeId, proof.signature, *publicKey))
+                    continue;
+                voteSignature = proof.signature;
+                hasProof = true;
+                break;
+            }
+            if (message.flag && !hasProof) {
+                this->warnThrottled(
+                    "vote-resp-proof:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected vote response without valid signed proof from node "
+                    + std::to_string(conn->nodeId)
+                );
+                return;
+            }
             std::vector<Task> tasks;
             {
                 std::lock_guard lock(this->controlMutex);
-                if (message.term > this->term && message.term - this->term > kMaxTermJump) {
+                if (message.term != this->term) {
                     this->warnThrottled(
                         "vote-resp-term:" + std::to_string(conn->nodeId),
-                        "DatabaseSync rejected vote response with excessive term jump from node "
+                        "DatabaseSync ignored vote response with mismatched term from node "
                         + std::to_string(conn->nodeId)
                     );
                     return;
                 }
-                if (message.term > this->term) {
-                    this->stepDownLocked(message.term);
-                } else if (!this->isLeader && message.term == this->term && message.flag
-                           && this->config.findNode(conn->nodeId) != nullptr
-                           && conn->nodeId != this->config.nodeId) {
+                if (!this->isLeader && message.flag
+                    && this->config.findNode(conn->nodeId) != nullptr
+                    && conn->nodeId != this->config.nodeId) {
                     this->votes.insert(conn->nodeId);
+                    this->voteProofs[conn->nodeId] = voteSignature;
                     if (this->config.quorum(this->votes.size())) {
                         this->becomeLeaderLocked();
                         tasks.push_back(Task{ nullptr, MessageType::TreeUpdate, this->treeMessageLocked() });
@@ -1472,6 +1525,14 @@ namespace LOICollection::data::sync {
                     );
                     return;
                 }
+                if (!this->validLeaderProofsLocked(message)) {
+                    this->warnThrottled(
+                        "heartbeat-proof:" + std::to_string(conn->nodeId),
+                        "DatabaseSync rejected heartbeat without valid quorum proof from node "
+                        + std::to_string(conn->nodeId)
+                    );
+                    return;
+                }
                 if (this->isLeader && message.term <= this->term)
                     return;
                 previousLeader = this->leaderId;
@@ -1482,6 +1543,7 @@ namespace LOICollection::data::sync {
                 this->isLeader = false;
                 this->leaderId = message.leaderId;
                 this->epoch = message.epoch;
+                this->lastLeaderContact = steadyMs();
                 this->electionDeadline = this->nextElectionDeadline();
                 seenTerm = this->term;
                 ack.term = this->term;
@@ -1519,6 +1581,26 @@ namespace LOICollection::data::sync {
             return true;
         }
 
+        bool validLeaderProofsLocked(SyncMessage const& message) const {
+            std::unordered_set<NodeId> seen;
+            for (auto const& proof : message.proofs) {
+                if (proof.voter == 0 || !this->isAllowedNode(proof.voter))
+                    continue;
+                if (!seen.insert(proof.voter).second)
+                    continue;
+                auto publicKey = proof.voter == this->config.nodeId
+                    ? std::optional<std::array<std::uint8_t, 32>>(this->identity.publicKey)
+                    : this->publicKeyFor(proof.voter);
+                if (!publicKey.has_value())
+                    continue;
+                if (!verifyVote(message.term, message.leaderId, proof.signature, *publicKey))
+                    continue;
+                if (this->config.quorum(seen.size()))
+                    return true;
+            }
+            return false;
+        }
+
         void handleTreeUpdate(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
             if (message.leaderId != message.nodeId || message.leaderId != conn->nodeId) {
                 this->warnThrottled(
@@ -1547,6 +1629,14 @@ namespace LOICollection::data::sync {
                 );
                 return;
             }
+            if (!this->validLeaderProofsLocked(message)) {
+                this->warnThrottled(
+                    "tree-proof:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected tree update without valid quorum proof from node "
+                    + std::to_string(conn->nodeId)
+                );
+                return;
+            }
             NodeId previousLeader = this->leaderId;
             if (message.term > this->term) {
                 this->term = message.term;
@@ -1555,6 +1645,7 @@ namespace LOICollection::data::sync {
             this->leaderId = message.leaderId;
             this->epoch = message.epoch;
             this->isLeader = message.leaderId == this->config.nodeId;
+            this->lastLeaderContact = steadyMs();
             this->tree = message.tree;
 
             std::unordered_map<NodeId, NodeId> parents;
@@ -1945,6 +2036,7 @@ namespace LOICollection::data::sync {
                     chunk.rows.push_back(std::move((*rows)[offset]));
                     ++offset;
                 }
+                signChangeSet(dataset->name, chunk, this->identity);
 
                 SyncMessage chunkMessage;
                 chunkMessage.dataset = dataset->name;
@@ -2059,6 +2151,25 @@ namespace LOICollection::data::sync {
                     + std::to_string(conn->nodeId)
                 );
                 return;
+            }
+            auto publicKey = this->publicKeyFor(conn->nodeId);
+            if (!publicKey.has_value()) {
+                this->warnThrottled(
+                    "snap-chunk-key:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected snapshot chunk without pinned key for node "
+                    + std::to_string(conn->nodeId)
+                );
+                return;
+            }
+            for (auto const& changeSet : message.changeSets) {
+                if (!verifyChangeSetSignature(dataset->name, changeSet, *publicKey)) {
+                    this->warnThrottled(
+                        "snap-chunk-sign:" + std::to_string(conn->nodeId),
+                        "DatabaseSync rejected snapshot chunk with invalid signature from node "
+                        + std::to_string(conn->nodeId)
+                    );
+                    return;
+                }
             }
 
             auto src = this->sourceFor(*dataset);
@@ -2403,6 +2514,7 @@ namespace LOICollection::data::sync {
                 if (this->isLeader) {
                     if (now - this->lastHeartbeat >= this->config.election.heartbeatMs) {
                         this->lastHeartbeat = now;
+                        this->lastLeaderContact = now;
                         tasks.push_back(Task{
                             nullptr, MessageType::Heartbeat, this->heartbeatMessageLocked()
                         });
@@ -2421,6 +2533,8 @@ namespace LOICollection::data::sync {
                     this->isLeader = false;
                     this->votes.clear();
                     this->votes.insert(this->config.nodeId);
+                    this->voteProofs.clear();
+                    this->leaderProofs.clear();
                     this->electionDeadline = this->nextElectionDeadline();
 
                     if (this->config.quorum(this->votes.size())) {
@@ -2688,6 +2802,10 @@ namespace LOICollection::data::sync {
             this->mImpl->leaderId = 0;
             this->mImpl->epoch = 0;
             this->mImpl->isLeader = false;
+            this->mImpl->lastLeaderContact = 0;
+            this->mImpl->votes.clear();
+            this->mImpl->voteProofs.clear();
+            this->mImpl->leaderProofs.clear();
             this->mImpl->electionDeadline = this->mImpl->nextElectionDeadline();
         }
 

@@ -355,6 +355,14 @@ namespace LOICollection::data::sync {
             writer.bytes(*encoded);
         }
 
+        writer.u32(static_cast<std::uint32_t>(message.proofs.size()));
+        for (auto const& proof : message.proofs) {
+            writer.u64(proof.voter);
+            writer.bytes(std::string_view(
+                reinterpret_cast<char const*>(proof.signature.data()), proof.signature.size()
+            ));
+        }
+
         return writer.take();
     }
 
@@ -432,6 +440,19 @@ namespace LOICollection::data::sync {
             if (!decoded.has_value())
                 return ll::forwardError(decoded.error());
             message.schemas.push_back(std::move(*decoded));
+        }
+
+        if (!reader.u32(count) || count > detail::kMaxVectorItems)
+            return ll::makeStringError("invalid proof vector");
+        message.proofs.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            VoteProof proof;
+            std::string signature;
+            if (!reader.u64(proof.voter) || !reader.bytes(signature)
+                || signature.size() != proof.signature.size())
+                return ll::makeStringError("truncated proof vector");
+            std::memcpy(proof.signature.data(), signature.data(), signature.size());
+            message.proofs.push_back(proof);
         }
 
         if (!reader.done())

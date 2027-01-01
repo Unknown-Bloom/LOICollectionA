@@ -276,6 +276,28 @@ namespace LOICollection::data::sync {
         return SyncCrypto::verify(changeSet.signature, payload, publicKey);
     }
 
+    std::string encodeVoteSigningPayload(std::uint64_t term, NodeId candidate) {
+        Writer writer;
+        std::string_view domain = "LOI-SYNC-VOTE-V1";
+        writer.rawBytes(reinterpret_cast<std::uint8_t const*>(domain.data()), domain.size());
+        writer.u64(term);
+        writer.u64(candidate);
+        return writer.take();
+    }
+
+    std::array<std::uint8_t, 64> signVote(
+        std::uint64_t term, NodeId candidate, NodeIdentity const& identity
+    ) {
+        return SyncCrypto::sign(encodeVoteSigningPayload(term, candidate), identity.secretKey);
+    }
+
+    bool verifyVote(
+        std::uint64_t term, NodeId candidate, std::array<std::uint8_t, 64> const& signature,
+        std::array<std::uint8_t, 32> const& publicKey
+    ) {
+        return SyncCrypto::verify(signature, encodeVoteSigningPayload(term, candidate), publicKey);
+    }
+
     ll::Expected<std::string> encodeTableSchema(TableSchema const& schema) {
         Writer writer;
         writer.str(schema.dataset);

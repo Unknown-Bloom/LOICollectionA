@@ -66,6 +66,11 @@ namespace LOICollection::data::sync {
         bool hasData = false;
     };
 
+    struct VoteProof {
+        NodeId voter = 0;
+        std::array<std::uint8_t, 64> signature{};
+    };
+
     struct SyncMessage {
         std::uint64_t term = 0;
         std::uint64_t epoch = 0;
@@ -85,6 +90,7 @@ namespace LOICollection::data::sync {
         std::vector<std::pair<NodeId, NodeId>> tree;
         std::vector<ChangeSet> changeSets;
         std::vector<TableSchema> schemas;
+        std::vector<VoteProof> proofs;
     };
 
     struct FrameData {

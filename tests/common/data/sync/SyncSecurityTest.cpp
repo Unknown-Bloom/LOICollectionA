@@ -273,3 +273,26 @@ TEST(SyncSecurityV2Test, ChangeSetSignatureBindsDatasetAndDetectsTamper) {
     tamperedVersion.rows[0].versions[0].node = 8;
     EXPECT_FALSE(verifyChangeSetSignature("data:economy", tamperedVersion, identity.publicKey));
 }
+
+TEST(SyncSecurityV2Test, VoteProofBindsTermCandidateAndRoundTrips) {
+    using namespace LOICollection::data::sync;
+
+    auto identity = SyncCrypto::generateIdentity();
+    auto signature = signVote(9, 12, identity);
+    EXPECT_TRUE(verifyVote(9, 12, signature, identity.publicKey));
+    EXPECT_FALSE(verifyVote(10, 12, signature, identity.publicKey));
+    EXPECT_FALSE(verifyVote(9, 11, signature, identity.publicKey));
+
+    SyncMessage message;
+    message.term = 9;
+    message.leaderId = 12;
+    message.nodeId = 12;
+    message.proofs.push_back(VoteProof{ 12, signature });
+    auto encoded = encodeMessage(message);
+    ASSERT_TRUE(encoded.has_value());
+    auto decoded = decodeMessage(MessageType::Heartbeat, *encoded);
+    ASSERT_TRUE(decoded.has_value());
+    ASSERT_EQ(decoded->proofs.size(), 1u);
+    EXPECT_EQ(decoded->proofs[0].voter, 12u);
+    EXPECT_TRUE(verifyVote(decoded->term, decoded->leaderId, decoded->proofs[0].signature, identity.publicKey));
+}
