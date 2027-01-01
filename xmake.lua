@@ -106,7 +106,8 @@ target("LOICollectionA")
         "NOMINMAX",
         "UNICODE",
         "_HAS_CXX23=1",
-        "LOICOLLECTION_A_EXPORTS"
+        "LOICOLLECTION_A_EXPORTS",
+        "SODIUM_STATIC"
     )
     set_configdir("$(builddir)/config")
     add_configfiles("assets/resources/Version.h.in")
