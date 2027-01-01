@@ -22,10 +22,11 @@ Components:
 | `SandboxExecutor.{h,cpp}` | `ISyncExecutor` implementation: every `postWorker`/`postIo`/timer callback becomes a fiber task |
 | `SandboxNetwork.{h,cpp}` | Endpoint table, in-memory socket pairs, `SandboxSocket`/`SandboxTransport`, and fault policies |
 | `SandboxLog.{h,cpp}` | `ISyncLogSink` implementation collecting logs per node |
-| `Sandbox.{h,cpp}` | Test-facing cluster facade: node creation, start/stop, write/read, convergence, event hash |
+| `Sandbox.{h,cpp}` | Test-facing cluster facade: node creation, start/stop, multi-dataset write/read, convergence, event hash |
+| `SandboxRecorder.{h,cpp}` | Records operation sequences and emits replayable C++ test scripts |
 | `SandboxSupport.h` | Fixed secret, dataset constant, node config builder, temp directory prefix |
 
-Node configuration is fixed: `enabled = true`, `nodeId = 1..N`, a fixed 64-character hex PSK, a `nodes` list containing all nodes, `datasets = {"data:test"}`, `bindAddress = "127.0.0.1"`, and ports derived from a per-sandbox base port plus node id. Each node directory contains `test.db`, `sync/identity.db`, `sync/node_identity.key`, and `sync/trusted_nodes.json`. Identities are generated through `SandboxRandom` and written to disk during sandbox setup; restarting a node reuses the same files.
+Node configuration defaults to: `enabled = true`, `nodeId = 1..N`, a fixed 64-character hex PSK, a `nodes` list containing all nodes, `datasets = {"data:test"}` (extendable through `SandboxOptions::datasets`), `bindAddress = "127.0.0.1"`, and ports derived from a per-sandbox base port plus node id. Each node directory contains one SQLite file per dataset, `sync/identity.db`, `sync/node_identity.key`, and `sync/trusted_nodes.json`. Identities are generated through `SandboxRandom` and written to disk during sandbox setup; restarting a node reuses the same files.
 
 Production behavior is unchanged: the default `SyncRuntime()` uses `defaultSyncNodeDeps()` with the real clock, real libsodium random, real asio executor and transport. `SyncRuntime::getInstance()` remains available for `DatabaseSyncDriver` and existing tests.
 
@@ -60,6 +61,14 @@ Fault APIs are exposed through `sandbox.network()`:
 | `blackhole(node, enabled)` | Drops all traffic to and from a node |
 | `halfOpen(node, enabled)` | Keeps links open while dropping traffic in both directions |
 | `setDialFailureDelayMs(ms)` | Delays dial failure callbacks to simulate connect timeouts |
+| `setMaxWriteChunk(bytes)` | Caps bytes accepted by a single `writeSome`, exercising fragmented writes |
+| `setMaxBufferedBytes(bytes)` | Caps unread peer buffer; returns `0` (would-block) when full |
+| `corruptOnce(from, to, offset, mask, skip)` | Flips a byte in the next (or after `skip`) write in a direction; negative offset counts from the end |
+| `delayNextWrite(from, to, delayMs, skip)` | Delays delivery of the next (or `skip`-th) write in a direction, useful for handshake timeouts |
+| `captureFrameOnce(from, to, callback)` | Captures the next complete wire frame (4-byte length prefix + body) in a direction |
+| `injectFrame(from, to, bytes, delayMs)` | Injects raw bytes in a direction; queues until the next connection if none is active |
+| `truncateNextWrite(from, to, bytes)` | Accepts the given bytes then closes the link, simulating a half-written frame |
+| `swapIdentity(a, b)` | Swaps identity files of two sandbox nodes via the handler registered by `Sandbox` |
 | `resetLink(a, b)` | Explicitly breaks a pair of nodes and closes both sockets |
 | `resetAllLinks()` | Breaks all active in-memory links |
 
@@ -97,9 +106,34 @@ Facade highlights:
 - `runFor(ms)`: advances virtual time and runs scheduled work until the target time or no pending work remains.
 - `waitConverged(maxMs)`: advances in virtual slices until all nodes have identical data and applied vectors.
 - `upsert(id, table, key, field, value)` / `read(id, table, key, field)`: local write/read through the node's own `BlockStore`, table schema, and capture path; the table schema is ensured on all nodes.
+- `upsertIn(id, dataset, table, key, field, value)` / `readIn(...)`: multi-dataset variants.
+- `trimJournal(id, dataset, origin, upTo)`: trims journal entries and advances the floor to trigger snapshot scenarios.
 - `runtime(id)`: direct access to a node's `SyncRuntime`, for table policies, metrics, or diagnostics.
+- `nodeDir(id)` / `port(id)`: node data directory and listening port, for trust-store setup or raw test-side connections.
+- `messageCount()`: number of recorded `net.send` events, used for message-budget assertions in scale cases.
 - `eventLogHash()`: event hash for deterministic replay assertions.
 - `configureNodes`: callback in `SandboxOptions` to adjust each node's `SyncConfig` (snapshot throttling, election timings, table policies, and so on).
+
+`SandboxRecorder` records facade operations and emits a paste-ready C++ replay script:
+
+```cpp
+loic::test::SandboxOptions options;
+options.nodeCount = 3;
+options.seed = 5001;
+loic::test::SandboxRecorder recorder(options);
+recorder.start();
+recorder.runFor(1500);
+recorder.upsert(1, "items", "row-1", "name", "hello");
+recorder.setLatency(10);
+recorder.heal();
+bool converged = recorder.sandbox().waitConverged(60000);
+if (!converged)
+    ADD_FAILURE() << recorder.replayScript();
+```
+
+`SandboxRecorderTest.RandomizedWorkloadsConvergeWithoutForkAcrossFiftySeeds` uses a deterministic randomized operation generator over 50 seeds with mixed writes, time advances, node restarts, and faults, asserting convergence and identical node data; failures print the replay script for that seed.
+
+Scale cases run as a node-count matrix named with `Slow` (such as `TenNodesSlowConvergeWithinBudget`, `TwentyNodesSlowConvergeWithinBudget`, and `ThirtyNodesSlowConvergeWithinBudget`) and assert virtual-time and `net.send` message budgets for connection and write phases. They run by default; skip the slow group locally with `--gtest_filter=-*Slow*` when needed.
 
 Notes:
 

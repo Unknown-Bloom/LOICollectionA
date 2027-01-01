@@ -22,10 +22,11 @@
 | `SandboxExecutor.{h,cpp}` | 实现 `ISyncExecutor`，每次 `postWorker`/`postIo`/定时器回调生成一个 fiber 任务 |
 | `SandboxNetwork.{h,cpp}` | 端口监听表、内存连接对、`SandboxSocket`/`SandboxTransport` 与故障策略 |
 | `SandboxLog.{h,cpp}` | 实现 `ISyncLogSink`，按节点分桶收集日志 |
-| `Sandbox.{h,cpp}` | 面向测试的集群门面：节点创建、启停、写入读取、收敛判定、事件哈希 |
+| `Sandbox.{h,cpp}` | 面向测试的集群门面：节点创建、启停、多数据集写入读取、收敛判定、事件哈希 |
+| `SandboxRecorder.{h,cpp}` | 记录操作序列并输出可重放的 C++ 用例脚本 |
 | `SandboxSupport.h` | 固定密钥、数据集常量、节点配置生成、临时目录前缀 |
 
-节点配置固定为：`enabled = true`、`nodeId = 1..N`、固定 64 位十六进制 PSK、`nodes` 列出全部节点、`datasets = {"data:test"}`、`bindAddress = "127.0.0.1"`、端口为沙箱实例分配的基础端口加节点号。每个节点目录包含 `test.db`、`sync/identity.db`、`sync/node_identity.key` 与 `sync/trusted_nodes.json`。身份在沙箱启动阶段通过 `SandboxRandom` 生成并落盘，重启节点复用同一文件。
+节点配置默认固定为：`enabled = true`、`nodeId = 1..N`、固定 64 位十六进制 PSK、`nodes` 列出全部节点、`datasets = {"data:test"}`（可通过 `SandboxOptions::datasets` 扩展为多数据集）、`bindAddress = "127.0.0.1"`、端口为沙箱实例分配的基础端口加节点号。每个节点目录包含各数据集的 SQLite 文件、`sync/identity.db`、`sync/node_identity.key` 与 `sync/trusted_nodes.json`。身份在沙箱启动阶段通过 `SandboxRandom` 生成并落盘，重启节点复用同一文件。
 
 生产路径不变：默认 `SyncRuntime()` 使用 `defaultSyncNodeDeps()`，仍是真实时钟、真实 libsodium 随机、真实 asio 执行器与传输。`SyncRuntime::getInstance()` 保留，`DatabaseSyncDriver` 与既有测试仍走默认实例。
 
@@ -60,6 +61,14 @@
 | `blackhole(node, enabled)` | 丢弃该节点全部收发数据 |
 | `halfOpen(node, enabled)` | 保留链路但双向丢弃数据，不立即断链 |
 | `setDialFailureDelayMs(ms)` | 拨号失败回调的延迟，用于模拟连接超时 |
+| `setMaxWriteChunk(bytes)` | 限制单次 `writeSome` 接收字节数，构造真实分片写入 |
+| `setMaxBufferedBytes(bytes)` | 限制对端未读缓冲，缓冲满时 `writeSome` 返回 `0`（would-block） |
+| `corruptOnce(from, to, offset, mask, skip)` | 在下一次（或跳过 `skip` 次后的）指定方向写入中翻转指定字节；负 offset 从末尾计算 |
+| `delayNextWrite(from, to, delayMs, skip)` | 延迟指定方向下一次（或第 `skip` 次）写入的投递时间，用于握手超时 |
+| `captureFrameOnce(from, to, callback)` | 捕获指定方向下一个完整线上帧（4 字节长度前缀 + body） |
+| `injectFrame(from, to, bytes, delayMs)` | 向指定方向注入原始字节流；无活动连接时排队到下一条连接建立 |
+| `truncateNextWrite(from, to, bytes)` | 接收指定字节后断开该方向连接，模拟写一半断链 |
+| `swapIdentity(a, b)` | 交换两个沙箱节点的身份文件（由 `Sandbox` 注册的交换处理器执行） |
 | `resetLink(a, b)` | 显式断开两节点之间的连接并关闭两端 socket |
 | `resetAllLinks()` | 断开当前全部内存连接 |
 
@@ -97,9 +106,34 @@ TEST(ExampleTest, WritesPropagate) {
 - `runFor(ms)`：推进虚拟时间并调度所有任务，直到到达目标时间或无待处理项。
 - `waitConverged(maxMs)`：按虚拟时间片推进，直到所有节点数据与已应用向量一致。
 - `upsert(id, table, key, field, value)` / `read(id, table, key, field)`：通过节点自己的 `BlockStore`、表 schema 与捕获路径执行本地写入与读取；表 schema 会在所有节点上同步创建。
+- `upsertIn(id, dataset, table, key, field, value)` / `readIn(...)`：多数据集版本的写入与读取。
+- `trimJournal(id, dataset, origin, upTo)`：裁剪指定节点数据集日志并推进 floor，用于触发快照场景。
 - `runtime(id)`：直接访问节点 `SyncRuntime`，用于设置表策略、读取指标或检查诊断信息。
+- `nodeDir(id)` / `port(id)`：获取节点数据目录与监听端口，用于准备 trust store 或构造测试侧原始连接。
+- `messageCount()`：统计已记录的 `net.send` 事件数，可用于规模用例的消息数预算断言。
 - `eventLogHash()`：确定性重放断言用的事件哈希。
 - `configureNodes`：在 `SandboxOptions` 中提供回调，可修改每个节点的 `SyncConfig`（例如快照限流、选举超时、表策略）。
+
+`SandboxRecorder` 用于记录门面操作并生成可直接粘贴运行的 C++ 重放脚本：
+
+```cpp
+loic::test::SandboxOptions options;
+options.nodeCount = 3;
+options.seed = 5001;
+loic::test::SandboxRecorder recorder(options);
+recorder.start();
+recorder.runFor(1500);
+recorder.upsert(1, "items", "row-1", "name", "hello");
+recorder.setLatency(10);
+recorder.heal();
+bool converged = recorder.sandbox().waitConverged(60000);
+if (!converged)
+    ADD_FAILURE() << recorder.replayScript();
+```
+
+`SandboxRecorderTest.RandomizedWorkloadsConvergeWithoutForkAcrossFiftySeeds` 使用确定性随机操作生成器在 50 个 seed 上混合写入、时序推进、节点启停与故障注入，最终断言收敛与各节点数据一致；失败时输出对应 seed 的重放脚本。
+
+规模用例按节点数矩阵运行并以 `Slow` 命名（如 `TenNodesSlowConvergeWithinBudget`、`TwentyNodesSlowConvergeWithinBudget`、`ThirtyNodesSlowConvergeWithinBudget`），断言连接与写入阶段的虚拟时间上限和 `net.send` 消息数上限。这些用例默认执行；如需在本地跳过慢速组，可使用 `--gtest_filter=-*Slow*`。
 
 注意事项：
 
