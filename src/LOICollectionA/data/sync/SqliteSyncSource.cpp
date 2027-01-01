@@ -574,7 +574,7 @@ namespace LOICollection::data::sync::source {
         ll::Expected<bool> applyNormalRow(
             WriteBatch& batch, SQLiteConnection& conn, DatasetState& dataset, TableEntry const& entry,
             RowChange const& row, CellVersion incoming, std::optional<Hlc> const& retention,
-            CellVersionMap& versionsByKey
+            journal::CellVersionMap& versionsByKey
         ) {
             auto const& schema = entry.schema;
             auto core = *entry.core;
@@ -676,7 +676,7 @@ namespace LOICollection::data::sync::source {
         ll::Expected<bool> applyTimeFoldRow(
             WriteBatch& batch, SQLiteConnection& conn, DatasetState& dataset, TableEntry const& entry,
             RowChange const& row, CellVersion incoming, std::optional<Hlc> const& retention,
-            CellVersionMap& versionsByKey
+            journal::CellVersionMap& versionsByKey
         ) {
             auto const& schema = entry.schema;
             auto& store = *dataset.store;
@@ -1161,7 +1161,7 @@ namespace LOICollection::data::sync {
                 if (seen.insert(row.key).second)
                     keysByTable[row.table].push_back(row.key);
             }
-            std::unordered_map<std::string, CellVersionMap> versionsByTable;
+            std::unordered_map<std::string, journal::CellVersionMap> versionsByTable;
             for (auto const& table : tableNames) {
                 std::vector<std::string> emptyKeys;
                 auto keyIt = keysByTable.find(table);
