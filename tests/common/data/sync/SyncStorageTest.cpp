@@ -315,7 +315,7 @@ TEST(SyncStorageTest, CaptureMergesNestedTransactionsAndRollsBack) {
     auto table = Table::open(store, "Players");
     ASSERT_TRUE(table.has_value()) << table.error().message();
 
-    IdentityStore::getInstance().record("uuid-1", "1001", "Alice", true);
+    SyncRuntime::getInstance().identities().record("uuid-1", "1001", "Alice", true);
 
     auto outer = table->tx();
     ASSERT_TRUE(outer.has_value());
@@ -414,7 +414,7 @@ TEST(SyncStorageTest, ConvergesRemoteWritesThenClaimsPlayer) {
 
         auto table = Table::open(store, "Players");
         ASSERT_TRUE(table.has_value()) << table.error().message();
-        IdentityStore::getInstance().record("uuid-1", "1001", "Alice", true);
+        SyncRuntime::getInstance().identities().record("uuid-1", "1001", "Alice", true);
         ASSERT_TRUE(table->set("uuid-1", Col::name, std::string("Alice")).has_value());
         ASSERT_TRUE(table->set("uuid-1", Col::count, 5LL).has_value());
 
@@ -458,7 +458,7 @@ TEST(SyncStorageTest, ConvergesRemoteWritesThenClaimsPlayer) {
         ASSERT_EQ(snapshot->size(), 1u);
         EXPECT_EQ((*snapshot)[0].key, "x:1001");
 
-        IdentityStore::getInstance().record("uuid-2", "1001", "Alice", true);
+        SyncRuntime::getInstance().identities().record("uuid-2", "1001", "Alice", true);
         SyncRuntime::getInstance().claimPlayer("1001", "uuid-2");
 
         auto local = table->getRow("uuid-2");
@@ -588,7 +588,7 @@ TEST(SyncStorageTest, TrimWritesFloorAndAdvancesExtent) {
     ASSERT_NE(dataset, nullptr);
     auto table = Table::open(store, "Players");
     ASSERT_TRUE(table.has_value()) << table.error().message();
-    auto source = SyncSourceRegistry::getInstance().source("sqlite");
+    auto source = SyncRuntime::getInstance().sources().source("sqlite");
     ASSERT_TRUE(source != nullptr);
 
     ASSERT_TRUE(source::applyChangeSet(
@@ -673,7 +673,7 @@ TEST(SyncStorageTest, JournalCutoffsDriveForcedTrim) {
     ASSERT_NE(dataset, nullptr);
     auto table = Table::open(store, "Players");
     ASSERT_TRUE(table.has_value()) << table.error().message();
-    auto source = SyncSourceRegistry::getInstance().source("sqlite");
+    auto source = SyncRuntime::getInstance().sources().source("sqlite");
     ASSERT_TRUE(source != nullptr);
 
     for (Seq seq = 1; seq <= 5; ++seq) {
@@ -740,7 +740,7 @@ TEST(SyncStorageTest, CellGcDropsOldRowsAndKeepsLiveOrAboveRetention) {
     ASSERT_NE(dataset, nullptr);
     auto table = Table::open(store, "Players");
     ASSERT_TRUE(table.has_value()) << table.error().message();
-    auto source = SyncSourceRegistry::getInstance().source("sqlite");
+    auto source = SyncRuntime::getInstance().sources().source("sqlite");
     ASSERT_TRUE(source != nullptr);
 
     ASSERT_TRUE(source::applyChangeSet(
@@ -818,7 +818,7 @@ TEST(SyncStorageTest, StaleWriteBelowRetentionIsRejected) {
     ASSERT_NE(dataset, nullptr);
     auto table = Table::open(store, "Players");
     ASSERT_TRUE(table.has_value()) << table.error().message();
-    auto source = SyncSourceRegistry::getInstance().source("sqlite");
+    auto source = SyncRuntime::getInstance().sources().source("sqlite");
     ASSERT_TRUE(source != nullptr);
 
     ASSERT_TRUE(source::applyChangeSet(
@@ -882,7 +882,7 @@ TEST(SyncStorageTest, SnapshotPaginationMatchesWhole) {
     ASSERT_TRUE(players.has_value()) << players.error().message();
     auto records = Table::open(store, "Records");
     ASSERT_TRUE(records.has_value()) << records.error().message();
-    auto source = SyncSourceRegistry::getInstance().source("sqlite");
+    auto source = SyncRuntime::getInstance().sources().source("sqlite");
     ASSERT_TRUE(source != nullptr);
 
     ASSERT_TRUE(source::applyChangeSet(
@@ -1072,7 +1072,7 @@ TEST(SyncStorageTest, PolicyLocalOnlySkipsCaptureAndRejectsRemote) {
     runtime.setTablePolicy("testds", "Players", SyncTablePolicy::LocalOnly);
     EXPECT_EQ(runtime.tablePolicy("testds", "Players"), SyncTablePolicy::LocalOnly);
 
-    IdentityStore::getInstance().record("uuid-local", "7001", "Local", true);
+    SyncRuntime::getInstance().identities().record("uuid-local", "7001", "Local", true);
     ASSERT_TRUE(table->set("uuid-local", Col::name, std::string("Local")).has_value());
     auto extents = journal::journalExtents(store);
     ASSERT_TRUE(extents.has_value());
@@ -1256,8 +1256,8 @@ TEST(SyncStorageTest, PolicyKeyOwnerEnforcesPerKeyWriter) {
 
     auto xuid1 = ownedBy1.substr(2);
     auto xuid2 = ownedBy2.substr(2);
-    IdentityStore::getInstance().record("uuid-own-1", xuid1, "Own1", true);
-    IdentityStore::getInstance().record("uuid-own-2", xuid2, "Own2", true);
+    SyncRuntime::getInstance().identities().record("uuid-own-1", xuid1, "Own1", true);
+    SyncRuntime::getInstance().identities().record("uuid-own-2", xuid2, "Own2", true);
 
     auto denied = table->set("uuid-own-2", Col::name, std::string("LocalDenied"));
     EXPECT_FALSE(denied.has_value());
@@ -1339,8 +1339,8 @@ TEST(SyncStorageTest, ServiceStartStopJoinsAndTwoNodeTwoDatasetConverges) {
         auto started = runtime.start();
         ASSERT_TRUE(started.has_value()) << started.error().message();
         ASSERT_TRUE(runtime.running());
-        IdentityStore::getInstance().record("uuid-a1", "8001", "Alpha", true);
-        IdentityStore::getInstance().record("uuid-b1", "8002", "Beta", true);
+        SyncRuntime::getInstance().identities().record("uuid-a1", "8001", "Alpha", true);
+        SyncRuntime::getInstance().identities().record("uuid-b1", "8002", "Beta", true);
         ASSERT_TRUE(tableA->set("uuid-a1", Col::name, std::string("Alpha")).has_value());
         ASSERT_TRUE(tableB->set("uuid-b1", Col::name, std::string("Beta")).has_value());
         runtime.stop();
@@ -1392,8 +1392,8 @@ TEST(SyncStorageTest, ServiceStartStopJoinsAndTwoNodeTwoDatasetConverges) {
         auto rowB = tableB->getRow("x:8002");
         ASSERT_TRUE(rowB.has_value());
         EXPECT_EQ(rowB->at("name"), "Beta");
-        IdentityStore::getInstance().record("uuid-a2", "8003", "Alpha2", true);
-        IdentityStore::getInstance().record("uuid-b2", "8004", "Beta2", true);
+        SyncRuntime::getInstance().identities().record("uuid-a2", "8003", "Alpha2", true);
+        SyncRuntime::getInstance().identities().record("uuid-b2", "8004", "Beta2", true);
         ASSERT_TRUE(tableA->set("uuid-a2", Col::name, std::string("Alpha2")).has_value());
         ASSERT_TRUE(tableB->set("uuid-b2", Col::name, std::string("Beta2")).has_value());
         auto aLog = journal::readJournal(repoA->store(), 2, 1, 16, 64);

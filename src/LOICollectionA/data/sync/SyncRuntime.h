@@ -16,8 +16,10 @@
 #include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sqlite/block/TypedTable.h"
 #include "LOICollectionA/data/sync/Hlc.h"
+#include "LOICollectionA/data/sync/IdentityStore.h"
 #include "LOICollectionA/data/sync/SyncConfig.h"
 #include "LOICollectionA/data/sync/SyncCrypto.h"
+#include "LOICollectionA/data/sync/SyncSource.h"
 #include "LOICollectionA/data/sync/SyncTypes.h"
 
 class BlockStore;
@@ -26,6 +28,22 @@ namespace LOICollection::data::sync {
     class SyncService;
     class ISyncClock;
     class ISyncRandom;
+    class ISyncLogSink;
+
+    namespace service_detail {
+        class ISyncExecutorFactory;
+        class ISyncTransportFactory;
+    }
+
+    struct SyncNodeDeps {
+        std::shared_ptr<ISyncClock> clock;
+        std::shared_ptr<ISyncRandom> random;
+        std::shared_ptr<service_detail::ISyncExecutorFactory> executorFactory;
+        std::shared_ptr<service_detail::ISyncTransportFactory> transportFactory;
+        std::shared_ptr<ISyncLogSink> logSink;
+    };
+
+    LOICOLLECTION_A_NDAPI SyncNodeDeps defaultSyncNodeDeps();
 
     struct TableEntry {
         TableSchema schema;
@@ -84,10 +102,18 @@ namespace LOICollection::data::sync {
 
     class SyncRuntime {
     public:
+        SyncRuntime();
+        explicit SyncRuntime(SyncNodeDeps deps);
+        ~SyncRuntime();
+
         LOICOLLECTION_A_NDAPI static SyncRuntime& getInstance();
 
         LOICOLLECTION_A_NDAPI ISyncClock& clock() const noexcept;
         LOICOLLECTION_A_NDAPI ISyncRandom& random() const noexcept;
+        LOICOLLECTION_A_NDAPI IdentityStore& identities() noexcept;
+        LOICOLLECTION_A_NDAPI SyncSourceRegistry& sources() noexcept;
+        LOICOLLECTION_A_NDAPI ISyncLogSink& logSink() const noexcept;
+        LOICOLLECTION_A_NDAPI SyncNodeDeps const& deps() const noexcept;
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> configure(
             SyncConfig const& config, std::filesystem::path const& dataDir
@@ -175,11 +201,9 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_API void logError(std::string_view message);
 
     private:
-        SyncRuntime();
-        ~SyncRuntime();
-
-        std::shared_ptr<ISyncClock> mClock;
-        std::shared_ptr<ISyncRandom> mRandom;
+        SyncNodeDeps mDeps;
+        IdentityStore mIdentities;
+        SyncSourceRegistry mSources;
         mutable std::mutex mMutex;
         SyncConfig mConfig;
         std::filesystem::path mDataDir;

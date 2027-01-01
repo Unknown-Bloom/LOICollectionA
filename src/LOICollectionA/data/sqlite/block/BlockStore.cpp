@@ -19,6 +19,8 @@
 #include "LOICollectionA/data/sqlite/connection/ConnectionPool.h"
 #include "LOICollectionA/data/sqlite/connection/PreparedStatements.h"
 
+#include "LOICollectionA/data/sync/SyncRuntime.h"
+
 #include "LOICollectionA/data/sqlite/block/BlockStore.h"
 
 namespace LOICollection::data::detail {
@@ -1868,4 +1870,13 @@ void BlockStore::setSyncEnabled(bool enabled) noexcept {
 
 bool BlockStore::syncEnabled() const noexcept {
     return this->mSyncEnabled.load(std::memory_order_acquire);
+}
+
+void BlockStore::bindRuntime(LOICollection::data::sync::SyncRuntime* runtime) {
+    this->mRuntime.store(runtime, std::memory_order_release);
+}
+
+LOICollection::data::sync::SyncRuntime* BlockStore::syncRuntime() const {
+    auto* runtime = this->mRuntime.load(std::memory_order_acquire);
+    return runtime ? runtime : &LOICollection::data::sync::SyncRuntime::getInstance();
 }

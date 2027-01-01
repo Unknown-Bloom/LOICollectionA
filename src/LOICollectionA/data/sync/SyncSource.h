@@ -92,15 +92,13 @@ namespace LOICollection::data::sync {
 
     class SyncSourceRegistry {
     public:
-        LOICOLLECTION_A_NDAPI static SyncSourceRegistry& getInstance();
+        SyncSourceRegistry() = default;
+        ~SyncSourceRegistry() = default;
 
         LOICOLLECTION_A_API void registerSource(std::string const& kind, std::shared_ptr<ISyncSource> source);
         LOICOLLECTION_A_NDAPI std::shared_ptr<ISyncSource> source(std::string_view kind) const;
 
     private:
-        SyncSourceRegistry() = default;
-        ~SyncSourceRegistry() = default;
-
         mutable std::mutex mMutex;
         std::unordered_map<std::string, std::shared_ptr<ISyncSource>> mSources;
     };

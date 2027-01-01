@@ -118,7 +118,7 @@ namespace LOICollection::data::sync {
                 }
             }
             if (!xuid.has_value())
-                xuid = IdentityStore::getInstance().xuidOf(rowKey);
+                xuid = runtime.identities().xuidOf(rowKey);
 
             if (xuid.has_value() && !xuid->empty()) {
                 auto key = IdentityStore::canonicalKey(*xuid);
@@ -149,7 +149,7 @@ namespace LOICollection::data::sync {
                 if (this->mContext->rows.empty())
                     return {};
 
-                auto& runtime = SyncRuntime::getInstance();
+                auto& runtime = *this->mContext->store->syncRuntime();
                 auto const& datasetName = this->mContext->datasetName;
                 NodeId localNode = runtime.config().nodeId;
                 for (auto& row : this->mContext->rows) {
@@ -221,7 +221,9 @@ namespace LOICollection::data::sync {
                 if (!this->mPrepared)
                     return;
                 this->mPrepared = false;
-                SyncRuntime::getInstance().onLocalCommitted(this->mContext->datasetName, this->mChangeSet);
+                this->mContext->store->syncRuntime()->onLocalCommitted(
+                    this->mContext->datasetName, this->mChangeSet
+                );
             }
 
             void abort() noexcept override {
@@ -292,7 +294,7 @@ namespace LOICollection::data::sync {
             return makeOwned<NestedScope>(*gContext);
         }
 
-        auto dataset = SyncRuntime::getInstance().dataset(store.dataset());
+        auto dataset = store.syncRuntime()->dataset(store.dataset());
         if (!dataset)
             return {};
 
@@ -309,7 +311,7 @@ namespace LOICollection::data::sync {
             return;
 
         auto& context = *gContext;
-        auto& runtime = SyncRuntime::getInstance();
+        auto& runtime = *store.syncRuntime();
         if (runtime.tablePolicy(context.datasetName, table) == SyncTablePolicy::LocalOnly)
             return;
         auto cached = context.schemas.find(table);

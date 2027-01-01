@@ -20,6 +20,7 @@
 #include "LOICollectionA/data/sync/SyncClock.h"
 #include "LOICollectionA/data/sync/SyncDiagnostics.h"
 #include "LOICollectionA/data/sync/SyncJournal.h"
+#include "LOICollectionA/data/sync/SyncLog.h"
 #include "LOICollectionA/data/sync/SyncRandom.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
 #include "LOICollectionA/data/sync/SyncService.h"
@@ -27,10 +28,6 @@
 
 namespace LOICollection::data::sync {
     namespace detail {
-        std::shared_ptr<ll::io::Logger> syncLogger() {
-            return ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
-        }
-
         TableSchema schemaOfCore(BlockStore& store, LOICollection::data::detail::TypedTableCore const& core) {
             TableSchema schema;
             schema.dataset = std::string(store.dataset());
@@ -55,9 +52,28 @@ namespace LOICollection::data::sync {
         }
     }
 
-    SyncRuntime::SyncRuntime()
-        : mClock(makeShared<RealSyncClock>()), mRandom(makeShared<RealSyncRandom>()) {}
-    SyncRuntime::~SyncRuntime() = default;
+    SyncNodeDeps defaultSyncNodeDeps() {
+        SyncNodeDeps deps;
+        deps.clock = makeShared<RealSyncClock>();
+        deps.random = makeShared<RealSyncRandom>();
+        deps.logSink = makeShared<RealSyncLogSink>();
+        return deps;
+    }
+
+    SyncRuntime::SyncRuntime() : SyncRuntime(defaultSyncNodeDeps()) {}
+
+    SyncRuntime::SyncRuntime(SyncNodeDeps deps) : mDeps(std::move(deps)) {
+        if (!this->mDeps.clock)
+            this->mDeps.clock = makeShared<RealSyncClock>();
+        if (!this->mDeps.random)
+            this->mDeps.random = makeShared<RealSyncRandom>();
+        if (!this->mDeps.logSink)
+            this->mDeps.logSink = makeShared<RealSyncLogSink>();
+    }
+
+    SyncRuntime::~SyncRuntime() {
+        this->shutdown();
+    }
 
     SyncRuntime& SyncRuntime::getInstance() {
         static SyncRuntime instance;
@@ -65,11 +81,27 @@ namespace LOICollection::data::sync {
     }
 
     ISyncClock& SyncRuntime::clock() const noexcept {
-        return *this->mClock;
+        return *this->mDeps.clock;
     }
 
     ISyncRandom& SyncRuntime::random() const noexcept {
-        return *this->mRandom;
+        return *this->mDeps.random;
+    }
+
+    IdentityStore& SyncRuntime::identities() noexcept {
+        return this->mIdentities;
+    }
+
+    SyncSourceRegistry& SyncRuntime::sources() noexcept {
+        return this->mSources;
+    }
+
+    ISyncLogSink& SyncRuntime::logSink() const noexcept {
+        return *this->mDeps.logSink;
+    }
+
+    SyncNodeDeps const& SyncRuntime::deps() const noexcept {
+        return this->mDeps;
     }
 
     ll::Expected<void> SyncRuntime::configure(SyncConfig const& config, std::filesystem::path const& dataDir) {
@@ -98,12 +130,12 @@ namespace LOICollection::data::sync {
                     if (std::find(jsonDatasets.begin(), jsonDatasets.end(), item) == jsonDatasets.end())
                         jsonDatasets.push_back(item);
                 } else {
-                    detail::syncLogger()->warn("DatabaseSync unknown json dataset '{}', ignored", item);
+                    this->logWarn("DatabaseSync unknown json dataset '" + item + "', ignored");
                 }
                 continue;
             }
             if (item == "behaviorevent" || item == "data:behaviorevent") {
-                detail::syncLogger()->warn("DatabaseSync dataset '{}' is excluded from synchronization", item);
+                this->logWarn("DatabaseSync dataset '" + item + "' is excluded from synchronization");
                 continue;
             }
             std::string name = item;
@@ -116,7 +148,7 @@ namespace LOICollection::data::sync {
 
         std::shared_ptr<JsonSyncSource> jsonSource;
         if (!jsonDatasets.empty()) {
-            jsonSource = makeShared<JsonSyncSource>();
+            jsonSource = makeShared<JsonSyncSource>(*this);
             auto opened = jsonSource->open(dataDir / "sync" / "json_sync.db");
             if (!opened.has_value()) {
                 this->logError("Failed to open json sync store: " + opened.error().message());
@@ -135,18 +167,16 @@ namespace LOICollection::data::sync {
                 effective.datasets.push_back(item);
         }
 
-        auto identity = IdentityStore::getInstance().open(dataDir / "sync" / "identity.db");
+        auto identity = this->mIdentities.open(dataDir / "sync" / "identity.db");
         if (!identity.has_value()) {
             if (jsonSource)
                 jsonSource->closeEngine();
             return ll::forwardError(identity.error());
         }
 
-        SyncSourceRegistry::getInstance().registerSource(
-            "sqlite", makeShared<SqliteSyncSource>()
-        );
+        this->mSources.registerSource("sqlite", makeShared<SqliteSyncSource>(*this));
         if (jsonSource)
-            SyncSourceRegistry::getInstance().registerSource("json", jsonSource);
+            this->mSources.registerSource("json", jsonSource);
 
         std::vector<std::unique_ptr<DatasetState>> jsonStates;
         if (jsonSource) {
@@ -176,9 +206,9 @@ namespace LOICollection::data::sync {
             this->setTablePolicy(item.dataset, item.table, item.policy);
 
         if (nodeCount % 2 == 0)
-            detail::syncLogger()->warn(
-                "DatabaseSync has an even number of voters ({}), majority requires {}",
-                nodeCount, nodeCount / 2 + 1
+            this->logWarn(
+                "DatabaseSync has an even number of voters (" + std::to_string(nodeCount)
+                + "), majority requires " + std::to_string(nodeCount / 2 + 1)
             );
 
         auto ensured = this->ensureNodeIdentity();
@@ -231,7 +261,7 @@ namespace LOICollection::data::sync {
             service.reset();
         }
 
-        if (auto jsonSrc = SyncSourceRegistry::getInstance().source("json"))
+        if (auto jsonSrc = this->mSources.source("json"))
             jsonSrc->shutdown();
 
         std::unordered_map<std::string, std::unique_ptr<DatasetState>> datasets;
@@ -273,7 +303,7 @@ namespace LOICollection::data::sync {
         this->mSnapshotBytesReceived.store(0);
         this->mRepairThrottled.store(0);
 
-        IdentityStore::getInstance().close();
+        this->mIdentities.close();
     }
 
     bool SyncRuntime::enabled() const noexcept {
@@ -300,6 +330,7 @@ namespace LOICollection::data::sync {
         if (!config.hasDataset(dataset))
             return;
 
+        store.bindRuntime(this);
         auto ensured = journal::ensureTables(store);
         if (!ensured.has_value()) {
             this->logError("Failed to initialize sync tables for dataset '" + std::string(dataset) + "': " + ensured.error().message());
@@ -369,7 +400,7 @@ namespace LOICollection::data::sync {
             if (!dataset)
                 continue;
             if (!dataset->store) {
-                if (auto src = SyncSourceRegistry::getInstance().source(dataset->kind)) {
+                if (auto src = this->mSources.source(dataset->kind)) {
                     if (auto claimed = src->claim(*dataset, xuid, localUuid); !claimed.has_value())
                         this->logWarn("Failed to claim json dataset '" + dataset->name + "': " + claimed.error().message());
                 }
@@ -550,7 +581,7 @@ namespace LOICollection::data::sync {
             if (!dataset)
                 continue;
             if (!dataset->store) {
-                if (auto src = SyncSourceRegistry::getInstance().source(dataset->kind)) {
+                if (auto src = this->mSources.source(dataset->kind)) {
                     auto initialized = src->initialize(*dataset);
                     if (!initialized.has_value())
                         this->logWarn("Baseline json dataset '" + dataset->name + "' failed: " + initialized.error().message());
@@ -623,15 +654,15 @@ namespace LOICollection::data::sync {
     }
 
     void SyncRuntime::logInfo(std::string_view message) {
-        detail::syncLogger()->info("{}", message);
+        this->logSink().log(LogLevel::Info, message);
     }
 
     void SyncRuntime::logWarn(std::string_view message) {
-        detail::syncLogger()->warn("{}", message);
+        this->logSink().log(LogLevel::Warn, message);
     }
 
     void SyncRuntime::logError(std::string_view message) {
-        detail::syncLogger()->error("{}", message);
+        this->logSink().log(LogLevel::Error, message);
     }
 
     SyncMetrics SyncRuntime::metrics() const {
@@ -664,7 +695,7 @@ namespace LOICollection::data::sync {
                 if (dataset)
                     states.push_back(dataset.get());
         }
-        auto& registry = SyncSourceRegistry::getInstance();
+        auto& registry = this->mSources;
         for (auto dataset : states) {
             DatasetMetrics item;
             item.name = dataset->name;
@@ -726,7 +757,7 @@ namespace LOICollection::data::sync {
         }
         if (!state)
             return ll::makeStringError("sync dataset is not mounted: " + std::string(datasetName));
-        auto src = SyncSourceRegistry::getInstance().source(
+        auto src = this->mSources.source(
             state->kind.empty() ? std::string_view("sqlite") : std::string_view(state->kind)
         );
         if (!src)

@@ -13,11 +13,15 @@
 class BlockStore;
 
 namespace LOICollection::data::sync {
+    class SyncRuntime;
     struct DatasetState;
     struct TableEntry;
 
     class SqliteSyncSource final : public ISyncSource {
     public:
+        SqliteSyncSource();
+        explicit SqliteSyncSource(SyncRuntime& runtime);
+
         [[nodiscard]] std::string_view kind() const noexcept override;
         [[nodiscard]] ll::Expected<std::vector<std::string>> datasets() override;
         [[nodiscard]] ll::Expected<void> apply(
@@ -76,6 +80,9 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_NDAPI ll::Expected<RowExplanation> explainRow(
             DatasetState& dataset, std::string_view table, std::string_view key
         ) override;
+
+    private:
+        SyncRuntime& mRuntime;
     };
 
     namespace source {

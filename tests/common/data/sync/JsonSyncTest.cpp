@@ -178,7 +178,7 @@ namespace json_sync_test_support {
             }
 
             source = std::static_pointer_cast<LOICollection::data::sync::JsonSyncSource>(
-                LOICollection::data::sync::SyncSourceRegistry::getInstance().source("json")
+                LOICollection::data::sync::SyncRuntime::getInstance().sources().source("json")
             );
             if (!source)
                 error = "json sync source is not registered";
@@ -481,9 +481,9 @@ TEST(JsonDatasetSyncTest, PlayerDataStashClaimAndFallbackMigration) {
     };
     auto cs = jsMakeChangeSet(2, 1, HlcClock::nowMilliseconds() + 500000, remoteRows);
     ASSERT_TRUE(env.source->applyBatch(*ds, cs, true, true).has_value());
-    EXPECT_FALSE(IdentityStore::getInstance().localUuidOf(xuid).has_value());
+    EXPECT_FALSE(SyncRuntime::getInstance().identities().localUuidOf(xuid).has_value());
 
-    IdentityStore::getInstance().record(localUuid, xuid, "PlayerA", true);
+    SyncRuntime::getInstance().identities().record(localUuid, xuid, "PlayerA", true);
     SyncRuntime::getInstance().claimPlayer(xuid, localUuid);
 
     auto targetPath = env.dir / "script" / "playerdata"
@@ -522,7 +522,7 @@ TEST(JsonDatasetSyncTest, PlayerDataStashClaimAndFallbackMigration) {
     }
     EXPECT_TRUE(sawLocalFallback);
 
-    IdentityStore::getInstance().record(uuid2, "67890", "PlayerB", true);
+    SyncRuntime::getInstance().identities().record(uuid2, "67890", "PlayerB", true);
     SyncRuntime::getInstance().claimPlayer("67890", uuid2);
 
     EXPECT_EQ(storage2->get<int>("score").value_or(0), 7);

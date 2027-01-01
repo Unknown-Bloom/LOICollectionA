@@ -25,7 +25,7 @@ ll::Expected<std::shared_ptr<BlockRepository>> BlockRepository::open(
     if (!store)
         return ll::makeStringError(store.error().message());
 
-    auto& runtime = LOICollection::data::sync::SyncRuntime::getInstance();
+    auto& runtime = *(*store)->syncRuntime();
     if (runtime.enabled()) {
         auto stem = std::filesystem::path(dbPath).stem().string();
         auto dataset = "data:" + stem;

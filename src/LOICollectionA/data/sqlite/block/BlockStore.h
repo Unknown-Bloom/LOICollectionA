@@ -29,6 +29,10 @@ class SQLiteConnection;
 
 using BlockId = std::int64_t;
 
+namespace LOICollection::data::sync {
+    class SyncRuntime;
+}
+
 namespace LOICollection::data::detail {
     class BlockKeyGate {
     public:
@@ -201,6 +205,8 @@ public:
     LOICOLLECTION_A_NDAPI std::string_view dataset() const noexcept;
     LOICOLLECTION_A_API void setSyncEnabled(bool enabled) noexcept;
     LOICOLLECTION_A_NDAPI bool syncEnabled() const noexcept;
+    LOICOLLECTION_A_API void bindRuntime(LOICollection::data::sync::SyncRuntime* runtime);
+    LOICOLLECTION_A_NDAPI LOICollection::data::sync::SyncRuntime* syncRuntime() const;
 
     friend class WriteBatch;
 
@@ -239,6 +245,7 @@ private:
     std::shared_ptr<ConnectionPool> mPool;
     std::string mDataset;
     std::atomic<bool> mSyncEnabled{ false };
+    std::atomic<LOICollection::data::sync::SyncRuntime*> mRuntime{ nullptr };
     LOICollection::data::detail::BlockKeyGate mGate;
     LRUCache<BlockId, BlockRecord> mBlockCache{2048};
     LRUKCache<std::string, BlockId> mNameCache{2048, 512, 2};

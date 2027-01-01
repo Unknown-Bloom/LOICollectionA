@@ -390,7 +390,7 @@ namespace LOICollection::data {
 
                 if (this->rowXuidSlot >= 0
                     && findCell(static_cast<std::size_t>(this->rowXuidSlot)) == nullptr) {
-                    if (auto xuid = LOICollection::data::sync::IdentityStore::getInstance().xuidOf(rowKey);
+                    if (auto xuid = store->syncRuntime()->identities().xuidOf(rowKey);
                         xuid.has_value() && !xuid->empty())
                         appendText(static_cast<std::size_t>(this->rowXuidSlot), *xuid);
                 }
@@ -409,7 +409,7 @@ namespace LOICollection::data {
                     if (sourceUuid.empty())
                         continue;
 
-                    if (auto xuid = LOICollection::data::sync::IdentityStore::getInstance().xuidOf(sourceUuid);
+                    if (auto xuid = store->syncRuntime()->identities().xuidOf(sourceUuid);
                         xuid.has_value() && !xuid->empty())
                         appendText(xuidSlot, *xuid);
                 }
@@ -1032,7 +1032,7 @@ namespace LOICollection::data {
             }
 
             if (store.syncEnabled())
-                LOICollection::data::sync::SyncRuntime::getInstance().registerTypedTable(store, table);
+                store.syncRuntime()->registerTypedTable(store, table);
 
             return table;
         }

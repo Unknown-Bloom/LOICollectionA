@@ -16,6 +16,8 @@
 class JsonStorage;
 
 namespace LOICollection::data::sync {
+    class SyncRuntime;
+
     namespace json_sync_detail {
         class JsonSyncEngine;
     }
@@ -23,6 +25,7 @@ namespace LOICollection::data::sync {
     class JsonSyncSource final : public ISyncSource {
     public:
         JsonSyncSource();
+        explicit JsonSyncSource(SyncRuntime& runtime);
         ~JsonSyncSource() override;
 
         LOICOLLECTION_A_NDAPI static bool isSupportedDataset(std::string_view name) noexcept;
@@ -101,6 +104,7 @@ namespace LOICollection::data::sync {
         ) override;
 
     private:
+        SyncRuntime& mRuntime;
         std::shared_ptr<json_sync_detail::JsonSyncEngine> mEngine;
     };
 

@@ -128,11 +128,6 @@ namespace LOICollection::data::sync {
         return source_detail_ns::unsupported();
     }
 
-    SyncSourceRegistry& SyncSourceRegistry::getInstance() {
-        static SyncSourceRegistry instance;
-        return instance;
-    }
-
     void SyncSourceRegistry::registerSource(std::string const& kind, std::shared_ptr<ISyncSource> source) {
         if (!source)
             return;

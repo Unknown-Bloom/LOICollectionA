@@ -127,6 +127,6 @@ namespace LOICollection::data::sync::service_detail {
 
     std::shared_ptr<ISyncSource> SyncCore::sourceFor(DatasetState const& dataset) {
         std::string_view kind = dataset.kind.empty() ? std::string_view("sqlite") : std::string_view(dataset.kind);
-        return SyncSourceRegistry::getInstance().source(kind);
+        return this->runtime.sources().source(kind);
     }
 }

@@ -20,7 +20,8 @@ namespace SQLite {
 namespace LOICollection::data::sync {
     class IdentityStore {
     public:
-        LOICOLLECTION_A_NDAPI static IdentityStore& getInstance();
+        LOICOLLECTION_A_API IdentityStore();
+        LOICOLLECTION_A_API ~IdentityStore();
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> open(std::filesystem::path const& path);
         LOICOLLECTION_A_API void close();
@@ -41,9 +42,6 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_NDAPI static std::optional<std::string> xuidFromCanonical(std::string_view key);
 
     private:
-        IdentityStore();
-        ~IdentityStore();
-
         mutable std::shared_mutex mMapMutex;
         std::unordered_map<std::string, std::string> mByUuid;
         std::unordered_map<std::string, std::string> mByXuid;

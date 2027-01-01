@@ -146,7 +146,7 @@ namespace LOICollection {
                         return;
 
                     std::string uuid = player.getUuid().asString();
-                    data::sync::IdentityStore::getInstance().record(
+                    runtime.identities().record(
                         uuid, xuid, std::string(player.getRealName()), true
                     );
                     runtime.claimPlayer(xuid, uuid);

@@ -17,11 +17,6 @@ namespace LOICollection::data::sync {
     IdentityStore::IdentityStore() = default;
     IdentityStore::~IdentityStore() = default;
 
-    IdentityStore& IdentityStore::getInstance() {
-        static IdentityStore instance;
-        return instance;
-    }
-
     ll::Expected<void> IdentityStore::open(std::filesystem::path const& path) {
         std::lock_guard lock(this->mDbMutex);
 

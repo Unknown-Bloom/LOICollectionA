@@ -146,7 +146,7 @@ namespace LOICollection::data {
             return ll::makeStringError(maxKey.error().message());
 
         if (repo.store().syncEnabled())
-            LOICollection::data::sync::SyncRuntime::getInstance().registerTimeFold(repo.store(), name);
+            repo.store().syncRuntime()->registerTimeFold(repo.store(), name);
 
         return TimeFold(
             repo,

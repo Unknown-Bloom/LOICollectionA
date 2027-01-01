@@ -299,7 +299,7 @@ namespace LOICollection::data::sync::source {
             if (isTimeFoldTable(table))
                 return timeFoldSchema(dataset.name, table);
 
-            auto& runtime = SyncRuntime::getInstance();
+            auto& runtime = *dataset.store->syncRuntime();
             if (auto schema = runtime.findTableSchema(dataset.name, table); schema.has_value())
                 return *schema;
 
@@ -353,13 +353,14 @@ namespace LOICollection::data::sync::source {
             }
         }
 
-        std::string resolvePhysicalKey(TableSchema const& schema, std::string_view key) {
+        std::string resolvePhysicalKey(BlockStore& store, TableSchema const& schema, std::string_view key) {
             if (!schema.rowXuidSlot().has_value())
                 return std::string(key);
 
+            auto& runtime = *store.syncRuntime();
             if (key.starts_with("x:")) {
                 if (auto xuid = IdentityStore::xuidFromCanonical(key); xuid.has_value()) {
-                    if (auto local = IdentityStore::getInstance().localUuidOf(*xuid); local.has_value())
+                    if (auto local = runtime.identities().localUuidOf(*xuid); local.has_value())
                         return *local;
                 }
                 return std::string(key);
@@ -372,7 +373,7 @@ namespace LOICollection::data::sync::source {
                     auto digits = key.substr(2, separator - 2);
                     auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), node);
                     if (ec == std::errc() && ptr == digits.data() + digits.size()
-                        && node == SyncRuntime::getInstance().config().nodeId)
+                        && node == runtime.config().nodeId)
                         return std::string(key.substr(separator + 1));
                 }
                 return std::string(key);
@@ -474,7 +475,7 @@ namespace LOICollection::data::sync::source {
                         }
                     } else if (entry.core.has_value()) {
                         auto core = *entry.core;
-                        std::string physical = resolvePhysicalKey(entry.schema, cell.key);
+                        std::string physical = resolvePhysicalKey(*dataset.store, entry.schema, cell.key);
                         auto id = dataset.store->idOf(core.root(), physical);
                         if (id.has_value() && id->has_value()) {
                             auto state = dataset.store->stateOf(**id);
@@ -671,7 +672,7 @@ namespace LOICollection::data::sync::source {
             std::string physicalStorage;
             std::string_view physical = row.key;
             if (schema.rowXuidSlot().has_value()) {
-                physicalStorage = resolvePhysicalKey(schema, row.key);
+                physicalStorage = resolvePhysicalKey(*dataset.store, schema, row.key);
                 physical = physicalStorage;
             }
             CellVersion incomingVersion = incoming;
@@ -685,7 +686,7 @@ namespace LOICollection::data::sync::source {
                 if (!tombstone.has_value() && retention.has_value()
                     && Hlc{ incomingVersion.wall, incomingVersion.logic } < *retention) {
                     dataset.staleRejected.fetch_add(1);
-                    SyncRuntime::getInstance().recordStaleRejected();
+                    dataset.store->syncRuntime()->recordStaleRejected();
                     return false;
                 }
 
@@ -742,7 +743,7 @@ namespace LOICollection::data::sync::source {
                 if (!existing.has_value() && retention.has_value()
                     && Hlc{ cellVersion.wall, cellVersion.logic } < *retention) {
                     dataset.staleRejected.fetch_add(1);
-                    SyncRuntime::getInstance().recordStaleRejected();
+                    dataset.store->syncRuntime()->recordStaleRejected();
                     continue;
                 }
 
@@ -793,7 +794,7 @@ namespace LOICollection::data::sync::source {
                 if (!tombstone.has_value() && retention.has_value()
                     && Hlc{ incoming.wall, incoming.logic } < *retention) {
                     dataset.staleRejected.fetch_add(1);
-                    SyncRuntime::getInstance().recordStaleRejected();
+                    dataset.store->syncRuntime()->recordStaleRejected();
                     return false;
                 }
 
@@ -846,7 +847,7 @@ namespace LOICollection::data::sync::source {
                 if (!existing.has_value() && retention.has_value()
                     && Hlc{ cellVersion.wall, cellVersion.logic } < *retention) {
                     dataset.staleRejected.fetch_add(1);
-                    SyncRuntime::getInstance().recordStaleRejected();
+                    dataset.store->syncRuntime()->recordStaleRejected();
                     continue;
                 }
 
@@ -900,20 +901,24 @@ namespace LOICollection::data::sync::source {
 namespace LOICollection::data::sync {
     using namespace source::detail;
 
+    SqliteSyncSource::SqliteSyncSource() : mRuntime(SyncRuntime::getInstance()) {}
+
+    SqliteSyncSource::SqliteSyncSource(SyncRuntime& runtime) : mRuntime(runtime) {}
+
     std::string_view SqliteSyncSource::kind() const noexcept {
         return "sqlite";
     }
 
     ll::Expected<std::vector<std::string>> SqliteSyncSource::datasets() {
         std::vector<std::string> out;
-        for (auto* dataset : SyncRuntime::getInstance().datasets())
+        for (auto* dataset : this->mRuntime.datasets())
             if (dataset && dataset->store)
                 out.push_back(dataset->name);
         return out;
     }
 
     ll::Expected<void> SqliteSyncSource::apply(std::string_view datasetName, ChangeSet const& changeSet) {
-        auto* dataset = SyncRuntime::getInstance().dataset(datasetName);
+        auto* dataset = this->mRuntime.dataset(datasetName);
         if (!dataset)
             return ll::makeStringError("sync dataset is not mounted: " + std::string(datasetName));
         return source::applyChangeSet(*dataset, changeSet, true, true);
@@ -1030,14 +1035,14 @@ namespace LOICollection::data::sync {
             return ll::forwardError(committed.error());
         if (trimmed->has_value()) {
             if (removed > 0)
-                SyncRuntime::getInstance().recordJournalTrimmed(removed);
+                this->mRuntime.recordJournalTrimmed(removed);
             auto gc = source::detail::gcCells(dataset);
             if (!gc.has_value())
-                SyncRuntime::getInstance().logWarn(
+                this->mRuntime.logWarn(
                     "DatabaseSync cell gc failed: " + gc.error().message()
                 );
             else if (*gc > 0)
-                SyncRuntime::getInstance().recordCellGcRows(*gc);
+                this->mRuntime.recordCellGcRows(*gc);
         }
         return trimmed;
     }
@@ -1223,7 +1228,7 @@ namespace LOICollection::data::sync {
             }
             if (!entry->core.has_value())
                 continue;
-            auto physical = source::detail::resolvePhysicalKey(entry->schema, key.key);
+            auto physical = source::detail::resolvePhysicalKey(*dataset.store, entry->schema, key.key);
             auto id = source::detail::findRowId(conn, entry->core->root(), physical);
             if (!id.has_value())
                 continue;
@@ -1302,7 +1307,7 @@ namespace LOICollection::data::sync {
 
         RowExplanation out;
         RowAccessor rowMap;
-        std::string physical = resolvePhysicalKey(entry->schema, keyStr);
+        std::string physical = resolvePhysicalKey(*dataset.store, entry->schema, keyStr);
         if (entry->timeFold) {
             auto root = dataset.store->idOf(0, timeFoldRootName(table));
             if (!root.has_value())
@@ -1397,7 +1402,7 @@ namespace LOICollection::data::sync {
             if (isTimeFoldTable(table))
                 return timeFoldSchema(dataset, table);
 
-            if (auto schema = SyncRuntime::getInstance().findTableSchema(dataset, table); schema.has_value())
+            if (auto schema = store.syncRuntime()->findTableSchema(dataset, table); schema.has_value())
                 return *schema;
 
             auto stored = journal::readSchema(store, table);
@@ -1416,7 +1421,7 @@ namespace LOICollection::data::sync {
             if (!written.has_value())
                 return ll::forwardError(written.error());
 
-            if (auto* state = SyncRuntime::getInstance().dataset(dataset); state) {
+            if (auto* state = store.syncRuntime()->dataset(dataset); state) {
                 std::lock_guard lock(state->mutex);
                 auto& entry = state->tables[table];
                 if (entry.schema.name.empty()) {
@@ -1449,7 +1454,7 @@ namespace LOICollection::data::sync {
                         names.push_back(row.table);
                 }
             }
-            auto& runtime = SyncRuntime::getInstance();
+            auto& runtime = *dataset.store->syncRuntime();
             bool needOwner = false;
             prepared.tables.reserve(names.size());
             for (auto const& table : names) {
@@ -1542,6 +1547,7 @@ namespace LOICollection::data::sync {
                 });
             }
 
+            auto& runtime = *dataset.store->syncRuntime();
             CellVersion baseIncoming{ changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin, 0 };
             bool changed = false;
             for (auto const& row : changeSet.rows) {
@@ -1562,8 +1568,8 @@ namespace LOICollection::data::sync {
                 if (row.fence != 0) {
                     auto xuid = IdentityStore::xuidFromCanonical(row.key);
                     if (xuid.has_value()
-                        && !SyncRuntime::getInstance().acceptRemoteFence(*xuid, row.fence)) {
-                        SyncRuntime::getInstance().recordFenceRejected();
+                        && !runtime.acceptRemoteFence(*xuid, row.fence)) {
+                        runtime.recordFenceRejected();
                         continue;
                     }
                 }
@@ -1572,10 +1578,10 @@ namespace LOICollection::data::sync {
                     || (table.policy == SyncTablePolicy::SingleWriter
                         && incoming.node != table.owner)
                     || (table.policy == SyncTablePolicy::KeyOwner
-                        && incoming.node != SyncRuntime::getInstance().rowOwner(
+                        && incoming.node != runtime.rowOwner(
                             dataset.name, row.table, row.key
                         ))) {
-                    SyncRuntime::getInstance().recordPolicyRejected();
+                    runtime.recordPolicyRejected();
                     continue;
                 }
 
@@ -1591,9 +1597,9 @@ namespace LOICollection::data::sync {
                     return ll::forwardError(applied.error());
                 if (applied.value()) {
                     changed = true;
-                    SyncRuntime::getInstance().recordApplyRows();
+                    runtime.recordApplyRows();
                 } else {
-                    SyncRuntime::getInstance().recordApplySkipped();
+                    runtime.recordApplySkipped();
                 }
             }
 
@@ -1645,10 +1651,10 @@ namespace LOICollection::data::sync {
             if (!committed.has_value())
                 return ll::forwardError(committed.error());
             if (state.lwwOverwrites > 0)
-                SyncRuntime::getInstance().recordLwwOverwrites(state.lwwOverwrites);
+                dataset.store->syncRuntime()->recordLwwOverwrites(state.lwwOverwrites);
 
             if (!changeSet.rows.empty()) {
-                SyncRuntime::getInstance().observeHlc(dataset.name, changeSet.hlc);
+                dataset.store->syncRuntime()->observeHlc(dataset.name, changeSet.hlc);
                 if (applied.value())
                     bumpTypedTableRevision();
             }
@@ -1707,11 +1713,11 @@ namespace LOICollection::data::sync {
             if (!committed.has_value())
                 return ll::forwardError(committed.error());
             if (state.lwwOverwrites > 0)
-                SyncRuntime::getInstance().recordLwwOverwrites(state.lwwOverwrites);
+                dataset.store->syncRuntime()->recordLwwOverwrites(state.lwwOverwrites);
 
             for (auto const* changeSet : list)
                 if (!changeSet->rows.empty())
-                    SyncRuntime::getInstance().observeHlc(dataset.name, changeSet->hlc);
+                    dataset.store->syncRuntime()->observeHlc(dataset.name, changeSet->hlc);
             if (changed)
                 bumpTypedTableRevision();
             return {};
@@ -1774,7 +1780,7 @@ namespace LOICollection::data::sync {
                 if (rowXuidSlot.has_value()) {
                     auto name = schema.columns[*rowXuidSlot].name;
                     if (!cells.contains(name))
-                        if (auto xuid = IdentityStore::getInstance().xuidOf(rowKey); xuid.has_value())
+                        if (auto xuid = dataset.store->syncRuntime()->identities().xuidOf(rowKey); xuid.has_value())
                             cells[name] = *xuid;
                 }
                 for (auto const& [sourceSlot, xuidSlot] : refSlots) {
@@ -1784,7 +1790,7 @@ namespace LOICollection::data::sync {
                     auto sourceIt = cells.find(schema.columns[sourceSlot].name);
                     if (sourceIt == cells.end() || sourceIt->second.empty())
                         continue;
-                    if (auto xuid = IdentityStore::getInstance().xuidOf(sourceIt->second); xuid.has_value())
+                    if (auto xuid = dataset.store->syncRuntime()->identities().xuidOf(sourceIt->second); xuid.has_value())
                         cells[xuidName] = *xuid;
                 }
 
@@ -1992,7 +1998,7 @@ namespace LOICollection::data::sync {
                     auto it = data->find(name);
                     if (it != data->end() && !it->second.empty())
                         xuid = it->second;
-                    else if (auto known = IdentityStore::getInstance().xuidOf(rowKey); known.has_value())
+                    else if (auto known = dataset.store->syncRuntime()->identities().xuidOf(rowKey); known.has_value())
                         xuid = *known;
                 }
 
@@ -2003,7 +2009,7 @@ namespace LOICollection::data::sync {
                         change.key = rowKey;
                     else
                         change.key = IdentityStore::localKey(
-                            SyncRuntime::getInstance().config().nodeId, rowKey
+                            dataset.store->syncRuntime()->config().nodeId, rowKey
                         );
                 } else {
                     change.key = rowKey;
@@ -2072,7 +2078,7 @@ namespace LOICollection::data::sync {
 
             ll::Expected<std::vector<std::string>> snapshotTableNames(DatasetState& dataset) {
                 std::vector<std::string> tables;
-                for (auto const& entry : SyncRuntime::getInstance().tableList(dataset.name)) {
+                for (auto const& entry : dataset.store->syncRuntime()->tableList(dataset.name)) {
                     if (std::find(tables.begin(), tables.end(), entry.first) == tables.end())
                         tables.push_back(entry.first);
                 }
@@ -2125,7 +2131,7 @@ namespace LOICollection::data::sync {
                         keyExpr = "CASE WHEN COALESCE(s." + column + ",'')<>''"
                                   " THEN 'x:'||s." + column
                                   + " ELSE 'l:"
-                                  + std::to_string(SyncRuntime::getInstance().config().nodeId)
+                                  + std::to_string(dataset.store->syncRuntime()->config().nodeId)
                                   + ":'||b.name END";
                     }
                 }
@@ -2383,7 +2389,7 @@ namespace LOICollection::data::sync {
                     continue;
                 auto entry = ensureTable(dataset, table);
                 if (!entry.has_value()) {
-                    SyncRuntime::getInstance().logWarn(
+                    dataset.store->syncRuntime()->logWarn(
                         "DatabaseSync snapshot table '" + table + "' failed: "
                         + entry.error().message()
                     );
@@ -2396,7 +2402,7 @@ namespace LOICollection::data::sync {
                     dataset, *entry, table, onlyOrigin, startKey, limit - page.rows.size()
                 );
                 if (!rows.has_value()) {
-                    SyncRuntime::getInstance().logWarn(
+                    dataset.store->syncRuntime()->logWarn(
                         "DatabaseSync snapshot table '" + table + "' failed: "
                         + rows.error().message()
                     );

@@ -711,7 +711,7 @@ namespace LOICollection::data::sync {
 
         class JsonSyncEngine {
         public:
-            JsonSyncEngine() = default;
+            explicit JsonSyncEngine(SyncRuntime& runtime) : mRuntime(runtime) {}
 
             ll::Expected<void> open(std::filesystem::path const& dbPath, std::filesystem::path dataDir) {
                 std::lock_guard lock(this->mMutex);
@@ -751,7 +751,7 @@ namespace LOICollection::data::sync {
                 }
 
                 this->mDataDir = std::move(dataDir);
-                this->mNodeId = SyncRuntime::getInstance().config().nodeId;
+                this->mNodeId = this->mRuntime.config().nodeId;
                 if (this->mNodeId == 0)
                     this->mNodeId = 1;
                 return {};
@@ -777,7 +777,7 @@ namespace LOICollection::data::sync {
                 if (!this->mDb)
                     return;
 
-                auto nodeId = SyncRuntime::getInstance().config().nodeId;
+                auto nodeId = this->mRuntime.config().nodeId;
                 if (nodeId != 0)
                     this->mNodeId = nodeId;
 
@@ -991,7 +991,7 @@ namespace LOICollection::data::sync {
                             continue;
                         auto w = inst->writeSynced(merged);
                         if (!w.has_value())
-                            SyncRuntime::getInstance().logWarn(
+                            this->mRuntime.logWarn(
                                 "DatabaseSync failed to update claimed json file: " + w.error().message()
                             );
                     }
@@ -1321,7 +1321,7 @@ namespace LOICollection::data::sync {
                     floorStmt.exec();
                     txn.commit();
                     if (removed > 0)
-                        SyncRuntime::getInstance().recordJournalTrimmed(removed);
+                        this->mRuntime.recordJournalTrimmed(removed);
 
                     CompactionFloor floor;
                     floor.origin = origin;
@@ -1345,7 +1345,7 @@ namespace LOICollection::data::sync {
                 if (changeSets.empty())
                     return {};
 
-                auto& runtime = SyncRuntime::getInstance();
+                auto& runtime = this->mRuntime;
                 std::set<std::string> changedTables;
                 std::vector<std::pair<OriginId, std::size_t>> skippedOrigins;
                 Seq maxOwnSeq = 0;
@@ -1451,7 +1451,7 @@ namespace LOICollection::data::sync {
                             filtered.hlc = changeSet.hlc;
                             filtered.rows = localOrigin ? std::move(cleanRows) : changeSet.rows;
                             if (localOrigin) {
-                                auto identity = SyncRuntime::getInstance().ensureNodeIdentity();
+                                auto identity = this->mRuntime.ensureNodeIdentity();
                                 if (!identity.has_value())
                                     return ll::forwardError(identity.error());
                                 signChangeSet(dataset.name, filtered, *identity);
@@ -1529,7 +1529,7 @@ namespace LOICollection::data::sync {
                     dataset.lastSeq = std::max(dataset.lastSeq, maxOwnSeq);
                 }
                 for (auto const& [origin, skipped] : skippedOrigins) {
-                    SyncRuntime::getInstance().logWarn(
+                    this->mRuntime.logWarn(
                         "DatabaseSync json dataset '" + dataset.name + "' skipped "
                         + std::to_string(skipped) + " invalid rows from origin "
                         + std::to_string(origin)
@@ -1901,7 +1901,7 @@ namespace LOICollection::data::sync {
                         if (!sameFlatMap(matFlat, flattenJson(current, slot->isCdk))) {
                             auto w = storage->writeSynced(*mat);
                             if (!w.has_value()) {
-                                SyncRuntime::getInstance().logWarn(
+                                this->mRuntime.logWarn(
                                     "DatabaseSync failed to apply loaded json state: " + w.error().message()
                                 );
                             }
@@ -2136,14 +2136,14 @@ namespace LOICollection::data::sync {
                 if (rows.empty())
                     return {};
 
-                NodeId nodeId = SyncRuntime::getInstance().config().nodeId;
+                NodeId nodeId = this->mRuntime.config().nodeId;
                 if (nodeId == 0)
                     nodeId = this->mNodeId;
 
                 std::vector<RowChange> captured;
                 captured.reserve(rows.size());
                 for (auto const& row : rows) {
-                    auto policy = SyncRuntime::getInstance().tablePolicy(dataset.name, row.table);
+                    auto policy = this->mRuntime.tablePolicy(dataset.name, row.table);
                     if (policy == SyncTablePolicy::LocalOnly)
                         continue;
                     if (!enforceOwnership
@@ -2153,20 +2153,20 @@ namespace LOICollection::data::sync {
                         continue;
                     }
                     if (policy == SyncTablePolicy::SingleWriter) {
-                        NodeId owner = SyncRuntime::getInstance().tableOwner(dataset.name);
+                        NodeId owner = this->mRuntime.tableOwner(dataset.name);
                         if (owner != nodeId) {
-                            SyncRuntime::getInstance().recordPolicyRejected();
+                            this->mRuntime.recordPolicyRejected();
                             return ll::makeStringError(
                                 "single writer policy rejected local write for table " + row.table
                                 + " owned by node " + std::to_string(owner)
                             );
                         }
                     } else if (policy == SyncTablePolicy::KeyOwner) {
-                        NodeId owner = SyncRuntime::getInstance().rowOwner(
+                        NodeId owner = this->mRuntime.rowOwner(
                             dataset.name, row.table, row.key
                         );
                         if (owner != nodeId) {
-                            SyncRuntime::getInstance().recordPolicyRejected();
+                            this->mRuntime.recordPolicyRejected();
                             return ll::makeStringError(
                                 "key owner policy rejected local write for table " + row.table
                                 + " key " + row.key + " owned by node " + std::to_string(owner)
@@ -2261,7 +2261,7 @@ namespace LOICollection::data::sync {
                         cs.hlc = dataset.hlc.next();
                         cs.rows = batch;
 
-                        auto identity = SyncRuntime::getInstance().ensureNodeIdentity();
+                        auto identity = this->mRuntime.ensureNodeIdentity();
                         if (!identity.has_value())
                             return ll::forwardError(identity.error());
                         signChangeSet(dataset.name, cs, *identity);
@@ -2326,7 +2326,7 @@ namespace LOICollection::data::sync {
             }
 
             std::string logicalForPlayerLocked(std::string const& uuid, std::string const& encScript) const {
-                if (auto xuid = IdentityStore::getInstance().xuidOf(uuid); xuid.has_value() && !xuid->empty())
+                if (auto xuid = this->mRuntime.identities().xuidOf(uuid); xuid.has_value() && !xuid->empty())
                     return "playerdata/x-" + encodeComp(*xuid) + "/script-" + encScript + ".json";
                 return "playerdata/l-" + std::to_string(this->mNodeId) + "-" + encodeComp(uuid)
                     + "/script-" + encScript + ".json";
@@ -2560,7 +2560,7 @@ namespace LOICollection::data::sync {
                         std::string xuid;
                         if (!validEncSegment(owner.substr(2), &xuid))
                             return;
-                        auto localUuid = IdentityStore::getInstance().localUuidOf(xuid);
+                        auto localUuid = this->mRuntime.identities().localUuidOf(xuid);
                         if (!localUuid.has_value() || localUuid->empty())
                             return;
                         localRel = "playerdata/player-" + encodeComp(*localUuid) + "/" + fileName;
@@ -2587,7 +2587,7 @@ namespace LOICollection::data::sync {
                             continue;
                         auto w = inst->writeSynced(json);
                         if (!w.has_value())
-                            SyncRuntime::getInstance().logWarn(
+                            this->mRuntime.logWarn(
                                 "DatabaseSync failed to write synced json instance: " + w.error().message()
                             );
                     }
@@ -2595,7 +2595,7 @@ namespace LOICollection::data::sync {
                     auto path = this->mDataDir / "script" / std::filesystem::path(localRel);
                     auto saved = writeDiskJson(path, json);
                     if (!saved.has_value())
-                        SyncRuntime::getInstance().logWarn(
+                        this->mRuntime.logWarn(
                             "DatabaseSync failed to write synced json file: " + saved.error().message()
                         );
                 }
@@ -2604,6 +2604,7 @@ namespace LOICollection::data::sync {
                 slot->baseline = flattenJson(json, slot->isCdk);
             }
 
+            SyncRuntime& mRuntime;
             mutable std::mutex mMutex;
             std::unique_ptr<SQLite::Database> mDb;
             std::filesystem::path mDataDir;
@@ -2615,7 +2616,9 @@ namespace LOICollection::data::sync {
         };
     }
 
-    JsonSyncSource::JsonSyncSource() = default;
+    JsonSyncSource::JsonSyncSource() : mRuntime(SyncRuntime::getInstance()) {}
+
+    JsonSyncSource::JsonSyncSource(SyncRuntime& runtime) : mRuntime(runtime) {}
 
     JsonSyncSource::~JsonSyncSource() {
         this->closeEngine();
@@ -2636,14 +2639,14 @@ namespace LOICollection::data::sync {
     }
 
     ll::Expected<void> JsonSyncSource::apply(std::string_view dataset, ChangeSet const& changeSet) {
-        auto* state = SyncRuntime::getInstance().dataset(dataset);
+        auto* state = this->mRuntime.dataset(dataset);
         if (!state || state->kind != "json")
             return ll::makeStringError("json sync dataset is not registered: " + std::string(dataset));
         return this->applyBatch(*state, changeSet, true, true);
     }
 
     ll::Expected<void> JsonSyncSource::open(std::filesystem::path const& dbPath) {
-        auto engine = makeShared<json_sync_detail::JsonSyncEngine>();
+        auto engine = makeShared<json_sync_detail::JsonSyncEngine>(this->mRuntime);
         auto opened = engine->open(dbPath, dbPath.parent_path().parent_path());
         if (!opened.has_value())
             return ll::forwardError(opened.error());
@@ -2802,16 +2805,14 @@ namespace LOICollection::data::sync {
 
     namespace json_sync_detail {
         std::shared_ptr<JsonSyncEngine> hookEngine(std::string_view dataset) {
+            auto& runtime = SyncRuntime::getInstance();
             if (!dataset.empty()) {
-                auto& runtime = SyncRuntime::getInstance();
                 if (!runtime.enabled() || !runtime.config().hasDataset(dataset))
                     return {};
-            } else {
-                auto& runtime = SyncRuntime::getInstance();
-                if (!runtime.enabled())
-                    return {};
+            } else if (!runtime.enabled()) {
+                return {};
             }
-            auto src = std::static_pointer_cast<JsonSyncSource>(SyncSourceRegistry::getInstance().source("json"));
+            auto src = std::static_pointer_cast<JsonSyncSource>(runtime.sources().source("json"));
             if (!src)
                 return {};
             return src->engine();
