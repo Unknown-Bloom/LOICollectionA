@@ -336,6 +336,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
   - **显式 Pinning（最高强度）**：在 `Nodes[i].PublicKey` 填入对端 64 位 hex Ed25519 公钥。无论 `trusted_nodes.json` 如何，都只接受该公钥签名的握手。
   - **首次信任钉住（TOFU，`TrustOnFirstUse: true`，默认）**：对未填 `PublicKey` 的节点，第一次握手全因子验证通过后，把 `nodeId → Ed25519 公钥` 原子持久化到 `data/sync/trusted_nodes.json`（并发首次连接由文件锁内“先到先得、后到冲突拒绝”保护），并在日志打印钉住的公钥指纹供核对。此后所有重连强制要求公钥与首次钉住值一致——即使日后 `Secret` 泄露，攻击者没有首次那台服务器的 Ed25519 私钥也无法接入。信任库文件损坏时同步报错拒绝启动，不会退回 TOFU 重新学习。
   - **严格白名单模式（`TrustOnFirstUse: false`）**：禁止自动学习新公钥，只接受配置 `PublicKey` 或此前已写入 `trusted_nodes.json` 的公钥。
+  - **跨分支公钥公告**：静态脊树中非直连节点不会直接握手，节点在启动与每次连接就绪时广播自签名 `IdentityAnnounce`（`nodeId`、公钥与对该绑定的 Ed25519 签名）；接收方校验签名并确认与 `Nodes[].PublicKey` 及已钉住记录无冲突后钉住，并把经单播学到的公告继续向全网扩散。配置公钥始终优先，冲突公告被拒绝并计入 `verifyFailures`，中间节点无法替换他人公钥。
 
 ### 7.2 握手流程与完全前向保密（PFS）
 

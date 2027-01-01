@@ -742,6 +742,7 @@ namespace LOICollection::data::sync::service_detail {
         if (!this->mProbed) {
             this->mProbed = true;
             this->mLastProbe = now;
+            this->mLastDigest = now;
             for (auto dataset : this->mCore.runtime.datasets()) {
                 if (!dataset)
                     continue;
@@ -800,22 +801,21 @@ namespace LOICollection::data::sync::service_detail {
                     continue;
                 }
                 if (inbound.outstanding < 2 && this->mLink) {
-                    auto conn = this->mLink->connectionFor(inbound.provider);
-                    if (conn && conn->alive.load() && conn->ready.load()) {
-                        while (inbound.outstanding < 2 && inbound.requested < inbound.manifest.pageCount) {
-                            SyncMessage request;
-                            request.dataset = inbound.manifest.dataset;
-                            request.origin = inbound.manifest.origin;
-                            request.nodeId = this->mCore.config.nodeId;
-                            request.valueA = inbound.manifest.generation;
-                            request.valueB = inbound.requested;
-                            if (this->mControl)
-                                this->mControl->stamp(request);
-                            this->mLink->sendMessage(conn, MessageType::SnapshotPageRequest, request);
-                            inbound.requested += 1;
-                            inbound.outstanding += 1;
-                            inbound.updatedAt = now;
-                        }
+                    while (inbound.outstanding < 2 && inbound.requested < inbound.manifest.pageCount) {
+                        SyncMessage request;
+                        request.dataset = inbound.manifest.dataset;
+                        request.origin = inbound.manifest.origin;
+                        request.nodeId = this->mCore.config.nodeId;
+                        request.valueA = inbound.manifest.generation;
+                        request.valueB = inbound.requested;
+                        if (this->mControl)
+                            this->mControl->stamp(request);
+                        this->mLink->sendRouted(
+                            inbound.provider, MessageType::SnapshotPageRequest, request
+                        );
+                        inbound.requested += 1;
+                        inbound.outstanding += 1;
+                        inbound.updatedAt = now;
                     }
                 }
                 ++it;
@@ -1197,10 +1197,10 @@ namespace LOICollection::data::sync::service_detail {
         auto manifest = manifestFromMessage(message);
         if (manifest.dataset.empty() || manifest.origin == 0)
             return;
-        if (message.sourceNode != manifest.origin || conn->nodeId != manifest.origin) {
+        if (message.sourceNode != manifest.origin) {
             this->mCore.warnThrottled(
-                "snap-manifest-src:" + std::to_string(conn->nodeId),
-                "DatabaseSync rejected snapshot manifest from non-origin node " + std::to_string(conn->nodeId)
+                "snap-manifest-src:" + std::to_string(message.sourceNode),
+                "DatabaseSync rejected snapshot manifest claiming origin " + std::to_string(manifest.origin)
             );
             return;
         }
@@ -1294,7 +1294,7 @@ namespace LOICollection::data::sync::service_detail {
         page.changeSets.push_back(std::move(*changeSet));
         if (this->mControl)
             this->mControl->stamp(page);
-        this->mLink->sendMessage(conn, MessageType::SnapshotPage, page);
+        this->mLink->sendReply(conn, MessageType::SnapshotPage, page, message);
     }
 
     void SyncData::handleSnapshotPage(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
@@ -1328,7 +1328,9 @@ namespace LOICollection::data::sync::service_detail {
                 return;
             auto& inbound = it->second;
             if (inbound.manifest.pageCount == 0 || inbound.manifest.generation != generation
-                || inbound.provider != conn->nodeId || index >= inbound.manifest.pageCount)
+                || message.sourceNode != inbound.manifest.origin
+                || message.origin != inbound.manifest.origin
+                || index >= inbound.manifest.pageCount)
                 return;
             if (!inbound.pages.contains(index)) {
                 if (inbound.bytes + encoded->size() > this->mCore.config.repair.snapshotStageBytes)

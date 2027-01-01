@@ -292,19 +292,32 @@ namespace LOICollection::data::sync::service_detail {
                 this->dialNode(child);
         }
         if (parent.has_value() && !this->connectionFor(*parent)) {
-            auto candidates = this->mCore.topology.backupCandidates(selfId);
-            if (!candidates.empty()) {
-                auto slot = static_cast<std::size_t>(now / 700) % candidates.size();
-                auto candidate = candidates[slot];
-                bool connected = static_cast<bool>(this->connectionFor(candidate));
-                bool dialing = false;
-                {
-                    std::lock_guard lock(this->mConnMutex);
-                    dialing = this->mDialing.contains(candidate);
+            if (this->mParentMissingSince == 0)
+                this->mParentMissingSince = now;
+            if (now - this->mParentMissingSince >= 1500) {
+                auto candidates = this->mCore.topology.backupCandidates(selfId);
+                bool backupConnected = false;
+                for (auto candidate : candidates)
+                    if (this->connectionFor(candidate)) {
+                        backupConnected = true;
+                        break;
+                    }
+                if (!backupConnected && !candidates.empty()) {
+                    auto slot = static_cast<std::size_t>(now / 700) % candidates.size();
+                    auto candidate = candidates[slot];
+                    bool dialing = false;
+                    {
+                        std::lock_guard lock(this->mConnMutex);
+                        dialing = this->mDialing.contains(candidate);
+                    }
+                    if (!dialing)
+                        this->dialNode(candidate);
                 }
-                if (!connected && !dialing)
-                    this->dialNode(candidate);
             }
+        } else {
+            this->mParentMissingSince = 0;
+            if (parent.has_value())
+                this->pruneBackupConnections();
         }
         if (this->mControl) {
             auto tasks = this->mControl->tick(now);
@@ -321,6 +334,21 @@ namespace LOICollection::data::sync::service_detail {
             this->mData->tick(now);
         if (this->mCore.running.load() && !this->mCore.stopping.load())
             this->startMaintenance();
+    }
+
+    void SyncLink::pruneBackupConnections() {
+        auto selfId = this->mCore.config.nodeId;
+        auto tempParent = this->mControl ? this->mControl->temporaryParent() : NodeId{ 0 };
+        for (auto const& conn : this->connectionSnapshot()) {
+            if (!conn || !conn->initiator)
+                continue;
+            if (this->mCore.topology.isTreeNeighbor(selfId, conn->nodeId))
+                continue;
+            if (tempParent != 0 && tempParent == conn->nodeId)
+                continue;
+            conn->close();
+            this->onConnectionClosed(conn);
+        }
     }
 
     void SyncLink::dialNode(NodeId target) {
@@ -514,6 +542,7 @@ namespace LOICollection::data::sync::service_detail {
         auto tasks = this->mControl->connectionReadyTasks();
         for (auto const& task : tasks)
             this->sendMessage(conn, task.type, task.message);
+        this->mControl->announceSelf();
     }
 
     void SyncLink::onConnectionClosed(std::shared_ptr<Connection> const& conn) {
@@ -544,7 +573,7 @@ namespace LOICollection::data::sync::service_detail {
             return;
         bool start = false;
         auto priority = priorityOf(type);
-        auto result = conn->sealAndQueue(type, payload, priority, start);
+        auto result = conn->enqueueFrame(type, payload, priority, start);
         if (result == Connection::QueueResult::Failed) {
             conn->close();
             this->onConnectionClosed(conn);
@@ -665,7 +694,7 @@ namespace LOICollection::data::sync::service_detail {
         if (!conn || !conn->alive.load() || !conn->ready.load())
             return;
         bool start = false;
-        auto result = conn->sealAndQueue(MessageType::Pack, pack, FramePriority::Data, start);
+        auto result = conn->enqueueFrame(MessageType::Pack, pack, FramePriority::Data, start);
         if (result == Connection::QueueResult::Failed) {
             conn->close();
             this->onConnectionClosed(conn);
@@ -896,6 +925,9 @@ namespace LOICollection::data::sync::service_detail {
                 break;
             case MessageType::SpineAck:
                 if (this->mControl) this->mControl->handleSpineAck(conn, message);
+                break;
+            case MessageType::IdentityAnnounce:
+                if (this->mControl) this->mControl->handleIdentityAnnounce(conn, message);
                 break;
             case MessageType::FencePrepare:
                 if (this->mControl) this->mControl->handleFencePrepare(conn, message);

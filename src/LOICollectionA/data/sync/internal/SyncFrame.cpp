@@ -56,18 +56,6 @@ namespace LOICollection::data::sync::service_detail {
     Connection::Connection(std::shared_ptr<asio::io_context> context, asio::ip::tcp::socket socket)
         : strand(asio::make_strand(*context)), socket(std::move(socket)) {}
 
-    Connection::QueueResult Connection::sealAndQueue(
-        MessageType type, std::string_view payload, FramePriority priority, bool& startWrite
-    ) {
-        std::lock_guard lock(this->sendMutex);
-        auto sealed = this->session.seal(type, payload);
-        if (!sealed.has_value())
-            return QueueResult::Failed;
-        if (!this->enqueueSealed(*sealed, priority, startWrite))
-            return QueueResult::Full;
-        return QueueResult::Ok;
-    }
-
     bool Connection::openFrom(std::string_view body, FrameData& out) {
         std::lock_guard lock(this->recvMutex);
         auto frame = this->session.open(body);
@@ -77,66 +65,82 @@ namespace LOICollection::data::sync::service_detail {
         return true;
     }
 
-    bool Connection::enqueueSealed(std::string_view sealed, FramePriority priority, bool& startWrite) {
+    Connection::QueueResult Connection::enqueueFrame(
+        MessageType type, std::string_view payload, FramePriority priority, bool& startWrite
+    ) {
         constexpr std::size_t kControlReserve = 256u << 10;
+        constexpr std::size_t kFrameOverhead = 64;
         std::lock_guard lock(this->queueMutex);
         startWrite = false;
         if (this->queueClosed || !this->alive.load())
-            return false;
+            return QueueResult::Failed;
         auto total = this->controlBytes + this->dataBytes + this->snapshotBytes;
-        auto size = sealed.size();
+        auto size = payload.size() + kFrameOverhead;
         if (priority == FramePriority::Control) {
             if (this->controlBytes + size > kControlReserve)
-                return false;
+                return QueueResult::Full;
         } else if (total + size > this->queueLimit) {
-            return false;
+            return QueueResult::Full;
         }
-        std::string packet;
-        packet.reserve(size + 4);
-        putU32(packet, static_cast<std::uint32_t>(size));
-        packet.append(sealed);
+        QueuedFrame frame{ type, std::string(payload) };
         if (priority == FramePriority::Control) {
-            this->controlQueue.push_back(std::move(packet));
+            this->controlQueue.push_back(std::move(frame));
             this->controlBytes += size;
         } else if (priority == FramePriority::Data) {
-            this->dataQueue.push_back(std::move(packet));
+            this->dataQueue.push_back(std::move(frame));
             this->dataBytes += size;
         } else {
-            this->snapshotQueue.push_back(std::move(packet));
+            this->snapshotQueue.push_back(std::move(frame));
             this->snapshotBytes += size;
         }
         if (!this->writing) {
             this->writing = true;
             startWrite = true;
         }
-        return true;
+        return QueueResult::Ok;
     }
 
     bool Connection::dequeueSealed(std::string& out) {
-        std::lock_guard lock(this->queueMutex);
-        if (!this->controlQueue.empty()) {
-            out = std::move(this->controlQueue.front());
-            this->controlQueue.pop_front();
-            auto size = out.size() >= 4 ? out.size() - 4 : 0;
-            this->controlBytes = this->controlBytes >= size ? this->controlBytes - size : 0;
-            return true;
+        constexpr std::size_t kFrameOverhead = 64;
+        QueuedFrame frame;
+        {
+            std::lock_guard lock(this->queueMutex);
+            if (!this->controlQueue.empty()) {
+                frame = std::move(this->controlQueue.front());
+                this->controlQueue.pop_front();
+                this->controlBytes = this->controlBytes >= frame.payload.size() + kFrameOverhead
+                    ? this->controlBytes - (frame.payload.size() + kFrameOverhead) : 0;
+            } else if (!this->dataQueue.empty()) {
+                frame = std::move(this->dataQueue.front());
+                this->dataQueue.pop_front();
+                this->dataBytes = this->dataBytes >= frame.payload.size() + kFrameOverhead
+                    ? this->dataBytes - (frame.payload.size() + kFrameOverhead) : 0;
+            } else if (!this->snapshotQueue.empty()) {
+                frame = std::move(this->snapshotQueue.front());
+                this->snapshotQueue.pop_front();
+                this->snapshotBytes = this->snapshotBytes >= frame.payload.size() + kFrameOverhead
+                    ? this->snapshotBytes - (frame.payload.size() + kFrameOverhead) : 0;
+            } else {
+                this->writing = false;
+                return false;
+            }
         }
-        if (!this->dataQueue.empty()) {
-            out = std::move(this->dataQueue.front());
-            this->dataQueue.pop_front();
-            auto size = out.size() >= 4 ? out.size() - 4 : 0;
-            this->dataBytes = this->dataBytes >= size ? this->dataBytes - size : 0;
-            return true;
+        std::string sealed;
+        {
+            std::lock_guard lock(this->sendMutex);
+            auto result = this->session.seal(frame.type, frame.payload);
+            if (!result.has_value()) {
+                std::lock_guard queueLock(this->queueMutex);
+                this->writing = false;
+                return false;
+            }
+            sealed = std::move(*result);
         }
-        if (!this->snapshotQueue.empty()) {
-            out = std::move(this->snapshotQueue.front());
-            this->snapshotQueue.pop_front();
-            auto size = out.size() >= 4 ? out.size() - 4 : 0;
-            this->snapshotBytes = this->snapshotBytes >= size ? this->snapshotBytes - size : 0;
-            return true;
-        }
-        this->writing = false;
-        return false;
+        out.clear();
+        out.reserve(sealed.size() + 4);
+        putU32(out, static_cast<std::uint32_t>(sealed.size()));
+        out.append(sealed);
+        return true;
     }
 
     void Connection::markWriteDone() {

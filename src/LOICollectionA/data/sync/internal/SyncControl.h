@@ -56,6 +56,8 @@ namespace LOICollection::data::sync::service_detail {
         void handleHeartbeatAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
         void handleSpineAttach(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
         void handleSpineAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleIdentityAnnounce(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void announceSelf();
         void handleFencePrepare(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
         void handleFencePromise(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
         void handleFenceGrant(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
@@ -151,5 +153,7 @@ namespace LOICollection::data::sync::service_detail {
         std::unordered_map<std::string, FenceRequest> mFenceRequests;
         std::unordered_map<std::string, FenceWait> mFenceWaits;
         std::unordered_set<std::string> mFenceReady;
+        std::unordered_map<NodeId, SyncMessage> mIdentityAnnounces;
+        SyncMessage mSelfAnnounce;
     };
 }

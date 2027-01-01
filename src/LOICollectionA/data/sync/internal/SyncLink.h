@@ -97,6 +97,7 @@ namespace LOICollection::data::sync::service_detail {
         void handleAccept(asio::error_code ec, asio::ip::tcp::socket socket);
         void startMaintenance();
         void maintenance();
+        void pruneBackupConnections();
         void dialNode(NodeId target);
         void beginConnect(
             NodeId target, std::shared_ptr<asio::ip::tcp::socket> socket,
@@ -139,6 +140,7 @@ namespace LOICollection::data::sync::service_detail {
         std::unordered_map<NodeId, std::shared_ptr<Connection>> mConnections;
         std::unordered_set<NodeId> mDialing;
         std::int64_t mLastParentDial = 0;
+        std::int64_t mParentMissingSince = 0;
 
         std::mutex mHandshakeMutex;
         int mActiveHandshakes = 0;

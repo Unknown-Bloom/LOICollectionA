@@ -564,7 +564,7 @@ namespace LOICollection::data::sync {
         detail::ProtocolReader reader(body);
         std::uint32_t rawType = 0;
         FrameData frame;
-        if (!reader.u32(rawType) || rawType > static_cast<std::uint32_t>(MessageType::SnapshotManifestRequest))
+        if (!reader.u32(rawType) || rawType > static_cast<std::uint32_t>(MessageType::IdentityAnnounce))
             return ll::makeStringError("invalid frame type");
         frame.type = static_cast<MessageType>(rawType);
         if (!reader.bytes(frame.payload) || !reader.done())
@@ -771,7 +771,7 @@ namespace LOICollection::data::sync {
         std::uint32_t rawType = 0;
         for (int i = 0; i < 4; ++i)
             rawType |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(plain[i])) << (i * 8);
-        if (rawType == 0 || rawType > static_cast<std::uint32_t>(MessageType::SnapshotManifestRequest)) {
+        if (rawType == 0 || rawType > static_cast<std::uint32_t>(MessageType::IdentityAnnounce)) {
             SyncCrypto::wipe(plain.data(), plain.size());
             return ll::makeStringError("invalid secure frame type");
         }

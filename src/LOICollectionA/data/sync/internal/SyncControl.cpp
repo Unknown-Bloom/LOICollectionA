@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "LOICollectionA/data/sync/SyncCodec.h"
+#include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
 #include "LOICollectionA/data/sync/SyncSource.h"
 #include "LOICollectionA/data/sync/internal/SyncControl.h"
@@ -47,6 +48,21 @@ namespace LOICollection::data::sync::service_detail {
                 out.emplace_back(origin, seq);
             return out;
         }
+
+        std::string identityPayload(NodeId node, std::array<std::uint8_t, 32> const& publicKey) {
+            std::string out = "LOI-SYNC-IDENTITY-V2";
+            for (int shift = 56; shift >= 0; shift -= 8)
+                out.push_back(static_cast<char>((node >> shift) & 0xff));
+            out.append(reinterpret_cast<char const*>(publicKey.data()), publicKey.size());
+            return out;
+        }
+
+        bool isZeroKey(std::array<std::uint8_t, 32> const& key) {
+            for (auto byte : key)
+                if (byte != 0)
+                    return false;
+            return true;
+        }
     }
 
     SyncControl::SyncControl(SyncCore& core) : mCore(core) {}
@@ -86,6 +102,18 @@ namespace LOICollection::data::sync::service_detail {
         this->mFenceReady.clear();
         this->mFences.clear();
         this->loadFencesLocked();
+        this->mIdentityAnnounces.clear();
+        this->mSelfAnnounce = SyncMessage{};
+        if (!isZeroKey(this->mCore.identity.publicKey)) {
+            this->mSelfAnnounce.nodeId = this->mCore.config.nodeId;
+            this->mSelfAnnounce.sourceNode = this->mCore.config.nodeId;
+            this->mSelfAnnounce.hash = this->mCore.identity.publicKey;
+            this->mSelfAnnounce.signature = SyncCrypto::sign(
+                identityPayload(this->mSelfAnnounce.nodeId, this->mSelfAnnounce.hash),
+                this->mCore.identity.secretKey
+            );
+            this->mIdentityAnnounces.emplace(this->mCore.config.nodeId, this->mSelfAnnounce);
+        }
         this->mStartedAt = steadyMs();
         this->mElectionDeadline = this->nextElectionDeadline();
     }
@@ -372,9 +400,100 @@ namespace LOICollection::data::sync::service_detail {
     std::vector<Task> SyncControl::connectionReadyTasks() {
         std::lock_guard lock(this->mControlMutex);
         std::vector<Task> tasks;
+        for (auto const& [node, announce] : this->mIdentityAnnounces) {
+            (void)node;
+            tasks.push_back(Task{ {}, 0, MessageType::IdentityAnnounce, announce });
+        }
         if (this->mIsLeader)
             tasks.push_back(Task{ {}, 0, MessageType::Heartbeat, this->heartbeatMessageLocked() });
         return tasks;
+    }
+
+    void SyncControl::announceSelf() {
+        if (!this->mLink)
+            return;
+        SyncMessage announce;
+        {
+            std::lock_guard lock(this->mControlMutex);
+            if (this->mSelfAnnounce.nodeId == 0)
+                return;
+            announce = this->mSelfAnnounce;
+        }
+        this->mLink->broadcast(MessageType::IdentityAnnounce, announce);
+    }
+
+    void SyncControl::handleIdentityAnnounce(
+        std::shared_ptr<Connection> const& conn, SyncMessage const& message
+    ) {
+        (void)conn;
+        auto node = message.nodeId;
+        if (node == 0 || !this->mCore.isAllowedNode(node) || isZeroKey(message.hash))
+            return;
+        auto const publicKey = message.hash;
+        bool configured = false;
+        if (auto nodeCfg = this->mCore.config.findNode(node); nodeCfg && !nodeCfg->publicKey.empty()) {
+            auto expected = SyncCrypto::fromHex32(nodeCfg->publicKey);
+            if (!expected.has_value() || *expected != publicKey) {
+                this->mCore.runtime.recordVerifyFailure();
+                this->mCore.warnThrottled(
+                    "identity-mismatch:" + std::to_string(node),
+                    "DatabaseSync rejected identity announcement for node " + std::to_string(node)
+                );
+                return;
+            }
+            configured = true;
+        }
+        if (!SyncCrypto::verify(message.signature, identityPayload(node, publicKey), publicKey)) {
+            this->mCore.runtime.recordVerifyFailure();
+            this->mCore.warnThrottled(
+                "identity-sig:" + std::to_string(node),
+                "DatabaseSync rejected identity announcement with invalid signature for node "
+                + std::to_string(node)
+            );
+            return;
+        }
+        {
+            std::lock_guard lock(this->mControlMutex);
+            auto it = this->mIdentityAnnounces.find(node);
+            if (it != this->mIdentityAnnounces.end()) {
+                if (it->second.hash == publicKey)
+                    return;
+                this->mCore.runtime.recordVerifyFailure();
+                this->mCore.warnThrottled(
+                    "identity-conflict:" + std::to_string(node),
+                    "DatabaseSync rejected conflicting identity announcement for node "
+                    + std::to_string(node)
+                );
+                return;
+            }
+        }
+        if (!configured
+            && !this->mCore.trustStore.verifyOrPin(
+                node, publicKey, this->mCore.config.trustOnFirstUse, true
+            )) {
+            this->mCore.runtime.recordVerifyFailure();
+            this->mCore.warnThrottled(
+                "identity-pin:" + std::to_string(node),
+                "DatabaseSync rejected identity announcement conflicting with pinned key for node "
+                + std::to_string(node)
+            );
+            return;
+        }
+        bool learned = false;
+        {
+            std::lock_guard lock(this->mControlMutex);
+            if (!this->mIdentityAnnounces.contains(node)) {
+                this->mIdentityAnnounces.emplace(node, message);
+                learned = true;
+            }
+        }
+        if (!learned)
+            return;
+        this->mCore.runtime.logInfo(
+            "DatabaseSync learned public key for node " + std::to_string(node)
+        );
+        if (message.ttl <= 1 && message.targetNode != 0 && this->mLink)
+            this->mLink->broadcast(MessageType::IdentityAnnounce, message);
     }
 
     bool SyncControl::validLeaderProofsLocked(SyncMessage const& message) const {

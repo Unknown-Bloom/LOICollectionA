@@ -70,10 +70,15 @@ namespace LOICollection::data::sync::service_detail {
         std::mutex sendMutex;
         std::mutex recvMutex;
 
+        struct QueuedFrame {
+            MessageType type = MessageType::Error;
+            std::string payload;
+        };
+
         std::mutex queueMutex;
-        std::deque<std::string> controlQueue;
-        std::deque<std::string> dataQueue;
-        std::deque<std::string> snapshotQueue;
+        std::deque<QueuedFrame> controlQueue;
+        std::deque<QueuedFrame> dataQueue;
+        std::deque<QueuedFrame> snapshotQueue;
         std::size_t controlBytes = 0;
         std::size_t dataBytes = 0;
         std::size_t snapshotBytes = 0;
@@ -101,11 +106,10 @@ namespace LOICollection::data::sync::service_detail {
             Failed
         };
 
-        QueueResult sealAndQueue(
+        QueueResult enqueueFrame(
             MessageType type, std::string_view payload, FramePriority priority, bool& startWrite
         );
         bool openFrom(std::string_view body, FrameData& out);
-        bool enqueueSealed(std::string_view sealed, FramePriority priority, bool& startWrite);
         bool dequeueSealed(std::string& out);
         void markWriteDone();
         std::size_t queuedBytes() const noexcept;

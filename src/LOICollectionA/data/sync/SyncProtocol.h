@@ -50,7 +50,8 @@ namespace LOICollection::data::sync {
         SnapshotManifest = 39,
         SnapshotPageRequest = 40,
         SnapshotPage = 41,
-        SnapshotManifestRequest = 42
+        SnapshotManifestRequest = 42,
+        IdentityAnnounce = 43
     };
 
     struct HandshakePeer {
