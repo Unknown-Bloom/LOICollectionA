@@ -1058,7 +1058,7 @@ namespace LOICollection::data::sync {
                     return ll::makeStringError("json sync store is not open");
                 try {
                     SQLite::Statement stmt(
-                        *this->mDb, "DELETE FROM js_journal WHERE ds=? AND origin=? AND seq<=?"
+                        *this->mDb, "DELETE FROM js_journal WHERE ds=? AND origin=? AND seq<?"
                     );
                     stmt.bind(1, dataset.name);
                     stmt.bind(2, static_cast<long long>(origin));

@@ -420,7 +420,7 @@
 启用步骤：
 
 1. 为每台服务器分配互不重复的 `NodeId` 与监听端口，在所有服务器的 `Nodes` 中列出全部成员（包含自己）；
-2. 为所有服务器设置相同且不少于 32 字节的高熵 `Secret`（推荐 `openssl rand -hex 32`），放通节点间的 TCP 监听端口（建议防火墙仅放行集群节点 IP）。传输加密采用 libsodium 套件（Ed25519 双向签名 + 临时 X25519 ECDHE 前向保密 + XChaCha20-Poly1305 AEAD）：每台服务器首次启动自动生成 `data/sync/node_identity.key`，公钥打印在日志 `DatabaseSync node Ed25519 public key`；默认 `TrustOnFirstUse` 会在首次连接双向验证通过后把对端公钥永久钉住到 `data/sync/trusted_nodes.json`（也可预先把各节点公钥填入 `Nodes.PublicKey` 强制钉住）。注意：旧版明文 PSK 握手已不兼容，升级时需全集群同步升级并重启。每个变更集都带作者 Ed25519 签名并绑定数据集名，接收端按 `origin` 的钉住公钥验签后才入队；快照仅在没有主动请求过的会话中拒收，避免伪造 `SnapshotEnd` 篡改同步水位；
+2. 为所有服务器设置相同且不少于 32 字节的高熵 `Secret`（推荐 `openssl rand -hex 32`），放通节点间的 TCP 监听端口（建议防火墙仅放行集群节点 IP）。传输加密采用 libsodium 套件（Ed25519 双向签名 + 临时 X25519 ECDHE 前向保密 + XChaCha20-Poly1305 AEAD）：每台服务器首次启动自动生成 `data/sync/node_identity.key`，公钥打印在日志 `DatabaseSync node Ed25519 public key`；默认 `TrustOnFirstUse` 会在首次连接双向验证通过后把对端公钥永久钉住到 `data/sync/trusted_nodes.json`（也可预先把各节点公钥填入 `Nodes.PublicKey` 强制钉住）。注意：旧版明文 PSK 握手已不兼容，升级时需全集群同步升级并重启。每个变更集都带作者 Ed25519 签名并绑定数据集名，接收端按 `origin` 的钉住公钥验签后才入队；快照仅在没有主动请求过的会话中拒收，且 `SnapshotEnd` 的每个水位项必须附带对应来源的签名变更集作证，避免伪造或虚报 `SnapshotEnd` 篡改、压制同步水位；
 3. 将 `Enabled` 设为 `true` 并重启服务器；建议投票节点数量为奇数；
 4. 首次启用前备份 `data` 目录。各节点已有数据会在首次同步时按单元格 LWW 合并，不会删除整个数据库。
 

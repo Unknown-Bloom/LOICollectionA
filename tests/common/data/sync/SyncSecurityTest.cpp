@@ -287,6 +287,33 @@ TEST(SyncSecurityV2Test, ChangeSetSignatureBindsDatasetAndDetectsTamper) {
     EXPECT_FALSE(verifyChangeSetSignature("data:economy", tamperedVersion, identity.publicKey));
 }
 
+TEST(SyncSecurityV2Test, SnapshotCheckpointProofBindsOriginSeqAndRoundTrips) {
+    using namespace LOICollection::data::sync;
+
+    auto identity = SyncCrypto::generateIdentity();
+    ChangeSet checkpoint;
+    checkpoint.origin = 11;
+    checkpoint.seq = 42;
+    checkpoint.hlc = Hlc{ 1700000000000, 3 };
+    signChangeSet("data:economy", checkpoint, identity);
+    EXPECT_TRUE(verifyChangeSetSignature("data:economy", checkpoint, identity.publicKey));
+    EXPECT_FALSE(verifyChangeSetSignature("data:warehouse", checkpoint, identity.publicKey));
+
+    auto encoded = encodeChangeSet(checkpoint);
+    ASSERT_TRUE(encoded.has_value());
+    auto decoded = decodeChangeSet(*encoded);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_TRUE(verifyChangeSetSignature("data:economy", *decoded, identity.publicKey));
+
+    auto otherOrigin = checkpoint;
+    otherOrigin.origin = 12;
+    EXPECT_FALSE(verifyChangeSetSignature("data:economy", otherOrigin, identity.publicKey));
+
+    auto otherSeq = checkpoint;
+    otherSeq.seq = 43;
+    EXPECT_FALSE(verifyChangeSetSignature("data:economy", otherSeq, identity.publicKey));
+}
+
 TEST(SyncSecurityV2Test, VoteProofBindsTermCandidateAndRoundTrips) {
     using namespace LOICollection::data::sync;
 

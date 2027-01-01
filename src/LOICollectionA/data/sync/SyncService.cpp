@@ -1998,9 +1998,30 @@ namespace LOICollection::data::sync {
                 return;
 
             std::vector<std::pair<OriginId, Seq>> appliedAtStart;
+            std::vector<ChangeSet> proofs;
             auto appliedSnapshot = src->listApplied(*dataset);
-            if (appliedSnapshot.has_value())
-                appliedAtStart = std::move(appliedSnapshot.value());
+            if (appliedSnapshot.has_value()) {
+                for (auto const& [origin, seq] : appliedSnapshot.value()) {
+                    if (origin == 0 || seq == 0)
+                        continue;
+                    auto entries = src->readJournal(*dataset, origin, seq, seq, 1);
+                    if (entries.has_value() && !entries->empty()
+                        && (*entries)[0].origin == origin && (*entries)[0].seq == seq) {
+                        proofs.push_back(std::move((*entries)[0]));
+                        appliedAtStart.emplace_back(origin, seq);
+                        continue;
+                    }
+                    if (origin != this->config.nodeId)
+                        continue;
+                    ChangeSet checkpoint;
+                    checkpoint.origin = origin;
+                    checkpoint.seq = seq;
+                    checkpoint.hlc = this->runtime.nextHlc(dataset->name);
+                    signChangeSet(dataset->name, checkpoint, this->identity);
+                    proofs.push_back(std::move(checkpoint));
+                    appliedAtStart.emplace_back(origin, seq);
+                }
+            }
 
             auto token = this->newSnapshotToken();
             SyncMessage begin;
@@ -2069,6 +2090,7 @@ namespace LOICollection::data::sync {
                 end.leaderId = this->leaderId;
             }
             end.applied = std::move(appliedAtStart);
+            end.changeSets = std::move(proofs);
             this->sendMessage(conn, MessageType::SnapshotEnd, std::move(end));
         }
 
@@ -2221,14 +2243,36 @@ namespace LOICollection::data::sync {
                 return;
             }
 
-            std::vector<std::pair<OriginId, Seq>> accepted;
+            std::set<std::pair<OriginId, Seq>> wanted;
             for (auto const& [origin, seq] : message.applied) {
                 if (origin == 0 || origin == this->config.nodeId || seq == 0)
                     continue;
                 if (!this->isAllowedNode(origin))
                     continue;
-                accepted.emplace_back(origin, seq);
+                wanted.emplace(origin, seq);
             }
+            std::map<std::pair<OriginId, Seq>, ChangeSet> proofs;
+            std::set<std::pair<OriginId, Seq>> attempted;
+            for (auto const& candidate : message.changeSets) {
+                auto key = std::pair{ candidate.origin, candidate.seq };
+                if (!wanted.contains(key) || proofs.contains(key) || !attempted.emplace(key).second)
+                    continue;
+                auto publicKey = this->publicKeyFor(candidate.origin);
+                if (publicKey.has_value()
+                    && verifyChangeSetSignature(dataset->name, candidate, *publicKey))
+                    proofs.emplace(key, candidate);
+            }
+            if (proofs.size() < wanted.size()) {
+                this->warnThrottled(
+                    "snap-end-proof:" + std::to_string(conn->nodeId),
+                    "DatabaseSync ignored snapshot end watermark without origin proof from node "
+                    + std::to_string(conn->nodeId)
+                );
+            }
+            std::vector<std::pair<std::pair<OriginId, Seq>, ChangeSet>> verified;
+            verified.reserve(proofs.size());
+            for (auto& [key, proof] : proofs)
+                verified.emplace_back(key, std::move(proof));
 
             auto src = this->sourceFor(*dataset);
             if (!src)
@@ -2236,6 +2280,18 @@ namespace LOICollection::data::sync {
 
             {
                 std::lock_guard applyLock(this->applyMutex);
+                std::vector<std::pair<OriginId, Seq>> accepted;
+                for (auto const& [entry, proof] : verified) {
+                    auto stored = src->applyBatch(*dataset, proof, true, false);
+                    if (!stored.has_value()) {
+                        this->warnThrottled(
+                            "snap-proof:" + std::to_string(conn->nodeId),
+                            "DatabaseSync snapshot proof store failed: " + stored.error().message()
+                        );
+                        continue;
+                    }
+                    accepted.push_back(entry);
+                }
                 ApplyGuard guard;
                 auto written = src->writeAppliedBatch(*dataset, accepted);
                 if (!written.has_value()) {

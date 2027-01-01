@@ -96,9 +96,10 @@
 ### 3.4 快照与日志裁剪
 
 - 节点落后太多、所需区间已被裁剪时，会向对端发送 `SnapshotRequest`，对端以 `SnapshotBegin → SnapshotChunk → SnapshotEnd` 分块发送各表的当前行集；快照行同样按单元格 LWW 合并，应用幂等。
-- **快照会话状态机**：接收方仅在已主动发出 `SnapshotRequest` 后接受 `SnapshotBegin`，并用随机令牌绑定本次会话；后续 `SnapshotChunk` 与 `SnapshotEnd` 必须携带同一令牌且处于接收态，未请求、令牌不符或重复结束的快照帧一律拒收并限频告警。快照块内 `ChangeSet.origin` 必须等于提供快照的对端，行级 origin、`CellVersion.node` 必须在 `Nodes` 白名单内且 HLC 不得超前于本地窗口；`SnapshotEnd` 的 `applied` 先按白名单（成员且非本机、非 0）过滤，再于会话结束时原子写入水位。会话 30 秒无进展自动失效，允许重新请求。
+- **快照会话状态机**：接收方仅在已主动发出 `SnapshotRequest` 后接受 `SnapshotBegin`，并用随机令牌绑定本次会话；后续 `SnapshotChunk` 与 `SnapshotEnd` 必须携带同一令牌且处于接收态，未请求、令牌不符或重复结束的快照帧一律拒收并限频告警。快照块内 `ChangeSet.origin` 必须等于提供快照的对端，行级 origin、`CellVersion.node` 必须在 `Nodes` 白名单内且 HLC 不得超前于本地窗口；`SnapshotEnd` 的 `applied` 先按白名单（成员且非本机、非 0）过滤，且每一项都必须附带对应 `origin` 的签名 `ChangeSet`（同数据集、`origin`、`seq`）作为水位证明，才会在会话结束时原子写入水位；无法出示证明的水位项被忽略并限频告警。会话 30 秒无进展自动失效，允许重新请求。
 - **快照块签名**：每个 `SnapshotChunk` 的 `ChangeSet` 由快照提供方按其节点身份私钥签名（域分离载荷含数据集名、`origin`、HLC 与全部行），接收方用 `conn->nodeId` 的钉住公钥逐块验签；未签名、签名不符或公钥未钉住的块整块拒收并限频告警。该签名证明快照块确由该对端签发且内容未被篡改；被请求的快照源仍被视为该数据集的快照权威，因此仅应向可信上游节点发起快照请求。
-- 主服周期性计算日志裁剪水位：对每个 `origin` 取本地与所有已知节点已应用序号的最小值，裁剪该水位以下的日志，并受 `Journal.RetentionHours` / `Journal.MaxEntries` 约束。
+- **快照水位证明**：`SnapshotEnd.changeSets` 携带每个 `applied` 项对应的最新签名 `ChangeSet`（各 `origin` 私钥签发），接收方用该 `origin` 的钉住公钥验签并核对 `origin`/`seq`，通过后把该 `ChangeSet` 记入本地日志再推进水位。提供方无法伪造其他 `origin` 的签名，也无法凭空抬高序号，因此单个恶意节点不能借 `SnapshotEnd` 永久压制其他来源的增量与水位；提供方自身日志被裁剪时，以自己的身份为最新水位补签一条空行 `ChangeSet`。
+- 主服周期性计算日志裁剪水位：对每个 `origin` 取本地与所有已知节点已应用序号的最小值，裁剪该水位以下但至少保留最新一条日志（作为快照水位证明与增量衔接锚点），并受 `Journal.RetentionHours` / `Journal.MaxEntries` 约束。
 - 裁剪只发生在主服且要求所有节点均已上报已应用向量；未知节点不会导致日志被误删。
 
 ### 3.5 聚合表（TimeFold）

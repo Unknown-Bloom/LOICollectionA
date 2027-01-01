@@ -383,7 +383,7 @@ namespace LOICollection::data::sync::journal {
         return execPrepared(
             conn,
             "syncJournalTrim",
-            "DELETE FROM _sync_journal WHERE origin=? AND seq<=?",
+            "DELETE FROM _sync_journal WHERE origin=? AND seq<?",
             {
                 intParam(static_cast<std::int64_t>(origin)),
                 intParam(static_cast<std::int64_t>(upTo))
