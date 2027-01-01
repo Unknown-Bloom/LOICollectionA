@@ -118,6 +118,8 @@ namespace LOICollection::data::sync::service_detail {
         std::mutex mCacheMutex;
         std::unordered_map<std::string, std::deque<BatchCacheEntry>> mBatchCache;
         std::size_t mBatchCacheEntries = 0;
+        std::unordered_set<std::string> mSeenPackKeys;
+        std::deque<std::string> mSeenPackOrder;
 
         std::mutex mSnapshotMutex;
         std::unordered_map<std::string, SnapshotOutbound> mSnapshotOut;

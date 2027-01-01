@@ -530,9 +530,32 @@ namespace LOICollection::data::sync::service_detail {
             DatasetState* dataset = nullptr;
             std::vector<ChangeSet> changes;
         };
+        auto packKey = [](BatchHeader const& header) {
+            std::string key = header.dataset;
+            key.push_back(':');
+            key += std::to_string(header.origin);
+            key.push_back(':');
+            key += std::to_string(header.firstSeq);
+            key.push_back(':');
+            key += std::to_string(header.lastSeq);
+            key.push_back(':');
+            for (std::size_t i = 0; i < 16 && i < header.root.size(); ++i) {
+                static constexpr char kHex[] = "0123456789abcdef";
+                key.push_back(kHex[header.root[i] >> 4]);
+                key.push_back(kHex[header.root[i] & 0x0f]);
+            }
+            return key;
+        };
         std::vector<Accepted> accepted;
+        std::vector<BatchEnvelope> forwardable;
         for (auto const& envelope : *decoded) {
             auto const& header = envelope.header;
+            auto key = packKey(header);
+            {
+                std::lock_guard lock(this->mCacheMutex);
+                if (this->mSeenPackKeys.contains(key))
+                    continue;
+            }
             if (!this->mCore.config.hasDataset(header.dataset))
                 continue;
             auto dataset = this->mCore.runtime.dataset(header.dataset);
@@ -598,11 +621,24 @@ namespace LOICollection::data::sync::service_detail {
                 this->cacheBatch(header.dataset, record, nowSteady);
             }
             anyAccepted = true;
+            {
+                std::lock_guard lock(this->mCacheMutex);
+                if (this->mSeenPackKeys.insert(key).second) {
+                    this->mSeenPackOrder.push_back(key);
+                    while (this->mSeenPackOrder.size() > 1024) {
+                        this->mSeenPackKeys.erase(this->mSeenPackOrder.front());
+                        this->mSeenPackOrder.pop_front();
+                    }
+                }
+            }
+            forwardable.push_back(envelope);
             accepted.push_back(Accepted{ dataset, std::move(changes) });
         }
         if (!anyAccepted)
             return;
-        this->mLink->forwardPack(payload, conn->nodeId);
+        auto filteredPack = encodePack(forwardable);
+        if (filteredPack.has_value())
+            this->mLink->forwardPack(*filteredPack, conn->nodeId);
         for (auto& item : accepted)
             this->ingestChangeSets(*item.dataset, conn->nodeId, item.changes);
     }

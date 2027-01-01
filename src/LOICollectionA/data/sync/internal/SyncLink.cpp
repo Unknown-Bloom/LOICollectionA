@@ -845,7 +845,7 @@ namespace LOICollection::data::sync::service_detail {
             forwarded.ttl = message.ttl - 1;
             this->forwardMessage(conn, frame.type, forwarded);
         }
-        if (this->isControlMessage(frame.type)) {
+        if (this->isControlMessage(frame.type) && frame.type != MessageType::DigestSummary) {
             try {
                 this->dispatchMessage(conn, frame.type, message);
             } catch (...) {

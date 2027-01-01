@@ -796,8 +796,6 @@ namespace LOICollection::data::sync::service_detail {
         if (message.flag) {
             if (!this->mLink)
                 return;
-            if (this->mCore.config.playerFence.mode != "Quorum")
-                return;
             std::uint64_t fence = 0;
             NodeId holder = message.nodeId;
             bool start = false;
@@ -980,6 +978,13 @@ namespace LOICollection::data::sync::service_detail {
             return;
         }
         this->persistFenceLocked(message.text, message.valueA, message.origin);
+        if (this->mCore.config.playerFence.mode == "BestEffort"
+            && message.origin == this->mCore.config.nodeId) {
+            FenceWait wait;
+            wait.fence = message.valueA;
+            wait.deadline = steadyMs() + std::max(1, this->mCore.config.playerFence.timeoutMs);
+            this->mFenceWaits[message.text] = std::move(wait);
+        }
     }
 
     SyncControl::FenceState SyncControl::fenceState(std::string const& xuid) {
