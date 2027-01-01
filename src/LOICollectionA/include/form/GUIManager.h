@@ -66,6 +66,9 @@ namespace LOICollection::form {
 
         LOICOLLECTION_A_NDAPI static GUIManager& getInstance();
 
+        LOICOLLECTION_A_API   void start();
+        LOICOLLECTION_A_API   void stop();
+
         LOICOLLECTION_A_API   ll::Expected<void> load(const std::string& id, const std::string& path);
         LOICOLLECTION_A_API   ll::Expected<void> execute(const std::string& id);
         LOICOLLECTION_A_API   ll::Expected<void> open(

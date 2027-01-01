@@ -18,6 +18,9 @@
 #include <ll/api/Expected.h>
 #include <ll/api/io/Logger.h>
 #include <ll/api/io/LoggerRegistry.h>
+#include <ll/api/event/EventBus.h>
+#include <ll/api/event/ListenerBase.h>
+#include <ll/api/event/player/PlayerDisconnectEvent.h>
 #include <ll/api/ui/form/CustomForm.h>
 #include <ll/api/ui/form/MessageBox.h>
 
@@ -186,6 +189,7 @@ namespace LOICollection::form {
     struct GUIManager::Impl {
         mutable std::shared_mutex mMutex;
         std::mutex mLoadMutex;
+        ll::event::ListenerPtr mPlayerDisconnectListener;
 
         std::unordered_map<std::string, std::shared_ptr<frontend::ir::Chunk>> cache;
         std::unordered_map<std::string, std::unordered_map<std::string, std::shared_ptr<frontend::GlobalsTable>>> globals;
@@ -273,6 +277,25 @@ namespace LOICollection::form {
     GUIManager& GUIManager::getInstance() {
         static GUIManager instance;
         return instance;
+    }
+
+    void GUIManager::start() {
+        if (this->mImpl->mPlayerDisconnectListener)
+            return;
+
+        this->mImpl->mPlayerDisconnectListener = ll::event::EventBus::getInstance()
+            .emplaceListener<ll::event::PlayerDisconnectEvent>([](ll::event::PlayerDisconnectEvent& event) -> void {
+                GUIManager::getInstance().releasePlayerUI(event.self());
+            });
+    }
+
+    void GUIManager::stop() {
+        if (this->mImpl->mPlayerDisconnectListener) {
+            ll::event::EventBus::getInstance().removeListener(this->mImpl->mPlayerDisconnectListener);
+            this->mImpl->mPlayerDisconnectListener.reset();
+        }
+
+        this->releaseAllUI();
     }
 
     ll::Expected<std::string> GUIManager::readFile(const std::string& path) {
