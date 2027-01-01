@@ -99,7 +99,7 @@ namespace LOICollection::data::sync {
         for (auto const& item : this->tablePolicies) {
             if (item.dataset.empty() || item.table.empty())
                 return ll::makeStringError("database sync table policy target is empty");
-            if (static_cast<std::uint8_t>(item.policy) > static_cast<std::uint8_t>(SyncTablePolicy::LocalOnly))
+            if (static_cast<std::uint8_t>(item.policy) > static_cast<std::uint8_t>(SyncTablePolicy::KeyOwner))
                 return ll::makeStringError("database sync table policy is invalid");
         }
 

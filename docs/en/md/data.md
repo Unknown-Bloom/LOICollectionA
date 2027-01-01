@@ -343,7 +343,7 @@ When you upgrade the plugin version, newly added configuration items are automat
                 "AlertThrottleSeconds": 300, // Minimum throttle between failure/lag alerts (in seconds)
                 "LagWarnMs": 5000 // Apply lag alert threshold (in milliseconds)
             },
-            "Policies": [] // Optional table policy declarations: Dataset / Table / Policy (Lww, SingleWriter, LocalOnly)
+            "Policies": [] // Optional table policy declarations: Dataset / Table / Policy (Lww, SingleWriter, KeyOwner, LocalOnly)
         }
     },
     "ClientConfig": { // Client configuration (only takes effect for client targets)
@@ -447,7 +447,7 @@ Since 1.19.0, multiple server instances can form a cluster through `ServerConfig
 | `Journal.*` | `72` / `200000` | Journal retention hours and maximum entry count |
 | `Transport.*` | see example | Batch byte budget and maximum frame size |
 | `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | Periodic diagnostics interval, failure/lag alert throttle (seconds), and lag alert threshold (ms) |
-| `Policies` | `[]` | Table policy declaration array; each entry has `Dataset`, `Table`, and `Policy` (`Lww` / `SingleWriter` / `LocalOnly`) |
+| `Policies` | `[]` | Table policy declaration array; each entry has `Dataset`, `Table`, and `Policy` (`Lww` / `SingleWriter` / `KeyOwner` / `LocalOnly`) |
 
 Enabling steps:
 

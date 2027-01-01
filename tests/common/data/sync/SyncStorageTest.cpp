@@ -1179,6 +1179,97 @@ TEST(SyncStorageTest, PolicySingleWriterRejectsNonOwnerAndExplainRow) {
     EXPECT_NE(text.find("dataset testds"), std::string::npos);
 }
 
+TEST(SyncStorageTest, PolicyKeyOwnerEnforcesPerKeyWriter) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
+    sync_test_support::Env env("policy-keyowner", 1, 2);
+    ASSERT_TRUE(env.repo != nullptr) << env.error;
+    auto& store = env.repo->store();
+    auto* dataset = SyncRuntime::getInstance().dataset("testds");
+    ASSERT_NE(dataset, nullptr);
+    auto table = Table::open(store, "Players");
+    ASSERT_TRUE(table.has_value()) << table.error().message();
+    auto& runtime = SyncRuntime::getInstance();
+    runtime.setTablePolicy("testds", "Players", SyncTablePolicy::KeyOwner);
+
+    std::string ownedBy1;
+    std::string ownedBy2;
+    for (int i = 1; i <= 500 && (ownedBy1.empty() || ownedBy2.empty()); ++i) {
+        auto key = "x:" + std::to_string(9000 + i);
+        auto owner = runtime.rowOwner("testds", "Players", key);
+        if (owner == 1 && ownedBy1.empty())
+            ownedBy1 = key;
+        if (owner == 2 && ownedBy2.empty())
+            ownedBy2 = key;
+    }
+    ASSERT_FALSE(ownedBy1.empty());
+    ASSERT_FALSE(ownedBy2.empty());
+
+    auto beforeAccept = runtime.metrics();
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(2, 1, 6000, {
+            upsertRow("Players", ownedBy2, {
+                textCell(0, "OwnedByTwo"), textCell(2, ownedBy2.substr(2))
+            })
+        }),
+        true, true
+    ).has_value());
+    auto afterAccept = runtime.metrics();
+    EXPECT_EQ(afterAccept.policyRejected, beforeAccept.policyRejected);
+    EXPECT_EQ(afterAccept.applyRows, beforeAccept.applyRows + 1);
+    auto accepted = table->getRow(ownedBy2);
+    ASSERT_TRUE(accepted.has_value());
+    EXPECT_EQ(accepted->at("name"), "OwnedByTwo");
+
+    auto beforeWrong = runtime.metrics();
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(1, 1, 7000, {
+            upsertRow("Players", ownedBy2, {
+                textCell(0, "Hijack"), textCell(2, ownedBy2.substr(2))
+            })
+        }),
+        true, true
+    ).has_value());
+    auto afterWrong = runtime.metrics();
+    EXPECT_EQ(afterWrong.policyRejected, beforeWrong.policyRejected + 1);
+    EXPECT_EQ(afterWrong.applyRows, beforeWrong.applyRows);
+    EXPECT_EQ(table->getRow(ownedBy2)->at("name"), "OwnedByTwo");
+
+    auto beforeForeignKey = runtime.metrics();
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(2, 1, 7100, {
+            upsertRow("Players", ownedBy1, {
+                textCell(0, "WrongOwner"), textCell(2, ownedBy1.substr(2))
+            })
+        }),
+        true, true
+    ).has_value());
+    auto afterForeignKey = runtime.metrics();
+    EXPECT_EQ(afterForeignKey.policyRejected, beforeForeignKey.policyRejected + 1);
+    EXPECT_EQ(afterForeignKey.applyRows, beforeForeignKey.applyRows);
+    EXPECT_FALSE(table->has(ownedBy1).value());
+
+    auto xuid1 = ownedBy1.substr(2);
+    auto xuid2 = ownedBy2.substr(2);
+    IdentityStore::getInstance().record("uuid-own-1", xuid1, "Own1", true);
+    IdentityStore::getInstance().record("uuid-own-2", xuid2, "Own2", true);
+
+    auto denied = table->set("uuid-own-2", Col::name, std::string("LocalDenied"));
+    EXPECT_FALSE(denied.has_value());
+    EXPECT_FALSE(table->has("uuid-own-2").value());
+
+    auto allowed = table->set("uuid-own-1", Col::name, std::string("LocalAllowed"));
+    ASSERT_TRUE(allowed.has_value()) << allowed.error().message();
+    auto local = table->getRow("uuid-own-1");
+    ASSERT_TRUE(local.has_value());
+    EXPECT_EQ(local->at("name"), "LocalAllowed");
+}
+
 TEST(SyncStorageTest, SyncConfigValidationChecksDiagnosticsAndPolicies) {
     using namespace LOICollection::data::sync;
 

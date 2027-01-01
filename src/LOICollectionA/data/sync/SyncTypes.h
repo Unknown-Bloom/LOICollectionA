@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -110,8 +111,18 @@ namespace LOICollection::data::sync {
     enum class SyncTablePolicy : std::uint8_t {
         Lww = 0,
         SingleWriter = 1,
-        LocalOnly = 2
+        LocalOnly = 2,
+        KeyOwner = 3
     };
+
+    [[nodiscard]] LOICOLLECTION_A_NDAPI std::uint64_t ownershipScore(
+        std::string_view dataset, std::string_view table, std::string_view key, NodeId node
+    ) noexcept;
+
+    [[nodiscard]] LOICOLLECTION_A_NDAPI NodeId selectRowOwner(
+        std::string_view dataset, std::string_view table, std::string_view key,
+        std::span<NodeId const> nodes, NodeId fallback
+    ) noexcept;
 
     struct ColumnExplanation {
         std::string column;

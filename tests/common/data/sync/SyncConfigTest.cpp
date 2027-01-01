@@ -134,3 +134,13 @@ TEST(SyncConfigTest, RejectsUnknownTablePolicy) {
     );
     EXPECT_FALSE(config.validate().has_value());
 }
+
+TEST(SyncConfigTest, AcceptsKeyOwnerTablePolicy) {
+    auto config = sync_config_test::validConfig();
+    config.tablePolicies.push_back(
+        LOICollection::data::sync::SyncTablePolicyConfig{
+            "data:market", "orders", LOICollection::data::sync::SyncTablePolicy::KeyOwner
+        }
+    );
+    EXPECT_TRUE(config.validate().has_value());
+}

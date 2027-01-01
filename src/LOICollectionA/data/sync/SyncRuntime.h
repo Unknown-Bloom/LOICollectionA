@@ -131,6 +131,9 @@ namespace LOICollection::data::sync {
             std::string_view dataset, std::string_view table
         ) const;
         LOICOLLECTION_A_NDAPI NodeId tableOwner(std::string_view dataset) const;
+        LOICOLLECTION_A_NDAPI NodeId rowOwner(
+            std::string_view dataset, std::string_view table, std::string_view key
+        ) const;
 
         LOICOLLECTION_A_API void recordApplyRows(std::uint64_t count = 1);
         LOICOLLECTION_A_API void recordApplySkipped(std::uint64_t count = 1);

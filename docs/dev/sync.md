@@ -142,18 +142,19 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 
 ### 3.7 可同步表策略与设计约束
 
-`SyncTablePolicy` 默认 `Lww`，可通过配置 `DatabaseSync.Policies`（每项 `Dataset` / `Table` / `Policy`，`Policy` 取 `Lww`、`SingleWriter`、`LocalOnly`）或代码 `SyncRuntime::setTablePolicy(dataset, table, policy)` 声明；`tablePolicy()` 查询当前策略，`tableOwner(dataset)` 固定取配置 `Nodes` 列表首个节点的 ID（列表为空回退本节点、`config.nodeId`），规则固定不随选举变化。
+`SyncTablePolicy` 默认 `Lww`，可通过配置 `DatabaseSync.Policies`（每项 `Dataset` / `Table` / `Policy`，`Policy` 取 `Lww`、`SingleWriter`、`KeyOwner`、`LocalOnly`）或代码 `SyncRuntime::setTablePolicy(dataset, table, policy)` 声明；`tablePolicy()` 查询当前策略，`tableOwner(dataset)` 固定取配置 `Nodes` 列表首个节点的 ID（列表为空回退本节点、`config.nodeId`），规则固定不随选举变化。
 
 - `LocalOnly`：捕获路径（含 SQLite `recordRow` 与 JSON `commitLocalRowsLocked`）跳过该表，不写日志、不产生 `ChangeSet`；应用路径遇到该表远端行直接拒绝并累加 `policyRejected`（本地捕获跳过不计数）。
-- `SingleWriter`：应用路径只接受有效写入来源 `row.origin`（行未带 `origin` 时取 `ChangeSet.origin`/版本 node）等于表 owner 的行，其余拒绝并累加 `policyRejected`；快照行携带的是快照提供方节点 `origin`，因此 `SingleWriter` 表的快照应由 owner 提供，非 owner 本地写入也应避免（对端会拒绝）。
+- `SingleWriter`：应用路径只接受有效写入来源 `row.origin`（行未带 `origin` 时取 `ChangeSet.origin`/版本 node）等于表 owner 的行，其余拒绝并累加 `policyRejected`；捕获路径与 JSON 本地提交同样拒绝非 owner 的本地写入（回滚并累加 `policyRejected`）。快照行携带的是快照提供方节点 `origin`，因此 `SingleWriter` 表的快照应由 owner 提供。
+- `KeyOwner`：按 `(dataset, table, key)` 使用 rendezvous 哈希在配置 `Nodes` 中确定该行的唯一归属节点（结果与节点在配置中的顺序无关、跨节点一致），`SyncRuntime::rowOwner(dataset, table, key)` 可查询归属。捕获路径与 JSON 本地提交只允许归属节点写入该行，否则回滚并累加 `policyRejected`；应用路径只接受有效写入来源等于该行归属节点的行，其余拒绝并累加 `policyRejected`。同一行在任意时刻只有一个写者，不产生 LWW 覆盖或丢失更新；适合余额、库存、挂单等按行共享的可变状态，但要求业务把写入路由到归属节点，且同一事务只能修改归属本节点的行（`l:<nodeId>:...` 本地行也按此规则判定，建议为 `KeyOwner` 表提供稳定跨服键如 `x:<xuid>` 或业务唯一键）。
 - `Lww`：执行第 3.2 节的单元格 LWW 与墓碑规则，无额外限制。
 
 可同步表设计约束：
 
 - **禁止非交换写**：同步传输的是最终绝对值，业务不得把 `col = col + delta`、`max(col, x)` 等依赖执行顺序/执行次数的相对写暴露给同步层（TimeFold 已在捕获层改写为绝对值）；需要累加的语义应拆成独立事件行或单写者维护。
-- **金额/库存使用单写者或预留**：余额、库存、货币等不可并发的字段应声明为 `SingleWriter` 并由 owner 统一写入，或使用预留/流水账（先扣减自己节点的预留额度再写绝对值），避免并发 LWW 覆盖造成超卖或丢失更新。
+- **金额/库存使用单写者或预留**：余额、库存、货币等不可并发的字段应声明为 `SingleWriter` 并由 owner 统一写入、声明为 `KeyOwner` 并按行路由到归属节点写入，或使用预留/流水账（先扣减自己节点的预留额度再写绝对值），避免并发 LWW 覆盖造成超卖或丢失更新。
 - **唯一键冲突胜出规则**：不同节点同时插入相同规范行键时不做业务合并，按逐单元格 LWW 裁决，版本 `(wall, logic, node)` 较大者胜出（`wall` 相同比 `logic`，再比 `node`）；唯一键/索引约束由业务层设计，冲突的失败结果可能在收敛后以胜出方为准。
-- **策略适用场景**：`SingleWriter` 适合单一权威维护的余额、计数、配置开关等全局单写表；`LocalOnly` 适合本机缓存、日志、仅本服有效的状态；`Lww` 适合可交换的独立字段（玩家资料、公告、集合成员等）。策略只约束同步层，不替代业务事务与权限校验。
+- **策略适用场景**：`SingleWriter` 适合单一权威维护的全局配置开关或整表单写表；`KeyOwner` 适合按行共享、不可丢失更新的余额、库存、挂单、计数等可变状态；`LocalOnly` 适合本机缓存、日志、仅本服有效的状态；`Lww` 适合可交换的独立字段（玩家资料、公告、集合成员等）。策略只约束同步层，不替代业务事务与权限校验。
 
 
 ## 4. 身份模型（XUID）
@@ -282,7 +283,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | `PlayerFence.Mode` / `TimeoutMs` / `BatchWindowMs` | `"Off"` / `1500` / `10` | 玩家写栅栏模式（`Off` / `BestEffort` / `Quorum`）、超时与 leader 合批窗口；启用后需业务写入通过捕获层校验 |
 | `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | 周期诊断日志间隔（秒）、失败/滞后告警最小节流间隔（秒，0 表示不节流）、应用滞后告警阈值（毫秒） |
 | `Diagnostics.Format` | `"Text"` | 周期诊断日志格式：`Text` 为单行键值对，`Json` 为单行 JSON（字段与 `metrics()` 对齐，含每数据集 `appliedVector` / `floorVector`） |
-| `Policies` | `[]` | 表同步策略声明，每项 `{ "Dataset": "...", "Table": "...", "Policy": "Lww" | "SingleWriter" | "LocalOnly" }`；与代码 `setTablePolicy` 等价，见 3.7 节 |
+| `Policies` | `[]` | 表同步策略声明，每项 `{ "Dataset": "...", "Table": "...", "Policy": "Lww" | "SingleWriter" | "KeyOwner" | "LocalOnly" }`；与代码 `setTablePolicy` 等价，见 3.7 节 |
 
 部署要求：
 
@@ -417,7 +418,7 @@ JSON 数据集不使用上述业务库内系统表，统一存放在 `data/sync/
 
 - `SyncCryptoTest`：SHA-256、HMAC-SHA256、ChaCha20 标准向量；
 - `SyncProtocolTest`：`ChangeSet` / `SyncMessage` 编解码往返，`SecureSession` 篡改帧拒绝与重放拒绝；
-- `SyncStorageTest`：外层事务合并嵌套保存点与回滚丢弃、双库日志收敛与玩家认领、TimeFold 绝对值捕获与应用、压缩 floor 与日志区间推进、分页快照与整表结果一致、版本表 GC 与过期写入护栏、批量版本预载（普通表与 TimeFold 表）、`LocalOnly` 捕获过滤与远端拒绝、`SingleWriter` owner 判定/拒绝计数与 `explainRow` 版本/墓碑、指标与 `diagnostics()` 文本、配置校验（诊断与策略字段）、两节点两数据集日志双向收敛以及 `SyncRuntime::start()`/`stop()` 后调度线程可干净回收。
+- `SyncStorageTest`：外层事务合并嵌套保存点与回滚丢弃、双库日志收敛与玩家认领、TimeFold 绝对值捕获与应用、压缩 floor 与日志区间推进、分页快照与整表结果一致、版本表 GC 与过期写入护栏、批量版本预载（普通表与 TimeFold 表）、`LocalOnly` 捕获过滤与远端拒绝、`SingleWriter` owner 判定/拒绝计数、`KeyOwner` 逐行归属判定/远端拒绝/本地写入回滚与 `explainRow` 版本/墓碑、指标与 `diagnostics()` 文本、配置校验（诊断与策略字段）、两节点两数据集日志双向收敛以及 `SyncRuntime::start()`/`stop()` 后调度线程可干净回收。
 
 `tests/common/data/sync/SyncSecurityTest.cpp` 覆盖协议 v2 安全路径（握手 v3）：HKDF-SHA256 RFC 5869 官方向量、Ed25519 身份文件持久化与篡改拒绝、X25519 ECDH 与 PSK/签名绑定（含 `authProof` / 响应方签名载荷不依赖 `masterKey`、发起方 `pskProof` 绑定 `masterKey`、旧握手版本拒绝）、XChaCha20-Poly1305 `SecureSession` 密文隐藏类型、epoch/密文篡改拒绝不污染接收状态、跨 Rekey 连续通信、TOFU 首次钉住持久化与重启后公钥锁定，以及变更集签名的数据集绑定与单元格/序号/行级版本篡改检测。
 

@@ -343,7 +343,7 @@
                 "AlertThrottleSeconds": 300, // 失败/滞后告警的最小节流间隔（单位为秒）
                 "LagWarnMs": 5000 // 应用滞后告警阈值（单位为毫秒）
             },
-            "Policies": [] // 可选的表同步策略声明：Dataset / Table / Policy（Lww、SingleWriter、LocalOnly）
+            "Policies": [] // 可选的表同步策略声明：Dataset / Table / Policy（Lww、SingleWriter、KeyOwner、LocalOnly）
         }
     },
     "ClientConfig": { // 客户端配置（仅在客户端目标下生效）
@@ -448,7 +448,7 @@
 | `Journal.*` | `72` / `200000` | 变更日志保留时长与最大条数 |
 | `Transport.*` | 见示例 | 批次字节预算、单帧最大字节数 |
 | `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | 周期诊断日志间隔、失败/滞后告警节流间隔（秒）与滞后告警阈值（毫秒） |
-| `Policies` | `[]` | 表同步策略声明数组，每项含 `Dataset`、`Table`、`Policy`（`Lww` / `SingleWriter` / `LocalOnly`） |
+| `Policies` | `[]` | 表同步策略声明数组，每项含 `Dataset`、`Table`、`Policy`（`Lww` / `SingleWriter` / `KeyOwner` / `LocalOnly`） |
 
 启用步骤：
 

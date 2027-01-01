@@ -101,6 +101,8 @@ namespace LOICollection {
                 policy.policy = data::sync::SyncTablePolicy::SingleWriter;
             else if (item.Policy == "LocalOnly")
                 policy.policy = data::sync::SyncTablePolicy::LocalOnly;
+            else if (item.Policy == "KeyOwner")
+                policy.policy = data::sync::SyncTablePolicy::KeyOwner;
             else
                 policy.policy = data::sync::SyncTablePolicy::Lww;
             syncConfig.tablePolicies.push_back(std::move(policy));

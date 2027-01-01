@@ -760,6 +760,26 @@ namespace LOICollection::data::sync {
         return this->mConfig.nodes.empty() ? this->mConfig.nodeId : this->mConfig.nodes.front().id;
     }
 
+    NodeId SyncRuntime::rowOwner(
+        std::string_view dataset, std::string_view table, std::string_view key
+    ) const {
+        std::lock_guard lock(this->mMutex);
+        if (this->mConfig.nodes.empty())
+            return this->mConfig.nodeId;
+        NodeId best = 0;
+        std::uint64_t bestScore = 0;
+        for (auto const& node : this->mConfig.nodes) {
+            if (node.id == 0)
+                continue;
+            auto score = ownershipScore(dataset, table, key, node.id);
+            if (best == 0 || score > bestScore || (score == bestScore && node.id < best)) {
+                best = node.id;
+                bestScore = score;
+            }
+        }
+        return best == 0 ? this->mConfig.nodeId : best;
+    }
+
     void SyncRuntime::recordApplyRows(std::uint64_t count) {
         this->mApplyRows.fetch_add(count);
     }

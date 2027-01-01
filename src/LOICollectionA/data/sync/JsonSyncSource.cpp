@@ -863,7 +863,7 @@ namespace LOICollection::data::sync {
                         rows.push_back(makeUpsertRow(tbl, key, entry.tag, entry.val));
                     }
 
-                    auto written = this->commitLocalRowsLocked(dataset, rows);
+                    auto written = this->commitLocalRowsLocked(dataset, rows, false);
                     if (!written.has_value())
                         return ll::forwardError(written.error());
 
@@ -1412,6 +1412,13 @@ namespace LOICollection::data::sync {
                             }
                             if (policy == SyncTablePolicy::SingleWriter
                                 && parsed->version.node != runtime.tableOwner(dataset.name)) {
+                                runtime.recordPolicyRejected();
+                                continue;
+                            }
+                            if (policy == SyncTablePolicy::KeyOwner
+                                && parsed->version.node != runtime.rowOwner(
+                                    dataset.name, row.table, row.key
+                                )) {
                                 runtime.recordPolicyRejected();
                                 continue;
                             }
@@ -2123,16 +2130,51 @@ namespace LOICollection::data::sync {
                 stmt.exec();
             }
 
-            ll::Expected<void> commitLocalRowsLocked(DatasetState& dataset, std::vector<RowChange> const& rows) {
+            ll::Expected<void> commitLocalRowsLocked(
+                DatasetState& dataset, std::vector<RowChange> const& rows, bool enforceOwnership = true
+            ) {
                 if (rows.empty())
                     return {};
 
+                NodeId nodeId = SyncRuntime::getInstance().config().nodeId;
+                if (nodeId == 0)
+                    nodeId = this->mNodeId;
+
                 std::vector<RowChange> captured;
                 captured.reserve(rows.size());
-                for (auto const& row : rows)
-                    if (SyncRuntime::getInstance().tablePolicy(dataset.name, row.table)
-                        != SyncTablePolicy::LocalOnly)
+                for (auto const& row : rows) {
+                    auto policy = SyncRuntime::getInstance().tablePolicy(dataset.name, row.table);
+                    if (policy == SyncTablePolicy::LocalOnly)
+                        continue;
+                    if (!enforceOwnership
+                        && (policy == SyncTablePolicy::SingleWriter
+                            || policy == SyncTablePolicy::KeyOwner)) {
                         captured.push_back(row);
+                        continue;
+                    }
+                    if (policy == SyncTablePolicy::SingleWriter) {
+                        NodeId owner = SyncRuntime::getInstance().tableOwner(dataset.name);
+                        if (owner != nodeId) {
+                            SyncRuntime::getInstance().recordPolicyRejected();
+                            return ll::makeStringError(
+                                "single writer policy rejected local write for table " + row.table
+                                + " owned by node " + std::to_string(owner)
+                            );
+                        }
+                    } else if (policy == SyncTablePolicy::KeyOwner) {
+                        NodeId owner = SyncRuntime::getInstance().rowOwner(
+                            dataset.name, row.table, row.key
+                        );
+                        if (owner != nodeId) {
+                            SyncRuntime::getInstance().recordPolicyRejected();
+                            return ll::makeStringError(
+                                "key owner policy rejected local write for table " + row.table
+                                + " key " + row.key + " owned by node " + std::to_string(owner)
+                            );
+                        }
+                    }
+                    captured.push_back(row);
+                }
                 if (captured.empty())
                     return {};
 
@@ -2155,9 +2197,6 @@ namespace LOICollection::data::sync {
                 if (!current.empty())
                     batches.push_back(std::move(current));
 
-                NodeId nodeId = SyncRuntime::getInstance().config().nodeId;
-                if (nodeId == 0)
-                    nodeId = this->mNodeId;
                 Seq lastSeq = 0;
 
                 try {

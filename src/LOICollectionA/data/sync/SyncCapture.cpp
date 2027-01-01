@@ -151,7 +151,28 @@ namespace LOICollection::data::sync {
 
                 auto& runtime = SyncRuntime::getInstance();
                 auto const& datasetName = this->mContext->datasetName;
+                NodeId localNode = runtime.config().nodeId;
                 for (auto& row : this->mContext->rows) {
+                    auto policy = runtime.tablePolicy(datasetName, row.table);
+                    if (policy == SyncTablePolicy::SingleWriter) {
+                        NodeId owner = runtime.tableOwner(datasetName);
+                        if (owner != localNode) {
+                            runtime.recordPolicyRejected();
+                            return ll::makeStringError(
+                                "single writer policy rejected local write for table " + row.table
+                                + " owned by node " + std::to_string(owner)
+                            );
+                        }
+                    } else if (policy == SyncTablePolicy::KeyOwner) {
+                        NodeId owner = runtime.rowOwner(datasetName, row.table, row.key);
+                        if (owner != localNode) {
+                            runtime.recordPolicyRejected();
+                            return ll::makeStringError(
+                                "key owner policy rejected local write for table " + row.table
+                                + " key " + row.key + " owned by node " + std::to_string(owner)
+                            );
+                        }
+                    }
                     auto xuid = IdentityStore::xuidFromCanonical(row.key);
                     if (!xuid.has_value())
                         continue;

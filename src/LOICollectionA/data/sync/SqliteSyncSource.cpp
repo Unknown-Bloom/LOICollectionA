@@ -1570,7 +1570,11 @@ namespace LOICollection::data::sync {
 
                 if (table.policy == SyncTablePolicy::LocalOnly
                     || (table.policy == SyncTablePolicy::SingleWriter
-                        && incoming.node != table.owner)) {
+                        && incoming.node != table.owner)
+                    || (table.policy == SyncTablePolicy::KeyOwner
+                        && incoming.node != SyncRuntime::getInstance().rowOwner(
+                            dataset.name, row.table, row.key
+                        ))) {
                     SyncRuntime::getInstance().recordPolicyRejected();
                     continue;
                 }
