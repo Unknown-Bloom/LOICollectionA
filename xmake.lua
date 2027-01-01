@@ -2,6 +2,39 @@ add_rules("mode.debug", "mode.release")
 
 add_repositories("liteldev-repo https://github.com/LiteLDev/xmake-repo.git")
 
+package("libsodium")
+    set_homepage("https://libsodium.org")
+    set_description("Sodium is a new, easy-to-use software library for encryption, decryption, signatures, password hashing and more.")
+    set_license("ISC")
+    set_urls(
+        "https://github.com/jedisct1/libsodium/releases/download/$(version)-RELEASE/libsodium-$(version).tar.gz",
+        "https://download.libsodium.org/libsodium/releases/libsodium-$(version).tar.gz"
+    )
+    add_versions("1.0.20", "ebb65ef6ca439333c2bb41a0c1990587288da07f6c7fd07cb3a18cc18d30ce19")
+    on_install("windows", function (package)
+        local source = "src/libsodium/crypto_pwhash/argon2/argon2-fill-block-avx512f.c"
+        local content = io.readfile(source)
+        io.writefile(source, (content:gsub("__clang_major__ >= 18", "__clang_major__ >= 18 && __clang_major__ < 22")))
+        io.writefile("xmake.lua", [[
+add_rules("mode.debug", "mode.release")
+add_defines("inline=__inline", "NATIVE_LITTLE_ENDIAN", "_CRT_SECURE_NO_WARNINGS")
+target("sodium")
+    set_kind("$(kind)")
+    add_files("src/**.c")
+    add_includedirs("src/libsodium/include/sodium", "builds/msvc")
+    add_headerfiles("src/libsodium/include/(**.h)")
+    add_headerfiles("builds/msvc/version.h", {prefixdir = "sodium"})
+    if is_kind("static") then
+        add_defines("SODIUM_STATIC")
+    elseif is_kind("shared") then
+        add_files("builds/msvc/resource.rc")
+        add_defines("SODIUM_DLL_EXPORT")
+    end
+]])
+        import("package.tools.xmake").install(package)
+    end)
+package_end()
+
 set_xmakever("3.0.0")
 
 local is_server = is_config("target_type", "server")
