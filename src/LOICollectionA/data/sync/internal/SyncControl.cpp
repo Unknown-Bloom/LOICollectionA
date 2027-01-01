@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
-#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -114,18 +113,19 @@ namespace LOICollection::data::sync::service_detail {
             );
             this->mIdentityAnnounces.emplace(this->mCore.config.nodeId, this->mSelfAnnounce);
         }
-        this->mStartedAt = steadyMs();
+        this->mStartedAt = this->mCore.nowMs();
         this->mElectionDeadline = this->nextElectionDeadline();
     }
 
     std::int64_t SyncControl::nextElectionDeadline() {
         auto minMs = this->mCore.config.election.electionTimeoutMinMs;
         auto maxMs = this->mCore.config.election.electionTimeoutMaxMs;
+        auto now = this->mCore.nowMs();
         if (maxMs <= minMs)
-            return steadyMs() + minMs;
-        static thread_local std::mt19937 rng(std::random_device{}());
-        std::uniform_int_distribution<int> dist(minMs, maxMs);
-        return steadyMs() + dist(rng);
+            return now + minMs;
+        auto span = static_cast<std::uint64_t>(maxMs - minMs) + 1;
+        auto offset = static_cast<int>(this->mCore.random().nextU64() % span);
+        return now + minMs + offset;
     }
 
     std::uint64_t SyncControl::localMaxSeq() {
@@ -186,7 +186,7 @@ namespace LOICollection::data::sync::service_detail {
         for (auto const& [voter, signature] : this->mVoteProofs)
             if (this->mVotes.contains(voter))
                 this->mLeaderProofs.push_back(VoteProof{ voter, signature });
-        this->mLastHeartbeat = steadyMs();
+        this->mLastHeartbeat = this->mCore.nowMs();
         this->mLastLeaderContact = this->mLastHeartbeat;
         this->mCore.runtime.logInfo(
             "DatabaseSync node " + std::to_string(this->mCore.config.nodeId)
@@ -543,7 +543,7 @@ namespace LOICollection::data::sync::service_detail {
                 previousLeader = this->mLeaderId;
                 this->mLeaderId = message.leaderId;
                 this->mEpoch = message.epoch;
-                this->mLastLeaderContact = steadyMs();
+                this->mLastLeaderContact = this->mCore.nowMs();
                 seenTerm = this->mTerm;
             }
         }
@@ -567,7 +567,7 @@ namespace LOICollection::data::sync::service_detail {
         {
             std::lock_guard lock(this->mControlMutex);
             std::uint64_t ourSeq = this->localMaxSeq();
-            auto now = steadyMs();
+            auto now = this->mCore.nowMs();
             auto protectedWindow = static_cast<std::int64_t>(this->mCore.config.election.electionTimeoutMinMs);
             if (this->mIsLeader || (this->mLastLeaderContact != 0
                     && now - this->mLastLeaderContact < protectedWindow)) {
@@ -711,7 +711,7 @@ namespace LOICollection::data::sync::service_detail {
             this->mIsLeader = false;
             this->mLeaderId = message.leaderId;
             this->mEpoch = message.epoch;
-            this->mLastLeaderContact = steadyMs();
+            this->mLastLeaderContact = this->mCore.nowMs();
             this->mElectionDeadline = this->nextElectionDeadline();
             this->mTrimAdvice.clear();
             for (auto const& [origin, seq] : message.applied)
@@ -723,7 +723,7 @@ namespace LOICollection::data::sync::service_detail {
             if (!this->mHeartbeatAggs.contains(seq)) {
                 HeartbeatAgg agg;
                 agg.upstream = conn->nodeId;
-                agg.deadline = steadyMs() + std::max(1, std::min(100, this->mCore.config.election.heartbeatMs / 4));
+                agg.deadline = this->mCore.nowMs() + std::max(1, std::min(100, this->mCore.config.election.heartbeatMs / 4));
                 agg.merged = this->localAppliedMinLocked();
                 this->mHeartbeatAggs.emplace(seq, std::move(agg));
             }
@@ -745,7 +745,7 @@ namespace LOICollection::data::sync::service_detail {
         std::lock_guard lock(this->mControlMutex);
         if (!this->mIsLeader || message.term != this->mTerm)
             return;
-        this->mLastOnlineAt[message.sourceNode] = steadyMs();
+        this->mLastOnlineAt[message.sourceNode] = this->mCore.nowMs();
         auto seq = message.valueA;
         if (seq == 0 || seq > this->mHeartbeatSeq)
             return;
@@ -806,7 +806,7 @@ namespace LOICollection::data::sync::service_detail {
     void SyncControl::requestFence(std::string const& xuid) {
         if (!this->fenceEnabled() || xuid.empty() || !this->mLink)
             return;
-        auto now = steadyMs();
+        auto now = this->mCore.nowMs();
         std::lock_guard lock(this->mControlMutex);
         if (this->mFences.contains(xuid)) {
             auto const& [fence, holder] = this->mFences[xuid];
@@ -930,7 +930,7 @@ namespace LOICollection::data::sync::service_detail {
                     this->mLink->sendRouted(message.nodeId, MessageType::FenceGrant, reject);
                     return;
                 }
-                auto now = steadyMs();
+                auto now = this->mCore.nowMs();
                 std::uint32_t counter = this->mFenceCounter + 1;
                 if (counter == 0)
                     return;
@@ -1050,7 +1050,7 @@ namespace LOICollection::data::sync::service_detail {
                 FenceWait wait;
                 wait.fence = request.fence;
                 wait.watermark = request.watermark;
-                wait.deadline = steadyMs() + std::max(1, this->mCore.config.playerFence.timeoutMs);
+                wait.deadline = this->mCore.nowMs() + std::max(1, this->mCore.config.playerFence.timeoutMs);
                 this->mFenceWaits[message.text] = std::move(wait);
             } else {
                 sendGrant = true;
@@ -1092,7 +1092,7 @@ namespace LOICollection::data::sync::service_detail {
             for (auto const& [origin, seq] : message.applied)
                 if (origin != 0)
                     wait.watermark[origin] = seq;
-            wait.deadline = steadyMs() + std::max(1, this->mCore.config.playerFence.timeoutMs);
+            wait.deadline = this->mCore.nowMs() + std::max(1, this->mCore.config.playerFence.timeoutMs);
             this->mFenceWaits[message.text] = std::move(wait);
             return;
         }
@@ -1101,7 +1101,7 @@ namespace LOICollection::data::sync::service_detail {
             && message.origin == this->mCore.config.nodeId) {
             FenceWait wait;
             wait.fence = message.valueA;
-            wait.deadline = steadyMs() + std::max(1, this->mCore.config.playerFence.timeoutMs);
+            wait.deadline = this->mCore.nowMs() + std::max(1, this->mCore.config.playerFence.timeoutMs);
             this->mFenceWaits[message.text] = std::move(wait);
         }
     }

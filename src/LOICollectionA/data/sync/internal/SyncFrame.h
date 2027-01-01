@@ -23,7 +23,6 @@ namespace LOICollection::data::sync::service_detail {
     std::string socketRemoteAddress(asio::ip::tcp::socket const& socket);
     void putU32(std::string& out, std::uint32_t value);
     std::uint32_t readU32(char const* data);
-    std::array<std::uint8_t, 32> randomNonce();
     bool sameHandshakePeer(HandshakePeer const& a, HandshakePeer const& b);
     std::size_t approximateRowBytes(RowChange const& row);
 

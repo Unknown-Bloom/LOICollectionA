@@ -285,7 +285,7 @@ namespace LOICollection::data::sync::service_detail {
 
     void SyncLink::maintenance() {
         auto selfId = this->mCore.config.nodeId;
-        auto now = steadyMs();
+        auto now = this->mCore.nowMs();
         auto parent = this->mCore.topology.parentOf(selfId);
         for (auto child : this->mCore.topology.childrenOf(selfId)) {
             if (!this->connectionFor(child))
@@ -491,7 +491,7 @@ namespace LOICollection::data::sync::service_detail {
             return;
         }
         conn->ready.store(true);
-        conn->lastSeen.store(steadyMs());
+        conn->lastSeen.store(this->mCore.nowMs());
         std::shared_ptr<Connection> old;
         bool keepNew = true;
         {
@@ -807,7 +807,7 @@ namespace LOICollection::data::sync::service_detail {
                         this->onConnectionClosed(conn);
                         return;
                     }
-                    conn->lastSeen.store(steadyMs());
+                    conn->lastSeen.store(this->mCore.nowMs());
                     this->handleFrame(conn, FrameData{ MessageType::Error, std::move(*body) });
                 }
             )
@@ -1038,7 +1038,7 @@ namespace LOICollection::data::sync::service_detail {
     ) {
         std::size_t got = 0;
         while (got < size) {
-            if (steadyMs() >= deadline || this->mCore.stopping.load() || !this->mCore.running.load())
+            if (this->mCore.nowMs() >= deadline || this->mCore.stopping.load() || !this->mCore.running.load())
                 return false;
             asio::error_code ec;
             auto count = socket.read_some(asio::buffer(data + got, size - got), ec);
@@ -1061,7 +1061,7 @@ namespace LOICollection::data::sync::service_detail {
         if (refresh) {
             if (!this->readExactUntil(socket, header, 1, deadline))
                 return false;
-            if (!this->readExactUntil(socket, header + 1, 3, steadyMs() + stallMs))
+            if (!this->readExactUntil(socket, header + 1, 3, this->mCore.nowMs() + stallMs))
                 return false;
         } else if (!this->readExactUntil(socket, header, 4, deadline)) {
             return false;
@@ -1075,7 +1075,7 @@ namespace LOICollection::data::sync::service_detail {
         std::size_t remaining = length;
         while (remaining > 0) {
             if (refresh)
-                deadline = steadyMs() + stallMs;
+                deadline = this->mCore.nowMs() + stallMs;
             std::size_t step = std::min<std::size_t>(remaining, chunk.size());
             if (!this->readExactUntil(socket, chunk.data(), step, deadline))
                 return false;
@@ -1086,27 +1086,23 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     bool SyncLink::readFrameDeadline(
-        asio::ip::tcp::socket& socket, std::chrono::steady_clock::time_point deadline,
+        asio::ip::tcp::socket& socket, std::int64_t deadline,
         std::size_t maxBytes, std::string& out
     ) {
-        auto limit = steadyMs()
-            + std::chrono::duration_cast<std::chrono::milliseconds>(
-                  deadline - std::chrono::steady_clock::now()
-              ).count();
-        return this->readFrameImpl(socket, limit, 0, false, maxBytes, out);
+        return this->readFrameImpl(socket, deadline, 0, false, maxBytes, out);
     }
 
     bool SyncLink::writeAll(asio::ip::tcp::socket& socket, std::string_view data) {
         std::size_t sent = 0;
-        auto deadline = steadyMs() + kWriteStallMs;
+        auto deadline = this->mCore.nowMs() + kWriteStallMs;
         while (sent < data.size()) {
-            if (steadyMs() >= deadline)
+            if (this->mCore.nowMs() >= deadline)
                 return false;
             asio::error_code ec;
             auto count = socket.write_some(asio::buffer(data.data() + sent, data.size() - sent), ec);
             if (!ec) {
                 sent += count;
-                deadline = steadyMs() + kWriteStallMs;
+                deadline = this->mCore.nowMs() + kWriteStallMs;
                 continue;
             }
             if (!this->transientError(ec))
@@ -1128,7 +1124,7 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     bool SyncLink::readPlainDeadline(
-        asio::ip::tcp::socket& socket, std::chrono::steady_clock::time_point deadline,
+        asio::ip::tcp::socket& socket, std::int64_t deadline,
         std::size_t maxBytes, FrameData& out
     ) {
         std::string body;
@@ -1147,7 +1143,7 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     bool SyncLink::markNonceUsed(std::array<std::uint8_t, 32> const& nonce) {
-        auto now = steadyMs();
+        auto now = this->mCore.nowMs();
         auto ttl = static_cast<std::int64_t>(this->mCore.handshakeClockSkewBudgetMs()) * 2;
         std::lock_guard lock(this->mNonceMutex);
         for (auto it = this->mSeenNonces.begin(); it != this->mSeenNonces.end();) {
@@ -1205,13 +1201,13 @@ namespace LOICollection::data::sync::service_detail {
             return false;
         std::lock_guard lock(this->mRateMutex);
         auto it = this->mIpStates.find(ip);
-        return it != this->mIpStates.end() && it->second.banUntil > steadyMs();
+        return it != this->mIpStates.end() && it->second.banUntil > this->mCore.nowMs();
     }
 
     bool SyncLink::checkIngressRateLimit(std::string const& ip) {
         if (ip.empty())
             return false;
-        auto now = steadyMs();
+        auto now = this->mCore.nowMs();
         std::lock_guard lock(this->mRateMutex);
         if (this->mIpStates.size() > 4096) {
             for (auto it = this->mIpStates.begin(); it != this->mIpStates.end();) {
@@ -1243,7 +1239,7 @@ namespace LOICollection::data::sync::service_detail {
     void SyncLink::recordAuthFailure(std::string const& ip) {
         if (ip.empty())
             return;
-        auto now = steadyMs();
+        auto now = this->mCore.nowMs();
         std::lock_guard lock(this->mRateMutex);
         auto& entry = this->mIpStates[ip];
         if (entry.lastRefill == 0)
@@ -1260,7 +1256,7 @@ namespace LOICollection::data::sync::service_detail {
     void SyncLink::recordAuthSuccess(std::string const& ip) {
         if (ip.empty())
             return;
-        auto now = steadyMs();
+        auto now = this->mCore.nowMs();
         std::lock_guard lock(this->mRateMutex);
         auto it = this->mIpStates.find(ip);
         if (it != this->mIpStates.end()) {
@@ -1274,8 +1270,7 @@ namespace LOICollection::data::sync::service_detail {
     bool SyncLink::responderHandshake(
         asio::ip::tcp::socket& socket, NodeId& remoteNode, SecureSession& session
     ) {
-        auto deadline = std::chrono::steady_clock::now()
-            + std::chrono::milliseconds(this->handshakeTimeoutBudgetMs());
+        auto deadline = this->mCore.nowMs() + this->handshakeTimeoutBudgetMs();
         FrameData helloFrame;
         if (!this->readPlainDeadline(socket, deadline, kHandshakeMaxFrameBytes, helloFrame)
             || helloFrame.type != MessageType::Hello)
@@ -1297,10 +1292,10 @@ namespace LOICollection::data::sync::service_detail {
 
         HandshakePeer localPeer;
         localPeer.nodeId = this->mCore.config.nodeId;
-        localPeer.timestampMs = HlcClock::nowMilliseconds();
-        localPeer.nonce = randomNonce();
+        localPeer.timestampMs = this->mCore.clock().wallMs();
+        localPeer.nonce = SyncCrypto::randomNonce(this->mCore.random());
         localPeer.identityKey = this->mCore.identity.publicKey;
-        auto eph = SyncCrypto::generateEphemeral();
+        auto eph = SyncCrypto::generateEphemeral(this->mCore.random());
         localPeer.ephemeralKey = eph.publicKey;
 
         auto dh = SyncCrypto::deriveShared(eph.secretKey, remoteHello.peer.ephemeralKey);
@@ -1381,15 +1376,14 @@ namespace LOICollection::data::sync::service_detail {
     bool SyncLink::initiatorHandshake(
         asio::ip::tcp::socket& socket, NodeId expectedNode, SecureSession& session
     ) {
-        auto deadline = std::chrono::steady_clock::now()
-            + std::chrono::milliseconds(this->handshakeTimeoutBudgetMs());
+        auto deadline = this->mCore.nowMs() + this->handshakeTimeoutBudgetMs();
         HandshakeHello localHello;
         localHello.version = 3;
         localHello.peer.nodeId = this->mCore.config.nodeId;
-        localHello.peer.timestampMs = HlcClock::nowMilliseconds();
-        localHello.peer.nonce = randomNonce();
+        localHello.peer.timestampMs = this->mCore.clock().wallMs();
+        localHello.peer.nonce = SyncCrypto::randomNonce(this->mCore.random());
         localHello.peer.identityKey = this->mCore.identity.publicKey;
-        auto eph = SyncCrypto::generateEphemeral();
+        auto eph = SyncCrypto::generateEphemeral(this->mCore.random());
         localHello.peer.ephemeralKey = eph.publicKey;
 
         auto encodedHello = encodeHello(localHello);

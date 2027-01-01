@@ -24,6 +24,8 @@ class BlockStore;
 
 namespace LOICollection::data::sync {
     class SyncService;
+    class ISyncClock;
+    class ISyncRandom;
 
     struct TableEntry {
         TableSchema schema;
@@ -33,6 +35,9 @@ namespace LOICollection::data::sync {
     };
 
     struct DatasetState {
+        DatasetState() = default;
+        explicit DatasetState(ISyncClock const& clock) : hlc(clock) {}
+
         std::string name;
         std::string kind = "sqlite";
         observer<BlockStore> store{};
@@ -80,6 +85,9 @@ namespace LOICollection::data::sync {
     class SyncRuntime {
     public:
         LOICOLLECTION_A_NDAPI static SyncRuntime& getInstance();
+
+        LOICOLLECTION_A_NDAPI ISyncClock& clock() const noexcept;
+        LOICOLLECTION_A_NDAPI ISyncRandom& random() const noexcept;
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> configure(
             SyncConfig const& config, std::filesystem::path const& dataDir
@@ -170,6 +178,8 @@ namespace LOICollection::data::sync {
         SyncRuntime();
         ~SyncRuntime();
 
+        std::shared_ptr<ISyncClock> mClock;
+        std::shared_ptr<ISyncRandom> mRandom;
         mutable std::mutex mMutex;
         SyncConfig mConfig;
         std::filesystem::path mDataDir;

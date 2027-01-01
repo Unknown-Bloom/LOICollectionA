@@ -7,9 +7,12 @@
 #include "LOICollectionA/data/sync/SyncTypes.h"
 
 namespace LOICollection::data::sync {
+    class ISyncClock;
+
     class HlcClock {
     public:
         LOICOLLECTION_A_NDAPI explicit HlcClock(Hlc initial = {});
+        LOICOLLECTION_A_NDAPI explicit HlcClock(ISyncClock const& clock, Hlc initial = {});
 
         LOICOLLECTION_A_NDAPI Hlc next();
         LOICOLLECTION_A_NDAPI Hlc observe(Hlc remote);
@@ -22,5 +25,6 @@ namespace LOICollection::data::sync {
     private:
         mutable std::mutex mMutex;
         Hlc mLast;
+        ISyncClock const* mClock = nullptr;
     };
 }

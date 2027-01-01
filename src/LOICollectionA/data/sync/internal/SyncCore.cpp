@@ -6,15 +6,12 @@
 #include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sync/internal/SyncCore.h"
 
+#include "LOICollectionA/data/sync/SyncClock.h"
+#include "LOICollectionA/data/sync/SyncRandom.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
 #include "LOICollectionA/data/sync/SyncSource.h"
 
 namespace LOICollection::data::sync::service_detail {
-    std::int64_t steadyMs() {
-        auto now = std::chrono::steady_clock::now().time_since_epoch();
-        return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
-    }
-
     SyncCore::SyncCore(SyncConfig const& cfg, SyncRuntime& rt)
         : config(cfg), runtime(rt), io(makeShared<asio::io_context>()),
           floodSeen(cfg.spine.floodDedupEntries) {
@@ -27,21 +24,26 @@ namespace LOICollection::data::sync::service_detail {
         this->topology = SpineTopology(std::move(ids), cfg.spine.fanout, cfg.spine.maxHops);
     }
 
+    ISyncClock& SyncCore::clock() const noexcept {
+        return this->runtime.clock();
+    }
+
+    ISyncRandom& SyncCore::random() const noexcept {
+        return this->runtime.random();
+    }
+
+    std::int64_t SyncCore::nowMs() const noexcept {
+        return this->runtime.clock().steadyMs();
+    }
+
     void SyncCore::notify() {
-        {
-            std::lock_guard lock(this->wakeMutex);
-            this->wakeFlag = true;
-        }
-        this->wake.notify_all();
+        this->runtime.clock().wakeAll();
     }
 
     void SyncCore::waitDelay(std::int64_t ms) {
         if (ms <= 0)
             return;
-        std::unique_lock lock(this->wakeMutex);
-        this->wake.wait_for(lock, std::chrono::milliseconds(ms), [&]() -> bool {
-            return !this->running.load() || this->stopping.load();
-        });
+        this->runtime.clock().sleepUntil(this->nowMs() + ms);
     }
 
     bool SyncCore::isAllowedNode(NodeId id) const noexcept {
@@ -101,13 +103,13 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     bool SyncCore::timestampFresh(std::int64_t timestampMs) const noexcept {
-        auto now = HlcClock::nowMilliseconds();
+        auto now = this->clock().wallMs();
         auto skew = static_cast<std::int64_t>(this->handshakeClockSkewBudgetMs());
         return timestampMs >= now - skew && timestampMs <= now + skew;
     }
 
     void SyncCore::warnThrottled(std::string const& key, std::string const& message) {
-        auto now = steadyMs();
+        auto now = this->nowMs();
         bool emit = false;
         {
             std::lock_guard lock(this->logMutex);

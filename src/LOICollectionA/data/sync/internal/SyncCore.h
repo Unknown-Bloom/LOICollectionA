@@ -2,7 +2,6 @@
 
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -25,6 +24,8 @@
 
 namespace LOICollection::data::sync {
     class SyncRuntime;
+    class ISyncClock;
+    class ISyncRandom;
     class ISyncSource;
     struct DatasetState;
 }
@@ -54,8 +55,6 @@ namespace LOICollection::data::sync::service_detail {
     constexpr int kVectorIntervalMs = 1000;
     constexpr int kTrimIntervalMs = 30000;
 
-    std::int64_t steadyMs();
-
     struct SyncCore {
         SyncConfig config;
         SyncRuntime& runtime;
@@ -77,12 +76,11 @@ namespace LOICollection::data::sync::service_detail {
         std::mutex logMutex;
         std::unordered_map<std::string, std::int64_t> logThrottle;
 
-        std::mutex wakeMutex;
-        std::condition_variable wake;
-        bool wakeFlag = false;
-
         SyncCore(SyncConfig const& cfg, SyncRuntime& rt);
 
+        ISyncClock& clock() const noexcept;
+        ISyncRandom& random() const noexcept;
+        std::int64_t nowMs() const noexcept;
         void notify();
         void waitDelay(std::int64_t ms);
         template <typename Fn>

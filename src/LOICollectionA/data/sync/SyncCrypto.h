@@ -15,6 +15,8 @@
 #include "LOICollectionA/data/sync/SyncTypes.h"
 
 namespace LOICollection::data::sync {
+    class ISyncRandom;
+
     struct EphemeralKeyPair {
         std::array<std::uint8_t, 32> publicKey{};
         std::array<std::uint8_t, 32> secretKey{};
@@ -29,7 +31,7 @@ namespace LOICollection::data::sync {
     public:
         LOICOLLECTION_A_API static void ensureInitialized();
 
-        LOICOLLECTION_A_NDAPI static std::array<std::uint8_t, 32> randomNonce();
+        LOICOLLECTION_A_NDAPI static std::array<std::uint8_t, 32> randomNonce(ISyncRandom& random);
         LOICOLLECTION_A_NDAPI static std::string toHex(std::uint8_t const* data, std::size_t size);
         LOICOLLECTION_A_NDAPI static std::optional<std::array<std::uint8_t, 32>> fromHex32(std::string_view hex);
 
@@ -44,14 +46,14 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_NDAPI static bool constantTimeEquals(std::string_view a, std::string_view b);
         LOICOLLECTION_A_API static void wipe(void* data, std::size_t size);
 
-        LOICOLLECTION_A_NDAPI static EphemeralKeyPair generateEphemeral();
+        LOICOLLECTION_A_NDAPI static EphemeralKeyPair generateEphemeral(ISyncRandom& random);
         LOICOLLECTION_A_NDAPI static ll::Expected<std::array<std::uint8_t, 32>> deriveShared(
             std::array<std::uint8_t, 32> const& secretKey, std::array<std::uint8_t, 32> const& publicKey
         );
 
-        LOICOLLECTION_A_NDAPI static NodeIdentity generateIdentity();
+        LOICOLLECTION_A_NDAPI static NodeIdentity generateIdentity(ISyncRandom& random);
         LOICOLLECTION_A_NDAPI static ll::Expected<NodeIdentity> loadOrCreateIdentity(
-            std::filesystem::path const& path
+            std::filesystem::path const& path, ISyncRandom& random
         );
 
         LOICOLLECTION_A_NDAPI static std::array<std::uint8_t, 64> sign(

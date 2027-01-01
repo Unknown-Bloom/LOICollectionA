@@ -17,8 +17,10 @@
 #include "LOICollectionA/data/sync/IdentityStore.h"
 #include "LOICollectionA/data/sync/JsonSyncSource.h"
 #include "LOICollectionA/data/sync/SqliteSyncSource.h"
+#include "LOICollectionA/data/sync/SyncClock.h"
 #include "LOICollectionA/data/sync/SyncDiagnostics.h"
 #include "LOICollectionA/data/sync/SyncJournal.h"
+#include "LOICollectionA/data/sync/SyncRandom.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
 #include "LOICollectionA/data/sync/SyncService.h"
 #include "LOICollectionA/data/sync/SyncSource.h"
@@ -53,12 +55,21 @@ namespace LOICollection::data::sync {
         }
     }
 
-    SyncRuntime::SyncRuntime() = default;
+    SyncRuntime::SyncRuntime()
+        : mClock(makeShared<RealSyncClock>()), mRandom(makeShared<RealSyncRandom>()) {}
     SyncRuntime::~SyncRuntime() = default;
 
     SyncRuntime& SyncRuntime::getInstance() {
         static SyncRuntime instance;
         return instance;
+    }
+
+    ISyncClock& SyncRuntime::clock() const noexcept {
+        return *this->mClock;
+    }
+
+    ISyncRandom& SyncRuntime::random() const noexcept {
+        return *this->mRandom;
     }
 
     ll::Expected<void> SyncRuntime::configure(SyncConfig const& config, std::filesystem::path const& dataDir) {
@@ -140,7 +151,7 @@ namespace LOICollection::data::sync {
         std::vector<std::unique_ptr<DatasetState>> jsonStates;
         if (jsonSource) {
             for (auto const& item : jsonDatasets) {
-                auto state = makeOwned<DatasetState>();
+                auto state = makeOwned<DatasetState>(this->clock());
                 state->name = item;
                 state->kind = "json";
                 jsonSource->prepareDataset(*state);
@@ -198,7 +209,7 @@ namespace LOICollection::data::sync {
         }
         if (path.empty())
             path = "data/sync/node_identity.key";
-        auto loaded = SyncCrypto::loadOrCreateIdentity(path);
+        auto loaded = SyncCrypto::loadOrCreateIdentity(path, this->random());
         if (!loaded.has_value())
             return ll::forwardError(loaded.error());
         {
@@ -296,7 +307,7 @@ namespace LOICollection::data::sync {
             return;
         }
 
-        auto state = makeOwned<DatasetState>();
+        auto state = makeOwned<DatasetState>(this->clock());
         state->name = std::string(dataset);
         state->store = &store;
 
@@ -510,7 +521,7 @@ namespace LOICollection::data::sync {
     Hlc SyncRuntime::nextHlc(std::string_view datasetName) {
         auto dataset = this->dataset(datasetName);
         if (!dataset)
-            return Hlc{HlcClock::nowMilliseconds(), 0};
+            return Hlc{this->clock().wallMs(), 0};
         return dataset->hlc.next();
     }
 

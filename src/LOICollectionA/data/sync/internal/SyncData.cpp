@@ -86,7 +86,7 @@ namespace LOICollection::data::sync::service_detail {
         (void)changeSet;
         {
             std::lock_guard lock(this->mStateMutex);
-            this->mDirtySince.try_emplace(std::string(dataset), steadyMs());
+            this->mDirtySince.try_emplace(std::string(dataset), this->mCore.nowMs());
         }
         this->markDirtyDataset(dataset);
     }
@@ -224,7 +224,7 @@ namespace LOICollection::data::sync::service_detail {
             }
             extentsCopy = extents;
         }
-        this->requestMissing(conn, *dataset, extentsCopy, steadyMs());
+        this->requestMissing(conn, *dataset, extentsCopy, this->mCore.nowMs());
     }
 
     void SyncData::requestMissing(
@@ -298,7 +298,7 @@ namespace LOICollection::data::sync::service_detail {
         if (!dataset)
             return;
         std::vector<ChangeSet> accepted;
-        auto nowMs = HlcClock::nowMilliseconds();
+        auto nowMs = this->mCore.clock().wallMs();
         for (auto const& changeSet : message.changeSets) {
             if (changeSet.origin == 0 || changeSet.seq == 0
                 || changeSet.origin == this->mCore.config.nodeId
@@ -531,8 +531,8 @@ namespace LOICollection::data::sync::service_detail {
             );
             return;
         }
-        auto nowMs = HlcClock::nowMilliseconds();
-        auto nowSteady = steadyMs();
+        auto nowMs = this->mCore.clock().wallMs();
+        auto nowSteady = this->mCore.nowMs();
         bool anyAccepted = false;
         struct Accepted {
             DatasetState* dataset = nullptr;
@@ -695,7 +695,7 @@ namespace LOICollection::data::sync::service_detail {
         auto src = this->mCore.sourceFor(*dataset);
         if (!src)
             return;
-        auto now = steadyMs();
+        auto now = this->mCore.nowMs();
         for (auto const& remote : message.digests) {
             if (remote.origin == 0)
                 continue;
@@ -1024,7 +1024,7 @@ namespace LOICollection::data::sync::service_detail {
                 return;
             auto packBytes = this->mCore.config.transport.packBytes;
             auto windowMs = static_cast<std::int64_t>(std::max(0, this->mCore.config.transport.batchWindowMs));
-            auto elapsed = steadyMs() - this->mOutgoingSince;
+            auto elapsed = this->mCore.nowMs() - this->mOutgoingSince;
             if (!force && this->mOutgoingBytes < packBytes && elapsed < windowMs)
                 return;
             envelopes.swap(this->mOutgoing);
@@ -1223,7 +1223,7 @@ namespace LOICollection::data::sync::service_detail {
             SnapshotOutbound out;
             out.manifest = manifest;
             out.pages = std::move(pages);
-            out.createdAt = steadyMs();
+            out.createdAt = this->mCore.nowMs();
             this->mSnapshotOut[dataset.name] = std::move(out);
         }
         if (this->mLink)
@@ -1297,7 +1297,7 @@ namespace LOICollection::data::sync::service_detail {
         SnapshotInbound inbound;
         inbound.manifest = manifest;
         inbound.provider = manifest.origin;
-        inbound.updatedAt = steadyMs();
+        inbound.updatedAt = this->mCore.nowMs();
         this->mSnapshotIn[key] = std::move(inbound);
     }
 
@@ -1381,7 +1381,7 @@ namespace LOICollection::data::sync::service_detail {
                 if (inbound.outstanding > 0)
                     inbound.outstanding -= 1;
             }
-            inbound.updatedAt = steadyMs();
+            inbound.updatedAt = this->mCore.nowMs();
             if (inbound.pages.size() == inbound.manifest.pageCount) {
                 complete = true;
                 manifest = inbound.manifest;
@@ -1474,7 +1474,7 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncData::trimJournals(std::int64_t now) {
-        auto wallNow = HlcClock::nowMilliseconds();
+        auto wallNow = this->mCore.clock().wallMs();
         std::unordered_map<OriginId, Seq> advice;
         if (this->mControl)
             advice = this->mControl->trimAdvice();

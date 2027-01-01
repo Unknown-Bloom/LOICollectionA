@@ -32,10 +32,6 @@ namespace LOICollection::data::sync::service_detail {
         return value;
     }
 
-    std::array<std::uint8_t, 32> randomNonce() {
-        return SyncCrypto::randomNonce();
-    }
-
     bool sameHandshakePeer(HandshakePeer const& a, HandshakePeer const& b) {
         return a.nodeId == b.nodeId && a.timestampMs == b.timestampMs
             && SyncCrypto::constantTimeEquals(arrayBytes(a.nonce.data(), 32), arrayBytes(b.nonce.data(), 32))

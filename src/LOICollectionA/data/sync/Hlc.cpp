@@ -1,20 +1,28 @@
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 
 #include "LOICollectionA/data/sync/Hlc.h"
+#include "LOICollectionA/data/sync/SyncClock.h"
 
 namespace LOICollection::data::sync {
-    HlcClock::HlcClock(Hlc initial) : mLast(initial) {}
+    namespace {
+        RealSyncClock const& defaultClock() {
+            static RealSyncClock clock;
+            return clock;
+        }
+    }
+
+    HlcClock::HlcClock(Hlc initial) : mLast(initial), mClock(&defaultClock()) {}
+
+    HlcClock::HlcClock(ISyncClock const& clock, Hlc initial) : mLast(initial), mClock(&clock) {}
 
     std::int64_t HlcClock::nowMilliseconds() noexcept {
-        auto now = std::chrono::system_clock::now().time_since_epoch();
-        return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+        return defaultClock().wallMs();
     }
 
     Hlc HlcClock::next() {
         std::lock_guard lock(this->mMutex);
-        auto now = HlcClock::nowMilliseconds();
+        auto now = this->mClock->wallMs();
         if (now > this->mLast.wall) {
             this->mLast.wall = now;
             this->mLast.logic = 0;
@@ -27,7 +35,7 @@ namespace LOICollection::data::sync {
 
     Hlc HlcClock::observe(Hlc remote) {
         std::lock_guard lock(this->mMutex);
-        auto now = HlcClock::nowMilliseconds();
+        auto now = this->mClock->wallMs();
         auto wall = std::max({ now, this->mLast.wall, remote.wall });
         if (wall == this->mLast.wall && wall == remote.wall)
             this->mLast.logic = std::max(this->mLast.logic, remote.logic) + 1;

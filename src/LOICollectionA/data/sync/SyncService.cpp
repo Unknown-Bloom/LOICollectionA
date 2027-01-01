@@ -49,7 +49,9 @@ namespace LOICollection::data::sync {
         auto identityPath = this->mImpl->mCore.config.identityFile;
         if (identityPath.empty())
             identityPath = "data/sync/node_identity.key";
-        auto loadedIdentity = SyncCrypto::loadOrCreateIdentity(identityPath);
+        auto loadedIdentity = SyncCrypto::loadOrCreateIdentity(
+            identityPath, this->mImpl->mCore.runtime.random()
+        );
         if (!loadedIdentity.has_value())
             return ll::forwardError(loadedIdentity.error());
         this->mImpl->mCore.identity = *loadedIdentity;

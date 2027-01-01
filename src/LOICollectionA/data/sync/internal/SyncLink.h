@@ -68,14 +68,14 @@ namespace LOICollection::data::sync::service_detail {
             std::size_t maxBytes, std::string& out
         );
         bool readFrameDeadline(
-            asio::ip::tcp::socket& socket, std::chrono::steady_clock::time_point deadline,
+            asio::ip::tcp::socket& socket, std::int64_t deadline,
             std::size_t maxBytes, std::string& out
         );
         bool writeAll(asio::ip::tcp::socket& socket, std::string_view data);
         bool writeFrame(asio::ip::tcp::socket& socket, std::string_view body);
         bool sendPlain(asio::ip::tcp::socket& socket, MessageType type, std::string_view payload);
         bool readPlainDeadline(
-            asio::ip::tcp::socket& socket, std::chrono::steady_clock::time_point deadline,
+            asio::ip::tcp::socket& socket, std::int64_t deadline,
             std::size_t maxBytes, FrameData& out
         );
         int handshakeTimeoutBudgetMs() const noexcept;

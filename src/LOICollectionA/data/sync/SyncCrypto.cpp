@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include "LOICollectionA/data/sync/SyncCrypto.h"
+#include "LOICollectionA/data/sync/SyncRandom.h"
 
 namespace LOICollection::data::sync {
     static bool isAllZero(std::uint8_t const* data, std::size_t size) {
@@ -34,10 +35,10 @@ namespace LOICollection::data::sync {
         (void)initialized;
     }
 
-    std::array<std::uint8_t, 32> SyncCrypto::randomNonce() {
+    std::array<std::uint8_t, 32> SyncCrypto::randomNonce(ISyncRandom& random) {
         ensureInitialized();
         std::array<std::uint8_t, 32> nonce{};
-        randombytes_buf(nonce.data(), nonce.size());
+        random.fillBytes(nonce.data(), nonce.size());
         return nonce;
     }
 
@@ -161,10 +162,13 @@ namespace LOICollection::data::sync {
             sodium_memzero(data, size);
     }
 
-    EphemeralKeyPair SyncCrypto::generateEphemeral() {
+    EphemeralKeyPair SyncCrypto::generateEphemeral(ISyncRandom& random) {
         ensureInitialized();
         EphemeralKeyPair pair;
-        crypto_box_keypair(pair.publicKey.data(), pair.secretKey.data());
+        std::array<std::uint8_t, 32> seed{};
+        random.fillBytes(seed.data(), seed.size());
+        crypto_box_seed_keypair(pair.publicKey.data(), pair.secretKey.data(), seed.data());
+        wipe(seed.data(), seed.size());
         return pair;
     }
 
@@ -181,14 +185,19 @@ namespace LOICollection::data::sync {
         return out;
     }
 
-    NodeIdentity SyncCrypto::generateIdentity() {
+    NodeIdentity SyncCrypto::generateIdentity(ISyncRandom& random) {
         ensureInitialized();
         NodeIdentity identity;
-        crypto_sign_keypair(identity.publicKey.data(), identity.secretKey.data());
+        std::array<std::uint8_t, 32> seed{};
+        random.fillBytes(seed.data(), seed.size());
+        crypto_sign_seed_keypair(identity.publicKey.data(), identity.secretKey.data(), seed.data());
+        wipe(seed.data(), seed.size());
         return identity;
     }
 
-    ll::Expected<NodeIdentity> SyncCrypto::loadOrCreateIdentity(std::filesystem::path const& path) {
+    ll::Expected<NodeIdentity> SyncCrypto::loadOrCreateIdentity(
+        std::filesystem::path const& path, ISyncRandom& random
+    ) {
         ensureInitialized();
         std::error_code ec;
         std::filesystem::create_directories(path.parent_path(), ec);
@@ -213,7 +222,7 @@ namespace LOICollection::data::sync {
             return identity;
         }
 
-        auto identity = generateIdentity();
+        auto identity = generateIdentity(random);
         std::array<std::uint8_t, 32> seed{};
         std::memcpy(seed.data(), identity.secretKey.data(), 32);
         std::string hex = toHex(seed.data(), seed.size());

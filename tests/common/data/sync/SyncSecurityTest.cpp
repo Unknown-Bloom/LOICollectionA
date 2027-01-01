@@ -10,8 +10,14 @@
 #include "LOICollectionA/data/sync/SyncCodec.h"
 #include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncProtocol.h"
+#include "LOICollectionA/data/sync/SyncRandom.h"
 
 namespace sync_security_test {
+    LOICollection::data::sync::RealSyncRandom& realRandom() {
+        static LOICollection::data::sync::RealSyncRandom random;
+        return random;
+    }
+
     std::string hexString(std::string_view text) {
         static constexpr char digits[] = "0123456789abcdef";
         std::string out;
@@ -34,7 +40,7 @@ namespace sync_security_test {
 
     std::filesystem::path uniqueTempDir(std::string const& tag) {
         auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-        auto nonce = LOICollection::data::sync::SyncCrypto::randomNonce();
+        auto nonce = LOICollection::data::sync::SyncCrypto::randomNonce(realRandom());
         return std::filesystem::temp_directory_path()
             / ("loi_sync_" + tag + "_" + std::to_string(now) + "_" + hexBytes(nonce.data(), 4));
     }
@@ -67,9 +73,9 @@ TEST(SyncSecurityV2Test, Ed25519IdentityPersistsAndRejectsTamper) {
     std::filesystem::create_directories(dir);
     auto keyPath = dir / "node_identity.key";
 
-    auto first = SyncCrypto::loadOrCreateIdentity(keyPath);
+    auto first = SyncCrypto::loadOrCreateIdentity(keyPath, sync_security_test::realRandom());
     ASSERT_TRUE(first.has_value()) << first.error().message();
-    auto second = SyncCrypto::loadOrCreateIdentity(keyPath);
+    auto second = SyncCrypto::loadOrCreateIdentity(keyPath, sync_security_test::realRandom());
     ASSERT_TRUE(second.has_value()) << second.error().message();
     EXPECT_EQ(first->publicKey, second->publicKey);
 
@@ -82,14 +88,14 @@ TEST(SyncSecurityV2Test, Ed25519IdentityPersistsAndRejectsTamper) {
     tamperedSig[10] ^= 1;
     EXPECT_FALSE(SyncCrypto::verify(tamperedSig, message, first->publicKey));
 
-    auto other = SyncCrypto::generateIdentity();
+    auto other = SyncCrypto::generateIdentity(sync_security_test::realRandom());
     EXPECT_FALSE(SyncCrypto::verify(sig, message, other.publicKey));
 
     {
         std::ofstream out(keyPath, std::ios::binary | std::ios::trunc);
         out << "corrupted";
     }
-    auto corrupted = SyncCrypto::loadOrCreateIdentity(keyPath);
+    auto corrupted = SyncCrypto::loadOrCreateIdentity(keyPath, sync_security_test::realRandom());
     EXPECT_FALSE(corrupted.has_value());
 
     std::error_code ec;
@@ -99,22 +105,23 @@ TEST(SyncSecurityV2Test, Ed25519IdentityPersistsAndRejectsTamper) {
 TEST(SyncSecurityV2Test, HandshakeKeyExchangeBindsPskAndSignatures) {
     using namespace LOICollection::data::sync;
 
-    auto idI = SyncCrypto::generateIdentity();
-    auto idR = SyncCrypto::generateIdentity();
-    auto ephI = SyncCrypto::generateEphemeral();
-    auto ephR = SyncCrypto::generateEphemeral();
+    auto& random = sync_security_test::realRandom();
+    auto idI = SyncCrypto::generateIdentity(random);
+    auto idR = SyncCrypto::generateIdentity(random);
+    auto ephI = SyncCrypto::generateEphemeral(random);
+    auto ephR = SyncCrypto::generateEphemeral(random);
 
     HandshakePeer peerI;
     peerI.nodeId = 1;
     peerI.timestampMs = HlcClock::nowMilliseconds();
-    peerI.nonce = SyncCrypto::randomNonce();
+    peerI.nonce = SyncCrypto::randomNonce(random);
     peerI.identityKey = idI.publicKey;
     peerI.ephemeralKey = ephI.publicKey;
 
     HandshakePeer peerR;
     peerR.nodeId = 2;
     peerR.timestampMs = HlcClock::nowMilliseconds();
-    peerR.nonce = SyncCrypto::randomNonce();
+    peerR.nonce = SyncCrypto::randomNonce(random);
     peerR.identityKey = idR.publicKey;
     peerR.ephemeralKey = ephR.publicKey;
 
@@ -220,8 +227,8 @@ TEST(SyncSecurityV2Test, TrustStorePinsFirstUseAndSurvivesRestart) {
     std::filesystem::create_directories(dir);
     auto trustPath = dir / "trusted_nodes.json";
 
-    auto idA = SyncCrypto::generateIdentity();
-    auto idB = SyncCrypto::generateIdentity();
+    auto idA = SyncCrypto::generateIdentity(sync_security_test::realRandom());
+    auto idB = SyncCrypto::generateIdentity(sync_security_test::realRandom());
 
     TrustStore store;
     ASSERT_TRUE(store.load(trustPath).has_value());
@@ -252,7 +259,7 @@ TEST(SyncSecurityV2Test, TrustStorePinsFirstUseAndSurvivesRestart) {
 TEST(SyncSecurityV2Test, ChangeSetSignatureBindsDatasetAndDetectsTamper) {
     using namespace LOICollection::data::sync;
 
-    auto identity = SyncCrypto::generateIdentity();
+    auto identity = SyncCrypto::generateIdentity(sync_security_test::realRandom());
 
     ChangeSet changeSet;
     changeSet.origin = 7;
@@ -290,7 +297,7 @@ TEST(SyncSecurityV2Test, ChangeSetSignatureBindsDatasetAndDetectsTamper) {
 TEST(SyncSecurityV2Test, SnapshotCheckpointProofBindsOriginSeqAndRoundTrips) {
     using namespace LOICollection::data::sync;
 
-    auto identity = SyncCrypto::generateIdentity();
+    auto identity = SyncCrypto::generateIdentity(sync_security_test::realRandom());
     ChangeSet checkpoint;
     checkpoint.origin = 11;
     checkpoint.seq = 42;
@@ -317,7 +324,7 @@ TEST(SyncSecurityV2Test, SnapshotCheckpointProofBindsOriginSeqAndRoundTrips) {
 TEST(SyncSecurityV2Test, VoteProofBindsTermCandidateAndRoundTrips) {
     using namespace LOICollection::data::sync;
 
-    auto identity = SyncCrypto::generateIdentity();
+    auto identity = SyncCrypto::generateIdentity(sync_security_test::realRandom());
     auto signature = signVote(9, 12, identity);
     EXPECT_TRUE(verifyVote(9, 12, signature, identity.publicKey));
     EXPECT_FALSE(verifyVote(10, 12, signature, identity.publicKey));
