@@ -65,6 +65,8 @@ namespace LOICollection::data::sync {
         constexpr int kProbationIntervalMs = 2000;
         constexpr int kLogThrottleMs = 5000;
         constexpr std::size_t kLogThrottleEntries = 512;
+        constexpr int kProbeSummaryMs = 2000;
+        constexpr int kProbeLeaderWaitMs = 3000;
 
         int64_t steadyMs() {
             auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -266,6 +268,8 @@ namespace LOICollection::data::sync {
         int64_t lastTreeBroadcast = 0;
         int64_t lastTrim = 0;
         int64_t lastDataTick = 0;
+        int64_t probeAt = 0;
+        bool probeLogged = false;
         std::unordered_set<NodeId> votes;
         std::unordered_map<OriginId, std::uint64_t> leaseEpoch;
 
@@ -821,6 +825,93 @@ namespace LOICollection::data::sync {
             this->sendMessage(conn, type, static_cast<SyncMessage const&>(message));
         }
 
+        struct ClusterPresence {
+            int online = 1;
+            std::vector<NodeId> offline;
+        };
+
+        std::size_t nodeTotal() const noexcept {
+            return this->config.nodes.empty() ? 1 : this->config.nodes.size();
+        }
+
+        ClusterPresence clusterPresence() {
+            ClusterPresence presence;
+            std::lock_guard lock(this->connMutex);
+            for (auto const& node : this->config.nodes) {
+                if (node.id == this->config.nodeId)
+                    continue;
+                auto it = this->connections.find(node.id);
+                if (it != this->connections.end() && it->second && it->second->alive)
+                    presence.online += 1;
+                else
+                    presence.offline.push_back(node.id);
+            }
+            return presence;
+        }
+
+        std::string onlineText() {
+            auto presence = this->clusterPresence();
+            std::string text = std::to_string(presence.online) + "/" + std::to_string(this->nodeTotal());
+            if (!presence.offline.empty()) {
+                text += " (offline:";
+                for (auto id : presence.offline)
+                    text += " " + std::to_string(id);
+                text += ")";
+            }
+            return text;
+        }
+
+        void logLeaderChange(NodeId previous, NodeId current, std::uint64_t term, bool self) {
+            std::string message = previous == 0
+                ? "DatabaseSync discovered leader node " + std::to_string(current)
+                : "DatabaseSync leader changed from node " + std::to_string(previous)
+                    + " to node " + std::to_string(current);
+            message += " at term " + std::to_string(term);
+            if (self)
+                message += " (self)";
+            message += ", " + this->onlineText() + " nodes online";
+            this->runtime.logInfo(message);
+        }
+
+        bool leaderKnown() {
+            std::lock_guard lock(this->controlMutex);
+            return this->isLeader || this->leaderId != 0;
+        }
+
+        void logClusterProbe() {
+            NodeId leader = 0;
+            NodeId parent = 0;
+            std::uint64_t term = 0;
+            std::uint64_t epoch = 0;
+            bool isLeader = false;
+            {
+                std::lock_guard lock(this->controlMutex);
+                leader = this->leaderId;
+                parent = this->parent;
+                term = this->term;
+                epoch = this->epoch;
+                isLeader = this->isLeader;
+            }
+            auto presence = this->clusterPresence();
+            std::string message = "DatabaseSync cluster probe: "
+                + std::to_string(presence.online) + "/" + std::to_string(this->nodeTotal())
+                + " nodes online, role=" + (isLeader ? "leader" : (leader == 0 ? "electing" : "follower"))
+                + ", leader=" + (leader == 0 ? "none" : "node " + std::to_string(leader))
+                + ", term=" + std::to_string(term) + ", epoch=" + std::to_string(epoch);
+            if (parent != 0)
+                message += ", parent=node " + std::to_string(parent);
+            if (!presence.offline.empty()) {
+                message += ", offline=[";
+                for (std::size_t i = 0; i < presence.offline.size(); ++i) {
+                    if (i > 0)
+                        message += ", ";
+                    message += std::to_string(presence.offline[i]);
+                }
+                message += "]";
+            }
+            this->runtime.logInfo(message);
+        }
+
         std::vector<std::shared_ptr<Connection>> connectionSnapshot() {
             std::vector<std::shared_ptr<Connection>> out;
             std::lock_guard lock(this->connMutex);
@@ -847,12 +938,15 @@ namespace LOICollection::data::sync {
 
         void reapConnections() {
             std::vector<std::shared_ptr<Connection>> dead;
+            std::vector<NodeId> lost;
             {
                 std::lock_guard lock(this->connMutex);
                 for (auto it = this->connections.begin(); it != this->connections.end();) {
                     if (!it->second || !it->second->alive) {
-                        if (it->second)
+                        if (it->second) {
                             it->second->close();
+                            lost.push_back(it->first);
+                        }
                         dead.push_back(std::move(it->second));
                         it = this->connections.erase(it);
                     } else {
@@ -868,6 +962,11 @@ namespace LOICollection::data::sync {
             for (auto& conn : dead)
                 if (conn)
                     conn->joinThreads();
+            for (auto id : lost)
+                this->runtime.logInfo(
+                    "DatabaseSync disconnected from node " + std::to_string(id)
+                    + ", " + this->onlineText() + " nodes online"
+                );
         }
 
         void writerLoop(std::shared_ptr<Connection> conn) {
@@ -934,7 +1033,10 @@ namespace LOICollection::data::sync {
                     this->connections.emplace(conn->nodeId, conn);
                 }
             }
-            this->runtime.logInfo("DatabaseSync connected to node " + std::to_string(conn->nodeId));
+            this->runtime.logInfo(
+                "DatabaseSync connected to node " + std::to_string(conn->nodeId)
+                + ", " + this->onlineText() + " nodes online"
+            );
 
             conn->readerThread = std::thread([this, conn]() -> void { this->readerLoop(conn); });
             conn->writerThread = std::thread([this, conn]() -> void { this->writerLoop(conn); });
@@ -1356,6 +1458,8 @@ namespace LOICollection::data::sync {
                 return;
             }
             SyncMessage ack;
+            NodeId previousLeader = 0;
+            std::uint64_t seenTerm = 0;
             {
                 std::lock_guard lock(this->controlMutex);
                 if (message.term < this->term)
@@ -1370,6 +1474,7 @@ namespace LOICollection::data::sync {
                 }
                 if (this->isLeader && message.term <= this->term)
                     return;
+                previousLeader = this->leaderId;
                 if (message.term > this->term) {
                     this->term = message.term;
                     this->votedFor = 0;
@@ -1378,11 +1483,14 @@ namespace LOICollection::data::sync {
                 this->leaderId = message.leaderId;
                 this->epoch = message.epoch;
                 this->electionDeadline = this->nextElectionDeadline();
+                seenTerm = this->term;
                 ack.term = this->term;
                 ack.epoch = this->epoch;
                 ack.leaderId = this->leaderId;
             }
             ack.nodeId = this->config.nodeId;
+            if (previousLeader != message.leaderId)
+                this->logLeaderChange(previousLeader, message.leaderId, seenTerm, false);
             this->sendMessage(conn, MessageType::HeartbeatAck, ack);
         }
 
@@ -1420,7 +1528,7 @@ namespace LOICollection::data::sync {
                 );
                 return;
             }
-            std::lock_guard lock(this->controlMutex);
+            std::unique_lock lock(this->controlMutex);
             if (message.term < this->term)
                 return;
             if (message.term > this->term && message.term - this->term > kMaxTermJump) {
@@ -1439,6 +1547,7 @@ namespace LOICollection::data::sync {
                 );
                 return;
             }
+            NodeId previousLeader = this->leaderId;
             if (message.term > this->term) {
                 this->term = message.term;
                 this->votedFor = 0;
@@ -1464,6 +1573,11 @@ namespace LOICollection::data::sync {
                     this->children.insert(node);
             this->backupParent = this->computeBackup(parents, this->config.nodeId, message.leaderId);
             this->electionDeadline = this->nextElectionDeadline();
+            std::uint64_t seenTerm = this->term;
+            bool self = this->isLeader;
+            lock.unlock();
+            if (previousLeader != message.leaderId)
+                this->logLeaderChange(previousLeader, message.leaderId, seenTerm, self);
         }
 
         void handleLeaseRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
@@ -2277,6 +2391,11 @@ namespace LOICollection::data::sync {
                     conn->close();
             }
             this->reapConnections();
+            if (!this->probeLogged && now >= this->probeAt
+                && (now >= this->probeAt + kProbeLeaderWaitMs || this->leaderKnown())) {
+                this->probeLogged = true;
+                this->logClusterProbe();
+            }
 
             std::vector<Task> tasks;
             {
@@ -2574,6 +2693,8 @@ namespace LOICollection::data::sync {
 
         this->mImpl->stopping.store(false);
         this->mImpl->running.store(true);
+        this->mImpl->probeLogged = false;
+        this->mImpl->probeAt = steadyMs() + kProbeSummaryMs;
 
         this->mImpl->acceptThread = std::thread([this]() -> void { this->mImpl->acceptLoop(); });
         this->mImpl->tickThread = std::thread([this]() -> void { this->mImpl->tickLoop(); });
@@ -2587,6 +2708,21 @@ namespace LOICollection::data::sync {
                 });
         }
 
+        auto const& nodes = this->mImpl->config.nodes;
+        std::string peers;
+        for (auto const& node : nodes) {
+            if (node.id == this->mImpl->config.nodeId)
+                continue;
+            if (!peers.empty())
+                peers += ", ";
+            peers += "node " + std::to_string(node.id) + "@" + node.address + ":"
+                + std::to_string(node.port);
+        }
+        this->mImpl->runtime.logInfo(
+            "DatabaseSync cluster: node " + std::to_string(this->mImpl->config.nodeId) + " of "
+            + std::to_string(nodes.empty() ? 1 : nodes.size()) + ", quorum "
+            + std::to_string(nodes.size() / 2 + 1) + ", peers=[" + (peers.empty() ? "none" : peers) + "]"
+        );
         this->mImpl->runtime.logInfo(
             "DatabaseSync listening on " + this->mImpl->config.bindAddress + ":"
             + std::to_string(this->mImpl->config.port) + " as node "
