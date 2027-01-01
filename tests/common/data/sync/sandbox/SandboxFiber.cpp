@@ -30,6 +30,8 @@ namespace loic::test {
         }
     }
 
+    SandboxFiber::SandboxFiber(std::size_t stackSize) : mStackSize(stackSize) {}
+
     void SandboxFiber::start(Entry entry) {
         this->mEntry = std::move(entry);
         if (!gSchedulerFiber)

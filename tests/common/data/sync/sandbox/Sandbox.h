@@ -37,6 +37,7 @@ namespace loic::test {
         Sandbox& operator=(Sandbox const&) = delete;
 
         void start();
+        void startNode(NodeId id);
         LOICollection::data::sync::SyncRuntime& runtime(NodeId id);
         SandboxNetwork& network();
         SandboxScheduler& scheduler();
@@ -57,6 +58,7 @@ namespace loic::test {
         );
 
         std::string eventLogHash() const;
+        [[nodiscard]] std::size_t nodeCount() const noexcept;
 
     private:
         struct Impl;

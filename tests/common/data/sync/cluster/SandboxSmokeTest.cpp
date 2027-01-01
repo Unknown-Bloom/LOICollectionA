@@ -47,3 +47,32 @@ TEST(SandboxSmokeTest, SameSeedReplaysSameEventHash) {
     auto second = sandbox_smoke_support::runDeterministicScenario(11);
     EXPECT_EQ(first, second);
 }
+
+TEST(SandboxSmokeTest, ThreeNodesDiscoverPropagateAndRestartRetainsData) {
+    loic::test::SandboxOptions options;
+    options.nodeCount = 3;
+    options.seed = 8;
+    options.strict = true;
+    loic::test::Sandbox sandbox(options);
+    sandbox.start();
+    sandbox.runFor(2500);
+    EXPECT_TRUE(sandbox.converged());
+
+    sandbox.upsert(1, "items", "row-1", "name", "first");
+    ASSERT_TRUE(sandbox.waitConverged(30000));
+    auto value = sandbox.read(3, "items", "row-1", "name");
+    ASSERT_TRUE(value.has_value());
+    EXPECT_EQ(*value, "first");
+
+    sandbox.stopNode(1);
+    sandbox.upsert(2, "items", "row-2", "name", "second");
+    sandbox.runFor(2000);
+    sandbox.restartNode(1);
+    ASSERT_TRUE(sandbox.waitConverged(60000));
+    auto restored = sandbox.read(1, "items", "row-1", "name");
+    auto caughtUp = sandbox.read(1, "items", "row-2", "name");
+    ASSERT_TRUE(restored.has_value());
+    ASSERT_TRUE(caughtUp.has_value());
+    EXPECT_EQ(*restored, "first");
+    EXPECT_EQ(*caughtUp, "second");
+}

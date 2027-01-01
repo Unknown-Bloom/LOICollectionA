@@ -245,16 +245,20 @@ namespace loic::test {
     }
 
     void Sandbox::start() {
-        for (auto& slot : this->mImpl->nodes) {
-            this->mImpl->scheduler.runInline(slot.id, [&]() -> void {
-                if (slot.runtime->running())
-                    return;
-                auto started = slot.runtime->start();
-                if (!started.has_value())
-                    throw std::runtime_error(started.error().message());
-                this->mImpl->scheduler.recordEvent(slot.id, "node.start", "");
-            });
-        }
+        for (auto& slot : this->mImpl->nodes)
+            this->startNode(slot.id);
+    }
+
+    void Sandbox::startNode(NodeId id) {
+        auto& slot = this->mImpl->slot(id);
+        this->mImpl->scheduler.runInline(id, [&]() -> void {
+            if (slot.runtime->running())
+                return;
+            auto started = slot.runtime->start();
+            if (!started.has_value())
+                throw std::runtime_error(started.error().message());
+            this->mImpl->scheduler.recordEvent(id, "node.start", "");
+        });
     }
 
     LOICollection::data::sync::SyncRuntime& Sandbox::runtime(NodeId id) {
@@ -375,6 +379,10 @@ namespace loic::test {
                 out = found->second;
         });
         return out;
+    }
+
+    std::size_t Sandbox::nodeCount() const noexcept {
+        return this->mImpl ? this->mImpl->nodes.size() : 0;
     }
 
     std::string Sandbox::eventLogHash() const {
