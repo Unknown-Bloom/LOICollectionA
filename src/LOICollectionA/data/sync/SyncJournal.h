@@ -33,6 +33,9 @@ namespace LOICollection::data::sync::journal {
     LOICOLLECTION_A_NDAPI ll::Expected<std::optional<CellVersion>> cellVersion(
         BlockStore& store, std::string_view table, std::string_view key, std::int32_t slot
     );
+    LOICOLLECTION_A_NDAPI ll::Expected<std::vector<std::pair<std::string, CellVersion>>> listTombstones(
+        BlockStore& store, std::string_view table
+    );
 
     LOICOLLECTION_A_NDAPI ll::Expected<std::optional<std::string>> readState(
         BlockStore& store, std::string_view key

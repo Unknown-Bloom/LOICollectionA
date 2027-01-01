@@ -227,6 +227,28 @@ namespace LOICollection::data::sync::journal {
         return out;
     }
 
+    ll::Expected<std::vector<std::pair<std::string, CellVersion>>> listTombstones(
+        BlockStore& store, std::string_view table
+    ) {
+        BlockProp param{ 0, PayloadType::Text, 0, 0.0, std::string(table) };
+        std::vector<std::pair<std::string, CellVersion>> out;
+        auto result = store.withQuery(
+            "syncTombstoneList",
+            "SELECT key,wall,logic,node FROM _sync_cells WHERE tbl=? AND col=-1 ORDER BY key",
+            std::span<const BlockProp>(&param, 1),
+            [&](SQLite::Statement& statement) {
+                CellVersion version;
+                version.wall = statement.getColumn(1).getInt64();
+                version.logic = static_cast<std::uint32_t>(statement.getColumn(2).getInt64());
+                version.node = static_cast<NodeId>(statement.getColumn(3).getInt64());
+                out.emplace_back(statement.getColumn(0).getString(), version);
+            }
+        );
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+        return out;
+    }
+
     ll::Expected<std::optional<std::string>> readState(BlockStore& store, std::string_view key) {
         BlockProp param{ 0, PayloadType::Text, 0, 0.0, std::string(key) };
         std::optional<std::string> out;

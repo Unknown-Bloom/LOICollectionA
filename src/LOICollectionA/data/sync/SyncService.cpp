@@ -470,11 +470,39 @@ namespace LOICollection::data::sync {
             return this->trustStore.lookup(node);
         }
 
+        bool wallAhead(std::int64_t wall, std::int64_t nowMs) const noexcept {
+            if (this->config.maxHlcSkewMs <= 0)
+                return false;
+            return wall > nowMs + static_cast<std::int64_t>(this->config.maxHlcSkewMs);
+        }
+
         bool hlcWithinWindow(Hlc const& hlc, std::int64_t nowMs) const noexcept {
             if (this->config.maxHlcSkewMs <= 0)
                 return true;
             auto skew = static_cast<std::int64_t>(this->config.maxHlcSkewMs);
-            return hlc.wall >= nowMs - skew && hlc.wall <= nowMs + skew;
+            return hlc.wall >= nowMs - skew && !this->wallAhead(hlc.wall, nowMs);
+        }
+
+        bool validChangeSetRows(ChangeSet const& changeSet, std::int64_t nowMs) const noexcept {
+            for (auto const& row : changeSet.rows) {
+                if (row.origin != 0 && row.origin != changeSet.origin)
+                    return false;
+                if (this->wallAhead(row.hlc.wall, nowMs))
+                    return false;
+                if (row.kind == ChangeKind::Upsert) {
+                    if (!row.versions.empty() && row.versions.size() != row.cells.size())
+                        return false;
+                } else if (!row.cells.empty() || !row.versions.empty()) {
+                    return false;
+                }
+                for (auto const& version : row.versions) {
+                    if (version.node != changeSet.origin)
+                        return false;
+                    if (this->wallAhead(version.wall, nowMs))
+                        return false;
+                }
+            }
+            return true;
         }
 
         int handshakeClockSkewBudgetMs() const noexcept {
@@ -1760,17 +1788,22 @@ namespace LOICollection::data::sync {
         }
 
         void handleVectors(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-            if (message.dataset.empty())
+            if (message.dataset.empty() || !this->config.hasDataset(message.dataset))
                 return;
             {
                 std::lock_guard lock(conn->dataMutex);
                 auto& applied = conn->peerApplied[message.dataset];
                 applied.clear();
                 for (auto const& [origin, seq] : message.applied)
-                    applied[origin] = seq;
-                conn->peerExtents[message.dataset] = message.extents;
+                    if (this->isAllowedNode(origin))
+                        applied[origin] = seq;
+                auto& extents = conn->peerExtents[message.dataset];
+                extents.clear();
+                for (auto const& extent : message.extents)
+                    if (this->isAllowedNode(extent.origin))
+                        extents.push_back(extent);
                 auto& sent = conn->sentMax[message.dataset];
-                for (auto const& [origin, seq] : message.applied) {
+                for (auto const& [origin, seq] : applied) {
                     auto it = sent.find(origin);
                     if (it != sent.end() && it->second <= seq)
                         sent.erase(it);
@@ -1779,14 +1812,15 @@ namespace LOICollection::data::sync {
         }
 
         void handleAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-            if (message.dataset.empty())
+            if (message.dataset.empty() || !this->config.hasDataset(message.dataset))
                 return;
             std::lock_guard lock(conn->dataMutex);
             auto& applied = conn->peerApplied[message.dataset];
             for (auto const& [origin, seq] : message.applied)
-                applied[origin] = seq;
+                if (this->isAllowedNode(origin))
+                    applied[origin] = seq;
             auto& sent = conn->sentMax[message.dataset];
-            for (auto const& [origin, seq] : message.applied) {
+            for (auto const& [origin, seq] : applied) {
                 auto it = sent.find(origin);
                 if (it != sent.end() && it->second <= seq)
                     sent.erase(it);
@@ -1841,10 +1875,12 @@ namespace LOICollection::data::sync {
                 );
                 return;
             }
-            if (!this->hlcWithinWindow(changeSet.hlc, HlcClock::nowMilliseconds())) {
+            auto nowMs = HlcClock::nowMilliseconds();
+            if (this->wallAhead(changeSet.hlc.wall, nowMs)
+                || !this->validChangeSetRows(changeSet, nowMs)) {
                 this->warnThrottled(
                     "origin-hlc:" + std::to_string(changeSet.origin),
-                    "DatabaseSync rejected changeset with out-of-window HLC from origin "
+                    "DatabaseSync rejected changeset with invalid ownership or future HLC from origin "
                     + std::to_string(changeSet.origin)
                 );
                 return;
@@ -1971,6 +2007,16 @@ namespace LOICollection::data::sync {
         }
 
         void handleSnapshotRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+            auto* dataset = this->runtime.dataset(message.dataset);
+            if (dataset == nullptr) {
+                SyncMessage error;
+                error.dataset = message.dataset;
+                error.nodeId = this->config.nodeId;
+                error.text = "dataset not mounted";
+                this->sendMessage(conn, MessageType::Error, error);
+                return;
+            }
+
             {
                 std::lock_guard lock(conn->dataMutex);
                 auto now = steadyMs();
@@ -1982,16 +2028,6 @@ namespace LOICollection::data::sync {
                     return;
                 }
                 conn->lastSnapshotServe[message.dataset] = now;
-            }
-
-            auto* dataset = this->runtime.dataset(message.dataset);
-            if (dataset == nullptr) {
-                SyncMessage error;
-                error.dataset = message.dataset;
-                error.nodeId = this->config.nodeId;
-                error.text = "dataset not mounted";
-                this->sendMessage(conn, MessageType::Error, error);
-                return;
             }
 
             if (message.origin != this->config.nodeId) {
@@ -2135,30 +2171,19 @@ namespace LOICollection::data::sync {
         ) const {
             if (message.changeSets.empty())
                 return false;
-            auto skew = static_cast<std::int64_t>(this->config.maxHlcSkewMs);
             for (auto const& changeSet : message.changeSets) {
                 if (changeSet.origin != conn->nodeId || changeSet.seq != 0)
                     return false;
                 if (!this->hlcWithinWindow(changeSet.hlc, nowMs))
                     return false;
+                if (!this->validChangeSetRows(changeSet, nowMs))
+                    return false;
                 for (auto const& row : changeSet.rows) {
-                    if (row.origin != 0 && row.origin != conn->nodeId)
+                    if (row.origin != conn->nodeId)
                         return false;
-                    if (row.hlc.wall != 0 && this->config.maxHlcSkewMs > 0
-                        && row.hlc.wall > nowMs + skew)
+                    if (row.kind == ChangeKind::Upsert
+                        && (row.cells.empty() || row.versions.size() != row.cells.size()))
                         return false;
-                    if (row.kind == ChangeKind::Upsert) {
-                        if (row.cells.empty() || row.versions.size() != row.cells.size())
-                            return false;
-                    } else if (!row.cells.empty() || !row.versions.empty()) {
-                        return false;
-                    }
-                    for (auto const& version : row.versions) {
-                        if (version.node != conn->nodeId)
-                            return false;
-                        if (this->config.maxHlcSkewMs > 0 && version.wall > nowMs + skew)
-                            return false;
-                    }
                 }
             }
             return true;
@@ -2273,9 +2298,13 @@ namespace LOICollection::data::sync {
             }
             std::map<std::pair<OriginId, Seq>, ChangeSet> proofs;
             std::set<std::pair<OriginId, Seq>> attempted;
+            auto nowMs = HlcClock::nowMilliseconds();
             for (auto const& candidate : message.changeSets) {
                 auto key = std::pair{ candidate.origin, candidate.seq };
                 if (!wanted.contains(key) || proofs.contains(key) || !attempted.emplace(key).second)
+                    continue;
+                if (this->wallAhead(candidate.hlc.wall, nowMs)
+                    || !this->validChangeSetRows(candidate, nowMs))
                     continue;
                 auto publicKey = this->publicKeyFor(candidate.origin);
                 if (publicKey.has_value()

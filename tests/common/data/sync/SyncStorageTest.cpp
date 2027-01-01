@@ -320,6 +320,20 @@ TEST(SyncStorageTest, CaptureMergesNestedTransactionsAndRollsBack) {
     auto snapshot = source::snapshotTable(*SyncRuntime::getInstance().dataset("testds"), "Players");
     ASSERT_TRUE(snapshot.has_value());
     EXPECT_TRUE(snapshot->empty());
+
+    auto owned = source::snapshotTable(*SyncRuntime::getInstance().dataset("testds"), "Players", 1);
+    ASSERT_TRUE(owned.has_value());
+    ASSERT_EQ(owned->size(), 1u);
+    EXPECT_EQ((*owned)[0].key, "x:1001");
+    EXPECT_EQ((*owned)[0].kind, ChangeKind::Delete);
+    EXPECT_EQ((*owned)[0].origin, 1u);
+    EXPECT_GT((*owned)[0].hlc.wall, 0);
+    EXPECT_TRUE((*owned)[0].cells.empty());
+    EXPECT_TRUE((*owned)[0].versions.empty());
+
+    auto foreign = source::snapshotTable(*SyncRuntime::getInstance().dataset("testds"), "Players", 2);
+    ASSERT_TRUE(foreign.has_value());
+    EXPECT_TRUE(foreign->empty());
 }
 
 TEST(SyncStorageTest, ConvergesRemoteWritesThenClaimsPlayer) {
