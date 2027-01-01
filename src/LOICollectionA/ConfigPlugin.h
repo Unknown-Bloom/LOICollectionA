@@ -354,6 +354,7 @@ namespace Config {
         long long SnapshotStageBytes = 67108864;
         int SnapshotResumeWindowMs = 600000;
         int MaxInboundSnapshots = 2;
+        long long MaxInboundSnapshotBytesPerSecond = 0;
         bool InstallSnapshot = true;
     };
 
@@ -367,6 +368,7 @@ namespace Config {
         int IntervalSeconds = 60;
         int AlertThrottleSeconds = 300;
         int LagWarnMs = 5000;
+        std::string Format = "Text";
     };
 
     struct C_DatabaseSyncPolicy {

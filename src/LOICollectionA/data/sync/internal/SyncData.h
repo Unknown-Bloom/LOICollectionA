@@ -15,6 +15,7 @@
 
 #include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sync/SyncBatch.h"
+#include "LOICollectionA/data/sync/SyncRateLimiter.h"
 #include "LOICollectionA/data/sync/internal/SyncCore.h"
 #include "LOICollectionA/data/sync/internal/SyncFrame.h"
 
@@ -135,6 +136,7 @@ namespace LOICollection::data::sync::service_detail {
         std::unordered_map<std::string, SnapshotOutbound> mSnapshotOut;
         std::unordered_map<std::string, SnapshotInbound> mSnapshotIn;
         std::unordered_set<std::string> mSnapshotNeedCooldown;
+        SyncRateLimiter mSnapshotLimiter;
 
         std::atomic<bool> mTickBusy{ false };
     };

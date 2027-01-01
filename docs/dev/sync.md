@@ -134,7 +134,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 
 ### 3.6 可观测性与指标
 
-`SyncRuntime` 维护进程内原子计数，`SyncRuntime::metrics()` 返回 `SyncMetrics` 快照：`applyRows`（应用并真正修改本地状态的行数）、`applySkipped`（因 LWW/墓碑版本落败而跳过的行数）、`staleRejected`（低于压缩保留水位被丢弃的行数，同时保留每数据集 `DatasetState::staleRejected`）、`policyRejected`（被表策略拒绝的远端行）、`journalTrimmed`（裁剪删除的日志条数）、`cellGcRows`（GC 移除的 `_sync_cells` 行）、`snapshotRowsSent` / `snapshotRowsReceived`（快照块收发行数）、`verifyFailures`（握手/变更集/快照签名或身份校验失败次数）、`rateLimited`（入口令牌桶、并发握手限制与快照请求节流命中次数）、`lastApplyLagMs`（最近一次接收远端 ChangeSet 时本地时间与 HLC wall 的正差值），以及 `datasets` 中每数据集的 `applied`（各来源已应用最大 seq 的本地最大值）、`floors`（有压缩水位来源数）、`journalEntries`（现存日志区间条数估算）、`cellRows`（`_sync_cells`/`js_cells` 当前行数）。`SyncRuntime::diagnostics()` 输出可读文本，包含全部全局计数与每数据集向量、floor、日志条数、单元格数。
+`SyncRuntime` 维护进程内原子计数，`SyncRuntime::metrics()` 返回 `SyncMetrics` 快照：`applyRows`（应用并真正修改本地状态的行数）、`applySkipped`（因 LWW/墓碑版本落败而跳过的行数）、`staleRejected`（低于压缩保留水位被丢弃的行数，同时保留每数据集 `DatasetState::staleRejected`）、`policyRejected`（被表策略拒绝的远端行）、`journalTrimmed`（裁剪删除的日志条数）、`cellGcRows`（GC 移除的 `_sync_cells` 行）、`snapshotRowsSent` / `snapshotRowsReceived`（快照块收发行数）、`verifyFailures`（握手/变更集/快照签名或身份校验失败次数）、`rateLimited`（入口令牌桶、并发握手限制与快照请求节流命中次数）、`lastApplyLagMs`（最近一次接收远端 ChangeSet 时本地时间与 HLC wall 的正差值）、`lwwOverwrites`（远端单元格以不同节点更高版本覆盖本已有单元格的格数，用于观测 LWW 静默覆盖）、`snapshotBytesSent` / `snapshotBytesReceived`（快照页收发字节数）、`repairThrottled`（受 `Repair.MaxInboundSnapshotBytesPerSecond` 限流推迟的页请求轮次），以及 `datasets` 中每数据集的 `applied`（各来源已应用最大 seq 的本地最大值）、`floors`（有压缩水位来源数）、`journalEntries`（现存日志区间条数估算）、`cellRows`（`_sync_cells`/`js_cells` 当前行数），并附带 `appliedVector` / `floorVector` 供诊断输出。`SyncRuntime::diagnostics()` 按 `Diagnostics.Format` 输出单行文本（`Text`）或单行 JSON（`Json`），包含全部全局计数与每数据集向量、floor、日志条数、单元格数；`diagnosticsJson()` 始终返回 JSON，便于日志采集或外部指标抓取。
 
 `DatabaseSyncDriver` 启动后以 `Diagnostics.IntervalSeconds`（默认 60 秒）周期调用 `diagnostics()` 写入日志；当 `verifyFailures`/`rateLimited` 新增或 `lastApplyLagMs > LagWarnMs` 时输出一次告警，告警间隔受 `Diagnostics.AlertThrottleSeconds` 节流，线程在 `stop()`/`shutdown()` 时通过条件变量唤醒并 `join`。
 
@@ -237,10 +237,11 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
         "SnapshotStageBytes": 67108864,
         "SnapshotResumeWindowMs": 600000,
         "MaxInboundSnapshots": 2,
+        "MaxInboundSnapshotBytesPerSecond": 0,
         "InstallSnapshot": true
     },
     "PlayerFence": { "Mode": "Off", "TimeoutMs": 1500, "BatchWindowMs": 10 },
-    "Diagnostics": { "IntervalSeconds": 60, "AlertThrottleSeconds": 300, "LagWarnMs": 5000 },
+    "Diagnostics": { "IntervalSeconds": 60, "AlertThrottleSeconds": 300, "LagWarnMs": 5000, "Format": "Text" },
     "Policies": []
 }
 ```
@@ -276,9 +277,11 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | `Repair.DigestIntervalSeconds` | `300` | 摘要交换周期（秒），0 关闭 |
 | `Repair.SnapshotPageBytes` / `SnapshotStageBytes` | `262144` / `67108864` | 快照分页目标大小与单个快照暂存上限 |
 | `Repair.SnapshotResumeWindowMs` / `MaxInboundSnapshots` | `600000` / `2` | 断点后暂存保留时间（毫秒）与并发接收快照上限 |
+| `Repair.MaxInboundSnapshotBytesPerSecond` | `0` | 接收快照的每节点入站速率上限（字节/秒，0 不限）；按页字节令牌桶限速，桶容量 1 秒预算，单页超过预算时需攒满一桶才放行，触发时累计 `repairThrottled` |
 | `Repair.InstallSnapshot` | `true` | 是否允许按 origin 原子安装签名快照 |
 | `PlayerFence.Mode` / `TimeoutMs` / `BatchWindowMs` | `"Off"` / `1500` / `10` | 玩家写栅栏模式（`Off` / `BestEffort` / `Quorum`）、超时与 leader 合批窗口；启用后需业务写入通过捕获层校验 |
 | `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | 周期诊断日志间隔（秒）、失败/滞后告警最小节流间隔（秒，0 表示不节流）、应用滞后告警阈值（毫秒） |
+| `Diagnostics.Format` | `"Text"` | 周期诊断日志格式：`Text` 为单行键值对，`Json` 为单行 JSON（字段与 `metrics()` 对齐，含每数据集 `appliedVector` / `floorVector`） |
 | `Policies` | `[]` | 表同步策略声明，每项 `{ "Dataset": "...", "Table": "...", "Policy": "Lww" | "SingleWriter" | "LocalOnly" }`；与代码 `setTablePolicy` 等价，见 3.7 节 |
 
 部署要求：
@@ -419,6 +422,8 @@ JSON 数据集不使用上述业务库内系统表，统一存放在 `data/sync/
 `tests/common/data/sync/SyncSecurityTest.cpp` 覆盖协议 v2 安全路径（握手 v3）：HKDF-SHA256 RFC 5869 官方向量、Ed25519 身份文件持久化与篡改拒绝、X25519 ECDH 与 PSK/签名绑定（含 `authProof` / 响应方签名载荷不依赖 `masterKey`、发起方 `pskProof` 绑定 `masterKey`、旧握手版本拒绝）、XChaCha20-Poly1305 `SecureSession` 密文隐藏类型、epoch/密文篡改拒绝不污染接收状态、跨 Rekey 连续通信、TOFU 首次钉住持久化与重启后公钥锁定，以及变更集签名的数据集绑定与单元格/序号/行级版本篡改检测。
 
 `tests/common/data/sync/JsonSyncTest.cpp` 覆盖 JSON 同步路径：本地 diff 与日志裁剪、CDK `player` / `player_xuid` 并发并集与重复应用幂等、坏数据行跳过且不阻塞 `seq`、journal 同步后快照一致与水位单调推进、快照按 `origin` 过滤且行版本归属随行输出、分页快照与整页结果一致、`playerdata` 暂存认领与无 xuid 回退键迁移。
+
+`tests/common/data/sync/SyncConfigTest.cpp`、`SyncDiagnosticsTest.cpp`、`SyncRateLimiterTest.cpp` 覆盖运维配置与诊断：`Diagnostics.Format` 枚举校验、`Repair.MaxInboundSnapshotBytesPerSecond` 范围校验、既有握手/传输/线程/快照/策略字段边界、文本与 JSON 诊断字段一致性、数据集名 JSON 转义、空向量省略，以及令牌桶的突发消费、按时间补充、一秒容量上限、超预算页放行规则与时钟回退处理。
 
 按 [测试指南](./testing.md) 以 debug 模式构建服务端目标后，测试会随服务器启动自动运行：
 

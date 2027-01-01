@@ -50,6 +50,8 @@ namespace LOICollection::data::sync {
         std::uint64_t floors = 0;
         std::uint64_t journalEntries = 0;
         std::uint64_t cellRows = 0;
+        std::vector<std::pair<OriginId, Seq>> appliedVector;
+        std::vector<std::pair<OriginId, Seq>> floorVector;
     };
 
     struct SyncMetrics {
@@ -68,6 +70,10 @@ namespace LOICollection::data::sync {
         std::uint64_t fenceRejected = 0;
         std::uint64_t fenceTimeouts = 0;
         std::int64_t lastApplyLagMs = 0;
+        std::uint64_t lwwOverwrites = 0;
+        std::uint64_t snapshotBytesSent = 0;
+        std::uint64_t snapshotBytesReceived = 0;
+        std::uint64_t repairThrottled = 0;
         std::vector<DatasetMetrics> datasets;
     };
 
@@ -114,6 +120,7 @@ namespace LOICollection::data::sync {
 
         LOICOLLECTION_A_NDAPI SyncMetrics metrics() const;
         LOICOLLECTION_A_API std::string diagnostics() const;
+        LOICOLLECTION_A_NDAPI std::string diagnosticsJson() const;
         LOICOLLECTION_A_NDAPI ll::Expected<RowExplanation> explainRow(
             std::string_view dataset, std::string_view table, std::string_view key
         ) const;
@@ -140,6 +147,10 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_API void recordFenceRejected(std::uint64_t count = 1);
         LOICOLLECTION_A_API void recordFenceTimeout(std::uint64_t count = 1);
         LOICOLLECTION_A_API void recordApplyLagMs(std::int64_t lagMs);
+        LOICOLLECTION_A_API void recordLwwOverwrites(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordSnapshotBytesSent(std::uint64_t bytes);
+        LOICOLLECTION_A_API void recordSnapshotBytesReceived(std::uint64_t bytes);
+        LOICOLLECTION_A_API void recordRepairThrottled(std::uint64_t count = 1);
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> start();
         LOICOLLECTION_A_API void stop();
@@ -180,6 +191,10 @@ namespace LOICollection::data::sync {
         std::atomic<std::uint64_t> mFenceRejected{ 0 };
         std::atomic<std::uint64_t> mFenceTimeouts{ 0 };
         std::atomic<std::int64_t> mLastApplyLagMs{ 0 };
+        std::atomic<std::uint64_t> mLwwOverwrites{ 0 };
+        std::atomic<std::uint64_t> mSnapshotBytesSent{ 0 };
+        std::atomic<std::uint64_t> mSnapshotBytesReceived{ 0 };
+        std::atomic<std::uint64_t> mRepairThrottled{ 0 };
 
         mutable std::mutex mPolicyMutex;
         std::unordered_map<std::string, SyncTablePolicy> mTablePolicies;

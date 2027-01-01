@@ -83,6 +83,8 @@ namespace LOICollection::data::sync {
             || this->repair.snapshotResumeWindowMs < 1000
             || this->repair.maxInboundSnapshots < 1)
             return ll::makeStringError("database sync repair limits are invalid");
+        if (this->repair.maxInboundSnapshotBytesPerSecond < 0)
+            return ll::makeStringError("database sync repair snapshot rate limit must not be negative");
         if (this->playerFence.mode != "Off" && this->playerFence.mode != "BestEffort"
             && this->playerFence.mode != "Quorum")
             return ll::makeStringError("database sync player fence mode is invalid");
@@ -92,6 +94,8 @@ namespace LOICollection::data::sync {
             || this->diagnostics.alertThrottleSeconds < 0
             || this->diagnostics.lagWarnMs < 0)
             return ll::makeStringError("database sync diagnostics limits are invalid");
+        if (this->diagnostics.format != "Text" && this->diagnostics.format != "Json")
+            return ll::makeStringError("database sync diagnostics format must be Text or Json");
         for (auto const& item : this->tablePolicies) {
             if (item.dataset.empty() || item.table.empty())
                 return ll::makeStringError("database sync table policy target is empty");

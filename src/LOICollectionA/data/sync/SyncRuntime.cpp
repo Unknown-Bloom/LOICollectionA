@@ -17,6 +17,7 @@
 #include "LOICollectionA/data/sync/IdentityStore.h"
 #include "LOICollectionA/data/sync/JsonSyncSource.h"
 #include "LOICollectionA/data/sync/SqliteSyncSource.h"
+#include "LOICollectionA/data/sync/SyncDiagnostics.h"
 #include "LOICollectionA/data/sync/SyncJournal.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
 #include "LOICollectionA/data/sync/SyncService.h"
@@ -251,7 +252,15 @@ namespace LOICollection::data::sync {
         this->mSnapshotRowsReceived.store(0);
         this->mVerifyFailures.store(0);
         this->mRateLimited.store(0);
+        this->mDigestMismatches.store(0);
+        this->mFenceAcquired.store(0);
+        this->mFenceRejected.store(0);
+        this->mFenceTimeouts.store(0);
         this->mLastApplyLagMs.store(0);
+        this->mLwwOverwrites.store(0);
+        this->mSnapshotBytesSent.store(0);
+        this->mSnapshotBytesReceived.store(0);
+        this->mRepairThrottled.store(0);
 
         IdentityStore::getInstance().close();
     }
@@ -631,6 +640,10 @@ namespace LOICollection::data::sync {
         out.fenceRejected = this->mFenceRejected.load();
         out.fenceTimeouts = this->mFenceTimeouts.load();
         out.lastApplyLagMs = this->mLastApplyLagMs.load();
+        out.lwwOverwrites = this->mLwwOverwrites.load();
+        out.snapshotBytesSent = this->mSnapshotBytesSent.load();
+        out.snapshotBytesReceived = this->mSnapshotBytesReceived.load();
+        out.repairThrottled = this->mRepairThrottled.load();
 
         std::vector<observer<DatasetState>> states;
         {
@@ -648,6 +661,7 @@ namespace LOICollection::data::sync {
             if (src) {
                 auto applied = src->listApplied(*dataset);
                 if (applied.has_value()) {
+                    item.appliedVector = *applied;
                     for (auto const& [origin, seq] : applied.value()) {
                         (void)origin;
                         item.applied = std::max(item.applied, seq);
@@ -656,8 +670,10 @@ namespace LOICollection::data::sync {
                 auto extents = src->journalExtents(*dataset);
                 if (extents.has_value()) {
                     for (auto const& extent : extents.value()) {
-                        if (extent.floorSeq > 0)
+                        if (extent.floorSeq > 0) {
                             item.floors += 1;
+                            item.floorVector.emplace_back(extent.origin, extent.floorSeq);
+                        }
                         if (extent.maxSeq >= extent.minSeq && extent.maxSeq > 0)
                             item.journalEntries += extent.maxSeq - extent.minSeq + 1;
                     }
@@ -672,71 +688,19 @@ namespace LOICollection::data::sync {
     }
 
     std::string SyncRuntime::diagnostics() const {
-        auto snapshot = this->metrics();
-        std::string out;
-        out += "DatabaseSync diagnostics: applyRows=" + std::to_string(snapshot.applyRows)
-            + " applySkipped=" + std::to_string(snapshot.applySkipped)
-            + " staleRejected=" + std::to_string(snapshot.staleRejected)
-            + " policyRejected=" + std::to_string(snapshot.policyRejected)
-            + " journalTrimmed=" + std::to_string(snapshot.journalTrimmed)
-            + " cellGcRows=" + std::to_string(snapshot.cellGcRows)
-            + " snapshotRowsSent=" + std::to_string(snapshot.snapshotRowsSent)
-            + " snapshotRowsReceived=" + std::to_string(snapshot.snapshotRowsReceived)
-            + " verifyFailures=" + std::to_string(snapshot.verifyFailures)
-            + " rateLimited=" + std::to_string(snapshot.rateLimited)
-            + " digestMismatches=" + std::to_string(snapshot.digestMismatches)
-            + " fenceAcquired=" + std::to_string(snapshot.fenceAcquired)
-            + " fenceRejected=" + std::to_string(snapshot.fenceRejected)
-            + " fenceTimeouts=" + std::to_string(snapshot.fenceTimeouts)
-            + " lastApplyLagMs=" + std::to_string(snapshot.lastApplyLagMs);
-
-        std::vector<observer<DatasetState>> states;
+        std::string format;
         {
             std::lock_guard lock(this->mMutex);
-            for (auto const& [name, dataset] : this->mDatasets)
-                if (dataset)
-                    states.push_back(dataset.get());
+            format = this->mConfig.diagnostics.format;
         }
-        auto& registry = SyncSourceRegistry::getInstance();
-        for (auto dataset : states) {
-            out += "\ndataset " + dataset->name;
-            for (auto const& item : snapshot.datasets)
-                if (item.name == dataset->name) {
-                    out += ": applied=" + std::to_string(item.applied)
-                        + " floors=" + std::to_string(item.floors)
-                        + " journalEntries=" + std::to_string(item.journalEntries)
-                        + " cellRows=" + std::to_string(item.cellRows);
-                    break;
-                }
-            auto src = registry.source(dataset->kind.empty() ? std::string_view("sqlite") : std::string_view(dataset->kind));
-            if (!src)
-                continue;
-            auto applied = src->listApplied(*dataset);
-            if (applied.has_value() && !applied->empty()) {
-                out += " vector=[";
-                for (std::size_t i = 0; i < applied->size(); ++i) {
-                    if (i > 0)
-                        out += ",";
-                    out += std::to_string((*applied)[i].first) + ":" + std::to_string((*applied)[i].second);
-                }
-                out += "]";
-            }
-            auto extents = src->journalExtents(*dataset);
-            if (extents.has_value() && !extents->empty()) {
-                out += " floors=[";
-                bool first = true;
-                for (auto const& extent : extents.value()) {
-                    if (extent.floorSeq == 0)
-                        continue;
-                    if (!first)
-                        out += ",";
-                    first = false;
-                    out += std::to_string(extent.origin) + ":" + std::to_string(extent.floorSeq);
-                }
-                out += "]";
-            }
-        }
-        return out;
+        auto snapshot = this->metrics();
+        if (format == "Json")
+            return renderDiagnosticsJson(snapshot);
+        return renderDiagnosticsText(snapshot);
+    }
+
+    std::string SyncRuntime::diagnosticsJson() const {
+        return renderDiagnosticsJson(this->metrics());
     }
 
     ll::Expected<RowExplanation> SyncRuntime::explainRow(
@@ -854,5 +818,21 @@ namespace LOICollection::data::sync {
 
     void SyncRuntime::recordApplyLagMs(std::int64_t lagMs) {
         this->mLastApplyLagMs.store(lagMs < 0 ? 0 : lagMs);
+    }
+
+    void SyncRuntime::recordLwwOverwrites(std::uint64_t count) {
+        this->mLwwOverwrites.fetch_add(count);
+    }
+
+    void SyncRuntime::recordSnapshotBytesSent(std::uint64_t bytes) {
+        this->mSnapshotBytesSent.fetch_add(bytes);
+    }
+
+    void SyncRuntime::recordSnapshotBytesReceived(std::uint64_t bytes) {
+        this->mSnapshotBytesReceived.fetch_add(bytes);
+    }
+
+    void SyncRuntime::recordRepairThrottled(std::uint64_t count) {
+        this->mRepairThrottled.fetch_add(count);
     }
 }

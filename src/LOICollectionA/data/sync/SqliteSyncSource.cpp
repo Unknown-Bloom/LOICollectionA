@@ -552,6 +552,7 @@ namespace LOICollection::data::sync::source {
             std::unordered_map<OriginId, Seq> applied;
             std::unordered_map<SideGroupKey, std::size_t, SideGroupKeyHash> sideIndex;
             std::vector<SideCellWrite> sideGroups;
+            std::uint64_t lwwOverwrites = 0;
         };
 
         void bindCellValue(SQLite::Statement& stmt, int index, BlockProp const& cell) {
@@ -735,6 +736,9 @@ namespace LOICollection::data::sync::source {
                 auto existing = findVersion(versions, static_cast<std::int32_t>(slot));
                 if (existing.has_value() && !wins(cellVersion, existing))
                     continue;
+                if (existing.has_value() && existing->node != 0 && cellVersion.node != 0
+                    && existing->node != cellVersion.node)
+                    ++state.lwwOverwrites;
                 if (!existing.has_value() && retention.has_value()
                     && Hlc{ cellVersion.wall, cellVersion.logic } < *retention) {
                     dataset.staleRejected.fetch_add(1);
@@ -836,6 +840,9 @@ namespace LOICollection::data::sync::source {
                 auto existing = findVersion(versions, static_cast<std::int32_t>(slot));
                 if (existing.has_value() && !wins(cellVersion, existing))
                     continue;
+                if (existing.has_value() && existing->node != 0 && cellVersion.node != 0
+                    && existing->node != cellVersion.node)
+                    ++state.lwwOverwrites;
                 if (!existing.has_value() && retention.has_value()
                     && Hlc{ cellVersion.wall, cellVersion.logic } < *retention) {
                     dataset.staleRejected.fetch_add(1);
@@ -1633,6 +1640,8 @@ namespace LOICollection::data::sync {
             auto committed = (*batch)->commit();
             if (!committed.has_value())
                 return ll::forwardError(committed.error());
+            if (state.lwwOverwrites > 0)
+                SyncRuntime::getInstance().recordLwwOverwrites(state.lwwOverwrites);
 
             if (!changeSet.rows.empty()) {
                 SyncRuntime::getInstance().observeHlc(dataset.name, changeSet.hlc);
@@ -1693,6 +1702,8 @@ namespace LOICollection::data::sync {
             auto committed = (*batch)->commit();
             if (!committed.has_value())
                 return ll::forwardError(committed.error());
+            if (state.lwwOverwrites > 0)
+                SyncRuntime::getInstance().recordLwwOverwrites(state.lwwOverwrites);
 
             for (auto const* changeSet : list)
                 if (!changeSet->rows.empty())

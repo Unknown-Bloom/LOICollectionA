@@ -55,7 +55,13 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    SyncData::SyncData(SyncCore& core) : mCore(core) {}
+    SyncData::SyncData(SyncCore& core)
+        : mCore(core),
+          mSnapshotLimiter(
+              core.config.repair.maxInboundSnapshotBytesPerSecond > 0
+                  ? static_cast<std::uint64_t>(core.config.repair.maxInboundSnapshotBytesPerSecond)
+                  : 0
+          ) {}
 
     void SyncData::bind(SyncLink& link, SyncControl& control) {
         this->mLink = &link;
@@ -838,8 +844,17 @@ namespace LOICollection::data::sync::service_detail {
                     ++it;
                     continue;
                 }
-                if (inbound.outstanding < 2 && this->mLink) {
-                    while (inbound.outstanding < 2 && inbound.requested < inbound.manifest.pageCount) {
+                if (inbound.outstanding < 2 && inbound.requested < inbound.manifest.pageCount && this->mLink) {
+                    auto pageCount = inbound.manifest.pageCount;
+                    std::uint64_t pageBytes = (inbound.manifest.totalBytes + pageCount - 1) / pageCount;
+                    if (pageBytes == 0)
+                        pageBytes = 1;
+                    bool throttled = false;
+                    while (inbound.outstanding < 2 && inbound.requested < pageCount) {
+                        if (!this->mSnapshotLimiter.tryAcquire(pageBytes, now)) {
+                            throttled = true;
+                            break;
+                        }
                         SyncMessage request;
                         request.dataset = inbound.manifest.dataset;
                         request.origin = inbound.manifest.origin;
@@ -855,6 +870,8 @@ namespace LOICollection::data::sync::service_detail {
                         inbound.outstanding += 1;
                         inbound.updatedAt = now;
                     }
+                    if (throttled)
+                        this->mCore.runtime.recordRepairThrottled();
                 }
                 ++it;
             }
@@ -1317,6 +1334,7 @@ namespace LOICollection::data::sync::service_detail {
         if (this->mControl)
             this->mControl->stamp(page);
         this->mLink->sendReply(conn, MessageType::SnapshotPage, page, message);
+        this->mCore.runtime.recordSnapshotBytesSent(payload.size());
     }
 
     void SyncData::handleSnapshotPage(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
@@ -1359,6 +1377,7 @@ namespace LOICollection::data::sync::service_detail {
                     return;
                 inbound.pages.emplace(index, *encoded);
                 inbound.bytes += encoded->size();
+                this->mCore.runtime.recordSnapshotBytesReceived(encoded->size());
                 if (inbound.outstanding > 0)
                     inbound.outstanding -= 1;
             }

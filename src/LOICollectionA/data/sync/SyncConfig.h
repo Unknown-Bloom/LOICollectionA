@@ -63,6 +63,7 @@ namespace LOICollection::data::sync {
         std::size_t snapshotStageBytes = 64u << 20;
         int snapshotResumeWindowMs = 600000;
         int maxInboundSnapshots = 2;
+        std::int64_t maxInboundSnapshotBytesPerSecond = 0;
         bool installSnapshot = true;
     };
 
@@ -76,6 +77,7 @@ namespace LOICollection::data::sync {
         int intervalSeconds = 60;
         int alertThrottleSeconds = 300;
         int lagWarnMs = 5000;
+        std::string format = "Text";
     };
 
     struct SyncTablePolicyConfig {

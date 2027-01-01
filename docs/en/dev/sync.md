@@ -135,7 +135,7 @@ TimeFold tables are registered with the sync layer as `@timefold:<name>`, with b
 
 ### 3.6 Observability and Metrics
 
-`SyncRuntime` maintains in-process atomic counters, and `SyncRuntime::metrics()` returns a `SyncMetrics` snapshot: `applyRows` (rows applied that actually changed local state), `applySkipped` (rows skipped after losing LWW/tombstone comparison), `staleRejected` (rows dropped below the compaction retention floor; also kept per dataset in `DatasetState::staleRejected`), `policyRejected` (remote rows rejected by table policy), `journalTrimmed` (journal entries deleted by trimming), `cellGcRows` (rows removed from `_sync_cells` by GC), `snapshotRowsSent` / `snapshotRowsReceived` (rows sent/received in snapshot chunks), `verifyFailures` (failed handshake/ChangeSet/snapshot signature or identity verifications), `rateLimited` (ingress token bucket, concurrent handshake limit, and snapshot request throttle hits), `lastApplyLagMs` (clamped positive difference between local time and HLC wall when the latest remote ChangeSet was received), plus per-dataset fields in `datasets`: `applied` (maximum local applied seq across origins), `floors` (number of origins with compaction floors), `journalEntries` (estimated count of existing journal range entries), and `cellRows` (current `_sync_cells`/`js_cells` row count). `SyncRuntime::diagnostics()` renders readable text containing all global counters and each dataset's vectors, floors, journal entry count, and cell row count.
+`SyncRuntime` maintains in-process atomic counters, and `SyncRuntime::metrics()` returns a `SyncMetrics` snapshot: `applyRows` (rows applied that actually changed local state), `applySkipped` (rows skipped after losing LWW/tombstone comparison), `staleRejected` (rows dropped below the compaction retention floor; also kept per dataset in `DatasetState::staleRejected`), `policyRejected` (remote rows rejected by table policy), `journalTrimmed` (journal entries deleted by trimming), `cellGcRows` (rows removed from `_sync_cells` by GC), `snapshotRowsSent` / `snapshotRowsReceived` (rows sent/received in snapshot chunks), `verifyFailures` (failed handshake/ChangeSet/snapshot signature or identity verifications), `rateLimited` (ingress token bucket, concurrent handshake limit, and snapshot request throttle hits), `lastApplyLagMs` (clamped positive difference between local time and HLC wall when the latest remote ChangeSet was received), `lwwOverwrites` (cells where a remote version from a different node replaced an existing cell, exposing silent LWW overwrites), `snapshotBytesSent` / `snapshotBytesReceived` (snapshot page bytes sent/received), `repairThrottled` (page-request rounds deferred by `Repair.MaxInboundSnapshotBytesPerSecond`), plus per-dataset fields in `datasets`: `applied` (maximum local applied seq across origins), `floors` (number of origins with compaction floors), `journalEntries` (estimated count of existing journal range entries), `cellRows` (current `_sync_cells`/`js_cells` row count), and `appliedVector` / `floorVector` carried for diagnostics. `SyncRuntime::diagnostics()` renders a single line of text (`Text`) or a single line of JSON (`Json`) according to `Diagnostics.Format`, containing all global counters and each dataset's vectors, floors, journal entry count, and cell row count; `diagnosticsJson()` always returns JSON for log collection or external scraping.
 
 After startup, `DatabaseSyncDriver` logs `diagnostics()` every `Diagnostics.IntervalSeconds` (default 60 seconds). When `verifyFailures` or `rateLimited` increases, or `lastApplyLagMs > LagWarnMs`, it logs an alert once; alerts are throttled by `Diagnostics.AlertThrottleSeconds`, and the thread is woken through a condition variable and joined in `stop()`/`shutdown()`.
 
@@ -238,10 +238,11 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
         "SnapshotStageBytes": 67108864,
         "SnapshotResumeWindowMs": 600000,
         "MaxInboundSnapshots": 2,
+        "MaxInboundSnapshotBytesPerSecond": 0,
         "InstallSnapshot": true
     },
     "PlayerFence": { "Mode": "Off", "TimeoutMs": 1500, "BatchWindowMs": 10 },
-    "Diagnostics": { "IntervalSeconds": 60, "AlertThrottleSeconds": 300, "LagWarnMs": 5000 },
+    "Diagnostics": { "IntervalSeconds": 60, "AlertThrottleSeconds": 300, "LagWarnMs": 5000, "Format": "Text" },
     "Policies": []
 }
 ```
@@ -277,9 +278,11 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 | `Repair.DigestIntervalSeconds` | `300` | Digest exchange period (seconds); 0 disables |
 | `Repair.SnapshotPageBytes` / `SnapshotStageBytes` | `262144` / `67108864` | Snapshot page target size and per-snapshot staging limit |
 | `Repair.SnapshotResumeWindowMs` / `MaxInboundSnapshots` | `600000` / `2` | Staging retention after interruption (ms) and concurrent inbound snapshot limit |
+| `Repair.MaxInboundSnapshotBytesPerSecond` | `0` | Per-node inbound snapshot rate limit (bytes/second, 0 unlimited); a page-sized token bucket with a one-second burst, a single page larger than the budget must wait for a full bucket, deferrals increment `repairThrottled` |
 | `Repair.InstallSnapshot` | `true` | Whether per-origin atomic snapshot installation is allowed |
 | `PlayerFence.Mode` / `TimeoutMs` / `BatchWindowMs` | `"Off"` / `1500` / `10` | Player write fence mode (`Off` / `BestEffort` / `Quorum`), timeout and leader batching window; when enabled, business writes go through the capture-layer check |
 | `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | Periodic diagnostics interval (seconds), minimum throttle between failure/lag alerts (seconds, 0 disables throttling), and apply-lag alert threshold (milliseconds) |
+| `Diagnostics.Format` | `"Text"` | Periodic diagnostics format: `Text` for single-line key-value output, `Json` for single-line JSON (fields aligned with `metrics()`, including per-dataset `appliedVector` / `floorVector`) |
 | `Policies` | `[]` | Table policy declarations, each `{ "Dataset": "...", "Table": "...", "Policy": "Lww" | "SingleWriter" | "LocalOnly" }`; equivalent to code `setTablePolicy`, see section 3.7 |
 
 Deployment requirements:
@@ -420,6 +423,8 @@ Common issues:
 `tests/common/data/sync/SyncSecurityTest.cpp` covers protocol v2 security paths (handshake v3): RFC 5869 HKDF-SHA256 official vector, Ed25519 identity persistence and tamper rejection, X25519 ECDH binding with PSK and signatures (`authProof` and the responder signature payload free of `masterKey`, initiator `pskProof` bound to `masterKey`, legacy handshake versions rejected), XChaCha20-Poly1305 `SecureSession` hiding message types inside ciphertext, epoch/ciphertext tamper rejection without corrupting receiver state, continuous traffic across key rekeys, TOFU first-use pinning surviving restarts with impersonation rejected, and ChangeSet signature dataset binding with tamper detection for cells, sequence numbers and row-level versions.
 
 `tests/common/data/sync/JsonSyncTest.cpp` covers JSON sync paths: local diff and journal trimming, CDK `player` / `player_xuid` concurrent union and idempotent replay, skipping invalid rows without blocking `seq`, journal convergence matching snapshots with monotonic watermarks, snapshots filtered by `origin` with row versions emitted, paginated snapshots matching whole results, and `playerdata` stashing, claiming, and fallback-key migration.
+
+`tests/common/data/sync/SyncConfigTest.cpp`, `SyncDiagnosticsTest.cpp`, and `SyncRateLimiterTest.cpp` cover operational configuration and diagnostics: `Diagnostics.Format` enumeration checks, `Repair.MaxInboundSnapshotBytesPerSecond` range checks, existing handshake/transport/thread/snapshot/policy limits, text and JSON diagnostics field consistency, JSON escaping of dataset names, omission of empty vectors, and token-bucket burst consumption, time-based refill, one-second capacity cap, oversized-page admission, and clock regression handling.
 
 Build the server target in debug mode as described in the [Testing Guide](./testing.md); the tests run automatically when the server starts:
 

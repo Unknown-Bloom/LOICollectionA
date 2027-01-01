@@ -81,6 +81,9 @@ namespace LOICollection {
         );
         syncConfig.repair.snapshotResumeWindowMs = config.Repair.SnapshotResumeWindowMs;
         syncConfig.repair.maxInboundSnapshots = config.Repair.MaxInboundSnapshots;
+        syncConfig.repair.maxInboundSnapshotBytesPerSecond = static_cast<std::int64_t>(
+            config.Repair.MaxInboundSnapshotBytesPerSecond
+        );
         syncConfig.repair.installSnapshot = config.Repair.InstallSnapshot;
         syncConfig.playerFence.mode = config.PlayerFence.Mode;
         syncConfig.playerFence.timeoutMs = config.PlayerFence.TimeoutMs;
@@ -88,6 +91,7 @@ namespace LOICollection {
         syncConfig.diagnostics.intervalSeconds = config.Diagnostics.IntervalSeconds;
         syncConfig.diagnostics.alertThrottleSeconds = config.Diagnostics.AlertThrottleSeconds;
         syncConfig.diagnostics.lagWarnMs = config.Diagnostics.LagWarnMs;
+        syncConfig.diagnostics.format = config.Diagnostics.Format;
         syncConfig.tablePolicies.reserve(config.Policies.size());
         for (auto const& item : config.Policies) {
             data::sync::SyncTablePolicyConfig policy;
@@ -207,8 +211,10 @@ namespace LOICollection {
                     pendingAlert = false;
                     lastAlert = now;
                     logger->warn(
-                        "DatabaseSync diagnostics alert: verifyFailures={} rateLimited={} lastApplyLagMs={}",
-                        metrics.verifyFailures, metrics.rateLimited, metrics.lastApplyLagMs
+                        "DatabaseSync diagnostics alert: verifyFailures={} rateLimited={} lastApplyLagMs={} "
+                        "lwwOverwrites={} repairThrottled={}",
+                        metrics.verifyFailures, metrics.rateLimited, metrics.lastApplyLagMs,
+                        metrics.lwwOverwrites, metrics.repairThrottled
                     );
                 }
             }
