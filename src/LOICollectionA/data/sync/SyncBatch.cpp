@@ -164,6 +164,20 @@ namespace LOICollection::data::sync {
             return true;
         }
 
+        ll::Expected<std::string> encodeSanitized(ChangeSet const& changeSet) {
+            bool zero = true;
+            for (auto byte : changeSet.signature)
+                if (byte != 0) {
+                    zero = false;
+                    break;
+                }
+            if (zero)
+                return encodeChangeSet(changeSet);
+            ChangeSet copy = changeSet;
+            copy.signature.fill(0);
+            return encodeChangeSet(copy);
+        }
+
         ll::Expected<BatchHeader> headerFrom(
             std::string_view dataset, OriginId origin, std::vector<ChangeSet> const& changeSets
         ) {
@@ -186,7 +200,7 @@ namespace LOICollection::data::sync {
                 if (changeSet.origin != origin || changeSet.seq < header.firstSeq
                     || changeSet.seq > header.lastSeq)
                     return ll::makeStringError("batch changeset is outside header range");
-                auto encoded = encodeChangeSet(changeSet);
+                auto encoded = encodeSanitized(changeSet);
                 if (!encoded.has_value())
                     return ll::forwardError(encoded.error());
                 header.payloadBytes += encoded->size();
@@ -339,7 +353,7 @@ namespace LOICollection::data::sync {
         record.header = *header;
         record.leafHashes.reserve(changeSets.size());
         for (auto const& changeSet : changeSets) {
-            auto encoded = encodeChangeSet(changeSet);
+            auto encoded = encodeSanitized(changeSet);
             if (!encoded.has_value())
                 return ll::forwardError(encoded.error());
             record.leafHashes.push_back(batchLeafHash(*encoded));
@@ -357,7 +371,7 @@ namespace LOICollection::data::sync {
         envelope.partial = false;
         envelope.leaves.reserve(changeSets.size());
         for (std::size_t i = 0; i < changeSets.size(); ++i) {
-            auto encoded = encodeChangeSet(changeSets[i]);
+            auto encoded = encodeSanitized(changeSets[i]);
             if (!encoded.has_value())
                 return ll::forwardError(encoded.error());
             envelope.leaves.push_back(BatchLeaf{ static_cast<std::uint16_t>(i), std::move(*encoded), {} });
@@ -384,7 +398,7 @@ namespace LOICollection::data::sync {
             auto index = static_cast<std::size_t>(changeSet.seq - record.header.firstSeq);
             if (index >= record.header.leafCount)
                 return ll::makeStringError("partial batch changeset index out of range");
-            auto encoded = encodeChangeSet(changeSet);
+            auto encoded = encodeSanitized(changeSet);
             if (!encoded.has_value())
                 return ll::forwardError(encoded.error());
             BatchLeaf leaf;
