@@ -199,31 +199,55 @@ namespace LOICollection::data::sync::journal {
         return {};
     }
 
-    ll::Expected<std::optional<CellVersion>> cellVersion(
-        BlockStore& store, std::string_view table, std::string_view key, std::int32_t slot
+    ll::Expected<std::vector<std::pair<std::int32_t, CellVersion>>> readCellVersions(
+        SQLiteConnection& conn, std::string_view table, std::string_view key
     ) {
-        BlockProp params[] = {
-            { 0, PayloadType::Text, 0, 0.0, std::string(table) },
-            { 0, PayloadType::Text, 0, 0.0, std::string(key) },
-            { 0, PayloadType::Int, slot, 0.0, {} }
-        };
+        auto stmt = conn.statements().ensure(
+            "syncVersionsRead",
+            "SELECT col,wall,logic,node FROM _sync_cells WHERE tbl=? AND key=?"
+        );
+        if (!stmt)
+            return ll::makeStringError("prepare statement 'syncVersionsRead' failed");
 
-        std::optional<CellVersion> out;
+        stmt->reset();
+        stmt->bind(1, std::string(table));
+        stmt->bind(2, std::string(key));
+
+        std::vector<std::pair<std::int32_t, CellVersion>> out;
+        int rc = 0;
+        while ((rc = stmt->tryExecuteStep()) == SQLITE_ROW) {
+            CellVersion version;
+            version.wall = stmt->getColumn(1).getInt64();
+            version.logic = static_cast<std::uint32_t>(stmt->getColumn(2).getInt64());
+            version.node = static_cast<NodeId>(stmt->getColumn(3).getInt64());
+            out.emplace_back(static_cast<std::int32_t>(stmt->getColumn(0).getInt64()), version);
+        }
+        stmt->reset();
+        if (rc != SQLITE_DONE)
+            return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+
+        return out;
+    }
+
+    ll::Expected<CellVersionMap> listCellVersions(BlockStore& store, std::string_view table) {
+        BlockProp param{ 0, PayloadType::Text, 0, 0.0, std::string(table) };
+        CellVersionMap out;
         auto result = store.withQuery(
-            "syncCellGet",
-            "SELECT wall,logic,node FROM _sync_cells WHERE tbl=? AND key=? AND col=?",
-            params,
+            "syncCellVersionList",
+            "SELECT key,col,wall,logic,node FROM _sync_cells WHERE tbl=?",
+            std::span<const BlockProp>(&param, 1),
             [&](SQLite::Statement& statement) {
                 CellVersion version;
-                version.wall = statement.getColumn(0).getInt64();
-                version.logic = static_cast<std::uint32_t>(statement.getColumn(1).getInt64());
-                version.node = static_cast<NodeId>(statement.getColumn(2).getInt64());
-                out = version;
+                version.wall = statement.getColumn(2).getInt64();
+                version.logic = static_cast<std::uint32_t>(statement.getColumn(3).getInt64());
+                version.node = static_cast<NodeId>(statement.getColumn(4).getInt64());
+                out[statement.getColumn(0).getString()].emplace_back(
+                    static_cast<std::int32_t>(statement.getColumn(1).getInt64()), version
+                );
             }
         );
         if (!result.has_value())
             return ll::forwardError(result.error());
-
         return out;
     }
 

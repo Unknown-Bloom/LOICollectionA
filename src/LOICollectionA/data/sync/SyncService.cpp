@@ -2362,7 +2362,10 @@ namespace LOICollection::data::sync {
             this->sendVectors(conn, *dataset);
         }
 
-        void pushDelta(std::shared_ptr<Connection> const& conn, DatasetState& dataset) {
+        void pushDelta(
+            std::shared_ptr<Connection> const& conn, DatasetState& dataset,
+            std::vector<JournalExtent> const& extents
+        ) {
             {
                 std::lock_guard lock(conn->dataMutex);
                 if (conn->blockedDatasets.contains(dataset.name))
@@ -2372,16 +2375,13 @@ namespace LOICollection::data::sync {
             auto src = this->sourceFor(dataset);
             if (!src)
                 return;
-            auto extents = src->journalExtents(dataset);
-            if (!extents.has_value() || extents->empty())
-                return;
 
             std::vector<std::tuple<OriginId, Seq, Seq>> ranges;
             {
                 std::lock_guard lock(conn->dataMutex);
                 auto& applied = conn->peerApplied[dataset.name];
                 auto& sent = conn->sentMax[dataset.name];
-                for (auto const& extent : extents.value()) {
+                for (auto const& extent : extents) {
                     if (extent.origin == conn->nodeId)
                         continue;
                     Seq peer = 0;
@@ -2430,6 +2430,28 @@ namespace LOICollection::data::sync {
             auto src = this->sourceFor(dataset);
             if (!src)
                 return;
+
+            std::vector<std::tuple<OriginId, Seq, Seq>> peers;
+            for (auto const& conn : this->connectionSnapshot()) {
+                if (!conn || !conn->alive || !conn->ready)
+                    continue;
+                std::lock_guard lock(conn->dataMutex);
+                auto it = conn->peerExtents.find(dataset.name);
+                if (it == conn->peerExtents.end())
+                    continue;
+                for (auto const& extent : it->second) {
+                    if (!extent.hasData || extent.maxSeq == 0)
+                        continue;
+                    if (extent.origin == 0 || extent.origin == this->config.nodeId)
+                        continue;
+                    if (!this->isAllowedNode(extent.origin))
+                        continue;
+                    peers.emplace_back(extent.origin, extent.minSeq, extent.maxSeq);
+                }
+            }
+            if (peers.empty())
+                return;
+
             auto appliedList = src->listApplied(dataset);
             if (!appliedList.has_value())
                 return;
@@ -2438,32 +2460,14 @@ namespace LOICollection::data::sync {
                 applied[origin] = seq;
 
             std::vector<OriginId> missing;
-            for (auto const& conn : this->connectionSnapshot()) {
-                if (!conn || !conn->alive || !conn->ready)
+            for (auto const& [origin, minSeq, maxSeq] : peers) {
+                Seq ours = 0;
+                if (auto it = applied.find(origin); it != applied.end())
+                    ours = it->second;
+                if (minSeq <= ours + 1 || ours >= maxSeq)
                     continue;
-                std::vector<VectorExtent> extents;
-                {
-                    std::lock_guard lock(conn->dataMutex);
-                    auto it = conn->peerExtents.find(dataset.name);
-                    if (it == conn->peerExtents.end())
-                        continue;
-                    extents = it->second;
-                }
-                for (auto const& extent : extents) {
-                    if (!extent.hasData || extent.maxSeq == 0)
-                        continue;
-                    if (extent.origin == 0 || extent.origin == this->config.nodeId)
-                        continue;
-                    if (!this->isAllowedNode(extent.origin))
-                        continue;
-                    Seq ours = 0;
-                    if (auto it = applied.find(extent.origin); it != applied.end())
-                        ours = it->second;
-                    if (extent.minSeq <= ours + 1 || ours >= extent.maxSeq)
-                        continue;
-                    if (std::find(missing.begin(), missing.end(), extent.origin) == missing.end())
-                        missing.push_back(extent.origin);
-                }
+                if (std::find(missing.begin(), missing.end(), origin) == missing.end())
+                    missing.push_back(origin);
             }
 
             for (OriginId origin : missing) {
@@ -2532,6 +2536,13 @@ namespace LOICollection::data::sync {
                 if (dataset == nullptr)
                     continue;
 
+                std::vector<JournalExtent> extents;
+                if (auto src = this->sourceFor(*dataset)) {
+                    auto loaded = src->journalExtents(*dataset);
+                    if (loaded.has_value())
+                        extents = std::move(*loaded);
+                }
+
                 for (auto const& conn : targets) {
                     bool sendVector = false;
                     {
@@ -2545,7 +2556,8 @@ namespace LOICollection::data::sync {
                     if (sendVector)
                         this->sendVectors(conn, *dataset);
 
-                    this->pushDelta(conn, *dataset);
+                    if (!extents.empty())
+                        this->pushDelta(conn, *dataset, extents);
                 }
                 this->checkSnapshotNeed(*dataset, now);
             }

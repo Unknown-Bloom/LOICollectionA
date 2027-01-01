@@ -1,9 +1,12 @@
 #include <array>
+#include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -20,50 +23,75 @@ namespace LOICollection::data::sync {
     namespace detail {
         thread_local int gApplyDepth = 0;
 
+        struct TransparentHash {
+            using is_transparent = void;
+
+            std::size_t operator()(std::string_view value) const noexcept {
+                return std::hash<std::string_view>{}(value);
+            }
+
+            std::size_t operator()(std::string const& value) const noexcept {
+                return std::hash<std::string_view>{}(value);
+            }
+        };
+
         struct CaptureContext {
             BlockStore* store = nullptr;
             DatasetState* dataset = nullptr;
             std::string datasetName;
             std::vector<RowChange> rows;
+            std::unordered_map<std::string, std::size_t, TransparentHash, std::equal_to<>> rowIndex;
+            std::unordered_map<std::string, std::optional<TableSchema>, TransparentHash, std::equal_to<>>
+                schemas;
         };
 
         thread_local CaptureContext* gContext = nullptr;
 
-        void mergeRow(std::vector<RowChange>& target, RowChange&& incoming) {
-            for (auto& row : target) {
-                if (row.table != incoming.table || row.key != incoming.key)
-                    continue;
+        std::string rowIndexKey(std::string_view table, std::string_view key) {
+            std::string out;
+            out.reserve(table.size() + key.size() + 1);
+            out.append(table);
+            out.push_back('\x1f');
+            out.append(key);
+            return out;
+        }
 
-                if (incoming.kind == ChangeKind::Delete) {
-                    row.kind = ChangeKind::Delete;
-                    row.cells.clear();
-                    return;
-                }
-
-                if (row.kind == ChangeKind::Delete)
-                    row.kind = incoming.kind;
-                if (incoming.kind == ChangeKind::Clear) {
-                    row.kind = ChangeKind::Clear;
-                    row.cells.clear();
-                    return;
-                }
-
-                for (auto const& cell : incoming.cells) {
-                    bool replaced = false;
-                    for (auto& current : row.cells) {
-                        if (current.key == cell.key) {
-                            current = cell;
-                            replaced = true;
-                            break;
-                        }
-                    }
-                    if (!replaced)
-                        row.cells.push_back(cell);
-                }
+        void mergeRow(CaptureContext& context, RowChange&& incoming) {
+            auto indexKey = rowIndexKey(incoming.table, incoming.key);
+            auto indexed = context.rowIndex.find(indexKey);
+            if (indexed == context.rowIndex.end()) {
+                context.rowIndex.emplace(std::move(indexKey), context.rows.size());
+                context.rows.push_back(std::move(incoming));
                 return;
             }
 
-            target.push_back(std::move(incoming));
+            auto& row = context.rows[indexed->second];
+            if (incoming.kind == ChangeKind::Delete) {
+                row.kind = ChangeKind::Delete;
+                row.cells.clear();
+                return;
+            }
+
+            if (row.kind == ChangeKind::Delete)
+                row.kind = incoming.kind;
+            if (incoming.kind == ChangeKind::Clear) {
+                row.kind = ChangeKind::Clear;
+                row.cells.clear();
+                return;
+            }
+
+            for (auto const& cell : incoming.cells) {
+                bool replaced = false;
+                for (auto& current : row.cells) {
+                    if (current.key == cell.key) {
+                        current = cell;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced)
+                    row.cells.push_back(cell);
+            }
         }
 
         std::optional<std::string> cellText(BlockProp const& cell) {
@@ -126,7 +154,7 @@ namespace LOICollection::data::sync {
                 changeSet.origin = runtime.config().nodeId;
                 changeSet.seq = runtime.peekNextSeq(dataset.name);
                 changeSet.hlc = runtime.nextHlc(dataset.name);
-                changeSet.rows = this->mContext->rows;
+                changeSet.rows = std::move(this->mContext->rows);
 
                 auto identity = runtime.ensureNodeIdentity();
                 if (!identity.has_value())
@@ -174,7 +202,7 @@ namespace LOICollection::data::sync {
         class NestedScope final : public CaptureScope {
         public:
             explicit NestedScope(CaptureContext& context)
-                : mContext(&context), mSnapshot(context.rows) {}
+                : mContext(&context), mSnapshot(context.rows), mIndex(context.rowIndex) {}
 
             ~NestedScope() override {
                 if (!this->mFinished)
@@ -191,13 +219,16 @@ namespace LOICollection::data::sync {
                 if (this->mFinished)
                     return;
                 this->mFinished = true;
-                if (this->mContext)
+                if (this->mContext) {
                     this->mContext->rows = this->mSnapshot;
+                    this->mContext->rowIndex = this->mIndex;
+                }
             }
 
         private:
             CaptureContext* mContext = nullptr;
             std::vector<RowChange> mSnapshot;
+            std::unordered_map<std::string, std::size_t, TransparentHash, std::equal_to<>> mIndex;
             bool mFinished = false;
         };
     }
@@ -242,15 +273,17 @@ namespace LOICollection::data::sync {
         if (gContext == nullptr || gContext->store != &store)
             return;
 
-        TableSchema schema;
-        bool hasSchema = false;
-        {
-            auto& dataset = *gContext->dataset;
-            std::lock_guard lock(dataset.mutex);
-            if (auto it = dataset.tables.find(std::string(table)); it != dataset.tables.end()) {
-                schema = it->second.schema;
-                hasSchema = true;
+        auto& context = *gContext;
+        auto cached = context.schemas.find(table);
+        if (cached == context.schemas.end()) {
+            std::optional<TableSchema> schema;
+            {
+                auto& dataset = *context.dataset;
+                std::lock_guard lock(dataset.mutex);
+                if (auto it = dataset.tables.find(std::string(table)); it != dataset.tables.end())
+                    schema = it->second.schema;
             }
+            cached = context.schemas.emplace(std::string(table), std::move(schema)).first;
         }
 
         RowChange row;
@@ -258,16 +291,14 @@ namespace LOICollection::data::sync {
         row.key = std::string(rowKey);
         row.kind = kind;
 
-        std::vector<BlockProp> copiedCells;
         if (kind != ChangeKind::Delete)
-            copiedCells.assign(cells.begin(), cells.end());
+            row.cells.assign(cells.begin(), cells.end());
 
-        if (hasSchema)
-            row.key = canonicalKey(SyncRuntime::getInstance(), *gContext->dataset, schema, rowKey, copiedCells);
+        if (cached->second.has_value())
+            row.key = canonicalKey(
+                SyncRuntime::getInstance(), *context.dataset, *cached->second, rowKey, row.cells
+            );
 
-        if (kind != ChangeKind::Delete)
-            row.cells = std::move(copiedCells);
-
-        mergeRow(gContext->rows, std::move(row));
+        mergeRow(context, std::move(row));
     }
 }

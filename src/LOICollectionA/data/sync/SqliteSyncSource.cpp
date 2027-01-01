@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -123,39 +124,17 @@ namespace LOICollection::data::sync::source {
             return "col_" + std::to_string(root);
         }
 
-        ll::Expected<std::optional<CellVersion>> readVersion(
-            SQLiteConnection& conn, std::string_view table, std::string_view key, std::int32_t slot
-        ) {
-            auto stmt = conn.statements().ensure(
-                "syncVersionRead",
-                "SELECT wall,logic,node FROM _sync_cells WHERE tbl=? AND key=? AND col=?"
-            );
-            if (!stmt)
-                return ll::makeStringError("prepare statement 'syncVersionRead' failed");
-
-            stmt->reset();
-            stmt->bind(1, std::string(table));
-            stmt->bind(2, std::string(key));
-            stmt->bind(3, static_cast<std::int64_t>(slot));
-
-            std::optional<CellVersion> out;
-            int rc = stmt->tryExecuteStep();
-            if (rc == SQLITE_ROW) {
-                CellVersion version;
-                version.wall = stmt->getColumn(0).getInt64();
-                version.logic = static_cast<std::uint32_t>(stmt->getColumn(1).getInt64());
-                version.node = static_cast<NodeId>(stmt->getColumn(2).getInt64());
-                out = version;
-            }
-            stmt->reset();
-            if (rc != SQLITE_ROW && rc != SQLITE_DONE)
-                return ll::makeStringError(std::string(conn.database().getErrorMsg()));
-
-            return out;
-        }
-
         bool wins(CellVersion incoming, std::optional<CellVersion> const& existing) noexcept {
             return !existing.has_value() || *existing < incoming;
+        }
+
+        std::optional<CellVersion> findVersion(
+            std::vector<std::pair<std::int32_t, CellVersion>> const& versions, std::int32_t slot
+        ) {
+            for (auto const& [col, version] : versions)
+                if (col == slot)
+                    return version;
+            return {};
         }
 
         ll::Expected<bool> hasNewerCell(
@@ -419,12 +398,13 @@ namespace LOICollection::data::sync::source {
             std::string physical = resolvePhysicalKey(schema, row.key);
             CellVersion incomingVersion = incoming;
 
-            auto tombstone = readVersion(conn, row.table, row.key, -1);
-            if (!tombstone.has_value())
-                return ll::forwardError(tombstone.error());
+            auto versions = journal::readCellVersions(conn, row.table, row.key);
+            if (!versions.has_value())
+                return ll::forwardError(versions.error());
+            auto tombstone = findVersion(*versions, -1);
 
             if (row.kind == ChangeKind::Delete || row.kind == ChangeKind::Clear) {
-                if (!wins(incomingVersion, *tombstone))
+                if (!wins(incomingVersion, tombstone))
                     return false;
 
                 auto written = journal::writeCellVersion(conn, row.table, row.key, -1, incomingVersion);
@@ -454,7 +434,7 @@ namespace LOICollection::data::sync::source {
                 return true;
             }
 
-            if (!wins(incomingVersion, *tombstone))
+            if (!wins(incomingVersion, tombstone))
                 return false;
 
             std::vector<std::tuple<std::size_t, BlockProp, CellVersion>> winning;
@@ -467,10 +447,8 @@ namespace LOICollection::data::sync::source {
                 if (slot >= schema.columns.size())
                     continue;
 
-                auto existing = readVersion(conn, row.table, row.key, static_cast<std::int32_t>(slot));
-                if (!existing.has_value())
-                    return ll::forwardError(existing.error());
-                if (!wins(cellVersion, *existing))
+                auto existing = findVersion(*versions, static_cast<std::int32_t>(slot));
+                if (!wins(cellVersion, existing))
                     continue;
 
                 winning.emplace_back(slot, normalizeCell(raw, schema.columns[slot].affinity), cellVersion);
@@ -514,12 +492,13 @@ namespace LOICollection::data::sync::source {
             if (!columns.has_value())
                 return ll::forwardError(columns.error());
 
-            auto tombstone = readVersion(conn, row.table, row.key, -1);
-            if (!tombstone.has_value())
-                return ll::forwardError(tombstone.error());
+            auto versions = journal::readCellVersions(conn, row.table, row.key);
+            if (!versions.has_value())
+                return ll::forwardError(versions.error());
+            auto tombstone = findVersion(*versions, -1);
 
             if (row.kind == ChangeKind::Delete || row.kind == ChangeKind::Clear) {
-                if (!wins(incoming, *tombstone))
+                if (!wins(incoming, tombstone))
                     return false;
 
                 auto written = journal::writeCellVersion(conn, row.table, row.key, -1, incoming);
@@ -549,7 +528,7 @@ namespace LOICollection::data::sync::source {
                 return true;
             }
 
-            if (!wins(incoming, *tombstone))
+            if (!wins(incoming, tombstone))
                 return false;
 
             std::vector<std::pair<std::size_t, BlockProp>> winning;
@@ -558,10 +537,8 @@ namespace LOICollection::data::sync::source {
                 if (slot >= schema.columns.size())
                     continue;
 
-                auto existing = readVersion(conn, row.table, row.key, static_cast<std::int32_t>(slot));
-                if (!existing.has_value())
-                    return ll::forwardError(existing.error());
-                if (!wins(incoming, *existing))
+                auto existing = findVersion(*versions, static_cast<std::int32_t>(slot));
+                if (!wins(incoming, existing))
                     continue;
 
                 winning.emplace_back(slot, normalizeCell(raw, schema.columns[slot].affinity));
@@ -804,6 +781,11 @@ namespace LOICollection::data::sync {
                 tables.emplace_back(table, std::move(*entry));
             }
 
+            std::unordered_map<std::string_view, TableEntry const*> tableIndex;
+            tableIndex.reserve(tables.size());
+            for (auto const& [name, entry] : tables)
+                tableIndex.emplace(name, &entry);
+
             ApplyGuard guard;
             auto batch = WriteBatch::begin(*dataset.store);
             if (!batch.has_value())
@@ -822,14 +804,10 @@ namespace LOICollection::data::sync {
             CellVersion baseIncoming{ changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin };
             bool changed = false;
             for (auto const& row : changeSet.rows) {
-                TableEntry const* entry = nullptr;
-                for (auto const& candidate : tables)
-                    if (candidate.first == row.table) {
-                        entry = &candidate.second;
-                        break;
-                    }
-                if (entry == nullptr)
+                auto located = tableIndex.find(row.table);
+                if (located == tableIndex.end())
                     continue;
+                TableEntry const* entry = located->second;
 
                 CellVersion incoming = baseIncoming;
                 if (row.hlc.wall != 0) {
@@ -1014,6 +992,17 @@ namespace LOICollection::data::sync {
             if (!entry.has_value())
                 return ll::forwardError(entry.error());
 
+            auto allVersions = journal::listCellVersions(*dataset.store, table);
+            if (!allVersions.has_value())
+                return ll::forwardError(allVersions.error());
+            auto versionOf = [&](std::string const& key, std::int32_t slot) -> CellVersion {
+                auto found = allVersions->find(key);
+                if (found == allVersions->end())
+                    return {};
+                auto version = findVersion(found->second, slot);
+                return version.has_value() ? *version : CellVersion{};
+            };
+
             auto appendTombstones = [&]() -> ll::Expected<void> {
                 if (onlyOrigin == 0)
                     return {};
@@ -1062,12 +1051,7 @@ namespace LOICollection::data::sync {
                                 if (prop.key != keys[slot])
                                     continue;
 
-                                CellVersion cv;
-                                auto v = journal::cellVersion(
-                                    *dataset.store, table, change.key, static_cast<std::int32_t>(slot)
-                                );
-                                if (v.has_value() && v->has_value())
-                                    cv = **v;
+                                auto cv = versionOf(change.key, static_cast<std::int32_t>(slot));
                                 if (onlyOrigin != 0 && cv.node != onlyOrigin)
                                     break;
 
@@ -1158,12 +1142,7 @@ namespace LOICollection::data::sync {
                     auto cell = normalizeCell(
                         textCell(static_cast<PropKey>(slot), it->second), schema.columns[slot].affinity
                     );
-                    CellVersion cv;
-                    auto v = journal::cellVersion(
-                        *dataset.store, table, change.key, static_cast<std::int32_t>(cell.key)
-                    );
-                    if (v.has_value() && v->has_value())
-                        cv = **v;
+                    auto cv = versionOf(change.key, static_cast<std::int32_t>(cell.key));
                     if (onlyOrigin != 0 && cv.node != onlyOrigin)
                         continue;
                     if (cv.wall > change.hlc.wall
