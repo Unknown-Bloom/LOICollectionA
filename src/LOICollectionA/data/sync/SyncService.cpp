@@ -1,12 +1,6 @@
-#include <algorithm>
-#include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -31,78 +25,12 @@ namespace LOICollection::data::sync {
         SyncLink mLink;
         SyncControl mControl;
         SyncData mData;
-        std::thread mTickThread;
-        std::int64_t mLastPeriodic = 0;
-        std::int64_t mLastTrim = 0;
-        std::int64_t mProbeAt = 0;
-        bool mProbeLogged = false;
 
         Impl(SyncConfig const& cfg, SyncRuntime& rt)
             : mCore(cfg, rt), mLink(mCore), mControl(mCore), mData(mCore) {
             this->mLink.bind(this->mControl, this->mData);
             this->mControl.bind(this->mLink);
             this->mData.bind(this->mLink, this->mControl);
-        }
-
-        std::int64_t nextDeadline(std::int64_t now) {
-            std::int64_t deadline = this->mControl.nextDeadline(now);
-            deadline = std::min(deadline, this->mLastPeriodic + kVectorIntervalMs);
-            deadline = std::min(deadline, this->mLastTrim + kTrimIntervalMs);
-            if (!this->mProbeLogged)
-                deadline = std::min(deadline, this->mProbeAt);
-            return deadline;
-        }
-
-        void tick() {
-            auto now = steadyMs();
-            this->mLink.checkIdle(now);
-            if (!this->mProbeLogged && now >= this->mProbeAt
-                && (now >= this->mProbeAt + kProbeLeaderWaitMs || this->mControl.leaderKnown())) {
-                this->mProbeLogged = true;
-                this->mControl.logClusterProbe();
-            }
-
-            auto tasks = this->mControl.tick(now);
-            for (auto const& task : tasks) {
-                if (task.target)
-                    this->mLink.sendMessage(task.target, task.type, task.message);
-                else
-                    this->mLink.broadcast(task.type, task.message);
-            }
-
-            bool periodic = now - this->mLastPeriodic >= kVectorIntervalMs;
-            if (periodic)
-                this->mLastPeriodic = now;
-            this->mData.dataTick(now, periodic);
-            if (now - this->mLastTrim >= kTrimIntervalMs) {
-                this->mLastTrim = now;
-                this->mData.trimJournals(now);
-            }
-        }
-
-        void tickLoop() {
-            while (this->mCore.running.load() && !this->mCore.stopping.load()) {
-                auto now = steadyMs();
-                auto deadline = this->nextDeadline(now);
-                {
-                    std::unique_lock lock(this->mCore.wakeMutex);
-                    if (!this->mCore.wakeFlag && this->mCore.running.load() && !this->mCore.stopping.load()) {
-                        auto waitMs = deadline > now ? deadline - now : 0;
-                        this->mCore.wake.wait_until(
-                            lock,
-                            std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs),
-                            [&]() -> bool {
-                                return this->mCore.wakeFlag || !this->mCore.running.load()
-                                    || this->mCore.stopping.load();
-                            }
-                        );
-                    }
-                    this->mCore.wakeFlag = false;
-                }
-                if (!this->mCore.running.load() || this->mCore.stopping.load())
-                    break;
-                this->tick();
-            }
         }
     };
 
@@ -145,10 +73,6 @@ namespace LOICollection::data::sync {
         this->mImpl->mControl.reset();
         this->mImpl->mCore.stopping.store(false);
         this->mImpl->mCore.running.store(true);
-        this->mImpl->mProbeLogged = false;
-        this->mImpl->mProbeAt = steadyMs() + kProbeSummaryMs;
-        this->mImpl->mLastPeriodic = steadyMs();
-        this->mImpl->mLastTrim = steadyMs();
 
         auto started = this->mImpl->mLink.start();
         if (!started.has_value()) {
@@ -156,7 +80,6 @@ namespace LOICollection::data::sync {
             this->mImpl->mCore.stopping.store(true);
             return ll::forwardError(started.error());
         }
-        this->mImpl->mTickThread = std::thread([this]() -> void { this->mImpl->tickLoop(); });
 
         auto const& nodes = this->mImpl->mCore.config.nodes;
         std::string peers;
@@ -171,7 +94,9 @@ namespace LOICollection::data::sync {
         this->mImpl->mCore.runtime.logInfo(
             "DatabaseSync cluster: node " + std::to_string(this->mImpl->mCore.config.nodeId) + " of "
             + std::to_string(nodes.empty() ? 1 : nodes.size()) + ", quorum "
-            + std::to_string(nodes.size() / 2 + 1) + ", peers=[" + (peers.empty() ? "none" : peers) + "]"
+            + std::to_string(nodes.size() / 2 + 1) + ", fanout "
+            + std::to_string(this->mImpl->mCore.config.spine.fanout) + ", peers=["
+            + (peers.empty() ? "none" : peers) + "]"
         );
         this->mImpl->mCore.runtime.logInfo(
             "DatabaseSync listening on " + this->mImpl->mCore.config.bindAddress + ":"
@@ -188,11 +113,6 @@ namespace LOICollection::data::sync {
         if (!this->mImpl->mCore.running.exchange(false))
             return;
 
-        this->mImpl->mCore.stopping.store(true);
-        this->mImpl->mCore.notify();
-
-        if (this->mImpl->mTickThread.joinable())
-            this->mImpl->mTickThread.join();
         this->mImpl->mLink.stop();
         this->mImpl->mCore.runtime.logInfo("DatabaseSync stopped");
     }
@@ -210,7 +130,23 @@ namespace LOICollection::data::sync {
     void SyncService::requestLease() {
         if (!this->mImpl || !this->mImpl->mCore.running.load())
             return;
+    }
 
-        this->mImpl->mControl.requestLease();
+    void SyncService::requestFence(std::string const& xuid) {
+        if (!this->mImpl || !this->mImpl->mCore.running.load())
+            return;
+        this->mImpl->mControl.requestFence(xuid);
+    }
+
+    PlayerFenceView SyncService::playerFence(std::string const& xuid) const {
+        PlayerFenceView out;
+        if (!this->mImpl || !this->mImpl->mCore.running.load() || xuid.empty())
+            return out;
+        auto state = this->mImpl->mControl.fenceState(xuid);
+        out.present = state.present;
+        out.fence = state.fence;
+        out.holder = state.holder;
+        out.ready = state.ready;
+        return out;
     }
 }

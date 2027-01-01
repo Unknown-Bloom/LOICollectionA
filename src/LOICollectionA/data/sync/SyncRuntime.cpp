@@ -378,7 +378,38 @@ namespace LOICollection::data::sync {
             service = this->mService;
         }
         if (service)
-            service->requestLease();
+            service->requestFence(xuid);
+    }
+
+    bool SyncRuntime::authorizePlayerWrite(std::string const& xuid, std::uint64_t& fence) {
+        fence = 0;
+        auto mode = this->mConfig.playerFence.mode;
+        if (mode == "Off")
+            return true;
+        auto svc = this->service();
+        if (!svc || !svc->running())
+            return true;
+        auto state = svc->playerFence(xuid);
+        if (!state.present || state.holder != this->mConfig.nodeId)
+            return false;
+        if (mode == "Quorum" && !state.ready)
+            return false;
+        fence = state.fence;
+        return fence != 0;
+    }
+
+    bool SyncRuntime::acceptRemoteFence(std::string const& xuid, std::uint64_t fence) {
+        if (fence == 0)
+            return true;
+        if (this->mConfig.playerFence.mode == "Off")
+            return true;
+        auto svc = this->service();
+        if (!svc || !svc->running())
+            return true;
+        auto state = svc->playerFence(xuid);
+        if (!state.present)
+            return true;
+        return fence >= state.fence;
     }
 
     observer<DatasetState> SyncRuntime::dataset(std::string_view name) noexcept {
@@ -595,6 +626,10 @@ namespace LOICollection::data::sync {
         out.snapshotRowsReceived = this->mSnapshotRowsReceived.load();
         out.verifyFailures = this->mVerifyFailures.load();
         out.rateLimited = this->mRateLimited.load();
+        out.digestMismatches = this->mDigestMismatches.load();
+        out.fenceAcquired = this->mFenceAcquired.load();
+        out.fenceRejected = this->mFenceRejected.load();
+        out.fenceTimeouts = this->mFenceTimeouts.load();
         out.lastApplyLagMs = this->mLastApplyLagMs.load();
 
         std::vector<observer<DatasetState>> states;
@@ -649,6 +684,10 @@ namespace LOICollection::data::sync {
             + " snapshotRowsReceived=" + std::to_string(snapshot.snapshotRowsReceived)
             + " verifyFailures=" + std::to_string(snapshot.verifyFailures)
             + " rateLimited=" + std::to_string(snapshot.rateLimited)
+            + " digestMismatches=" + std::to_string(snapshot.digestMismatches)
+            + " fenceAcquired=" + std::to_string(snapshot.fenceAcquired)
+            + " fenceRejected=" + std::to_string(snapshot.fenceRejected)
+            + " fenceTimeouts=" + std::to_string(snapshot.fenceTimeouts)
             + " lastApplyLagMs=" + std::to_string(snapshot.lastApplyLagMs);
 
         std::vector<observer<DatasetState>> states;
@@ -795,6 +834,22 @@ namespace LOICollection::data::sync {
 
     void SyncRuntime::recordRateLimited(std::uint64_t count) {
         this->mRateLimited.fetch_add(count);
+    }
+
+    void SyncRuntime::recordDigestMismatch(std::uint64_t count) {
+        this->mDigestMismatches.fetch_add(count);
+    }
+
+    void SyncRuntime::recordFenceAcquired(std::uint64_t count) {
+        this->mFenceAcquired.fetch_add(count);
+    }
+
+    void SyncRuntime::recordFenceRejected(std::uint64_t count) {
+        this->mFenceRejected.fetch_add(count);
+    }
+
+    void SyncRuntime::recordFenceTimeout(std::uint64_t count) {
+        this->mFenceTimeouts.fetch_add(count);
     }
 
     void SyncRuntime::recordApplyLagMs(std::int64_t lagMs) {

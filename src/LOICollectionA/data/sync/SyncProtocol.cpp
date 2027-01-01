@@ -318,8 +318,39 @@ namespace LOICollection::data::sync {
         return out;
     }
 
+    std::string encodeSnapshotManifestSigningPayload(SnapshotManifestData const& manifest) {
+        detail::ProtocolWriter writer;
+        writer.bytes("LOI-SYNC-SNAPSHOT-V2");
+        writer.bytes(manifest.dataset);
+        writer.u64(manifest.origin);
+        writer.u64(manifest.generation);
+        writer.u64(manifest.watermarkSeq);
+        writer.u32(manifest.pageCount);
+        writer.u64(manifest.totalBytes);
+        writer.bytes(std::string_view(
+            reinterpret_cast<char const*>(manifest.root.data()), manifest.root.size()
+        ));
+        return writer.take();
+    }
+
+    void signSnapshotManifest(SnapshotManifestData& manifest, NodeIdentity const& identity) {
+        manifest.signature = SyncCrypto::sign(encodeSnapshotManifestSigningPayload(manifest), identity.secretKey);
+    }
+
+    bool verifySnapshotManifest(
+        SnapshotManifestData const& manifest, std::array<std::uint8_t, 32> const& publicKey
+    ) {
+        return SyncCrypto::verify(
+            manifest.signature, encodeSnapshotManifestSigningPayload(manifest), publicKey
+        );
+    }
+
     ll::Expected<std::string> encodeMessage(SyncMessage const& message) {
         detail::ProtocolWriter writer;
+        writer.u64(message.sourceNode);
+        writer.u64(message.targetNode);
+        writer.u64(message.msgId);
+        writer.u32(message.ttl);
         writer.u64(message.term);
         writer.u64(message.epoch);
         writer.u64(message.nodeId);
@@ -380,6 +411,20 @@ namespace LOICollection::data::sync {
             ));
         }
 
+        writer.u32(static_cast<std::uint32_t>(message.digests.size()));
+        for (auto const& digest : message.digests) {
+            writer.u64(digest.origin);
+            writer.u64(digest.seq);
+            writer.u64(digest.count);
+            writer.bytes(std::string_view(
+                reinterpret_cast<char const*>(digest.root.data()), digest.root.size()
+            ));
+        }
+        writer.bytes(std::string_view(reinterpret_cast<char const*>(message.hash.data()), message.hash.size()));
+        writer.bytes(std::string_view(
+            reinterpret_cast<char const*>(message.signature.data()), message.signature.size()
+        ));
+
         return writer.take();
     }
 
@@ -387,7 +432,9 @@ namespace LOICollection::data::sync {
         detail::ProtocolReader reader(payload);
         SyncMessage message;
         std::uint8_t flag = 0;
-        if (!reader.u64(message.term) || !reader.u64(message.epoch) || !reader.u64(message.nodeId)
+        if (!reader.u64(message.sourceNode) || !reader.u64(message.targetNode)
+            || !reader.u64(message.msgId) || !reader.u32(message.ttl)
+            || !reader.u64(message.term) || !reader.u64(message.epoch) || !reader.u64(message.nodeId)
             || !reader.u64(message.leaderId) || !reader.u64(message.origin)
             || !reader.u64(message.fromSeq) || !reader.u64(message.toSeq)
             || !reader.u64(message.valueA) || !reader.u64(message.valueB)
@@ -479,6 +526,27 @@ namespace LOICollection::data::sync {
             message.proofs.push_back(proof);
         }
 
+        if (!reader.u32(count) || count > detail::kMaxVectorItems
+            || count > reader.remainingBytes() / 48)
+            return ll::makeStringError("invalid digest vector");
+        message.digests.reserve(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            OriginDigest digest;
+            std::string root;
+            if (!reader.u64(digest.origin) || !reader.u64(digest.seq) || !reader.u64(digest.count)
+                || !reader.bytes(root) || root.size() != digest.root.size())
+                return ll::makeStringError("truncated digest vector");
+            std::memcpy(digest.root.data(), root.data(), root.size());
+            message.digests.push_back(digest);
+        }
+        std::string hash;
+        std::string signature;
+        if (!reader.bytes(hash) || !reader.bytes(signature)
+            || hash.size() != message.hash.size() || signature.size() != message.signature.size())
+            return ll::makeStringError("truncated message authentication block");
+        std::memcpy(message.hash.data(), hash.data(), hash.size());
+        std::memcpy(message.signature.data(), signature.data(), signature.size());
+
         if (!reader.done())
             return ll::makeStringError("message has trailing bytes");
 
@@ -496,7 +564,7 @@ namespace LOICollection::data::sync {
         detail::ProtocolReader reader(body);
         std::uint32_t rawType = 0;
         FrameData frame;
-        if (!reader.u32(rawType) || rawType > static_cast<std::uint32_t>(MessageType::Pong))
+        if (!reader.u32(rawType) || rawType > static_cast<std::uint32_t>(MessageType::SnapshotManifestRequest))
             return ll::makeStringError("invalid frame type");
         frame.type = static_cast<MessageType>(rawType);
         if (!reader.bytes(frame.payload) || !reader.done())
@@ -703,7 +771,7 @@ namespace LOICollection::data::sync {
         std::uint32_t rawType = 0;
         for (int i = 0; i < 4; ++i)
             rawType |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(plain[i])) << (i * 8);
-        if (rawType == 0 || rawType > static_cast<std::uint32_t>(MessageType::Pong)) {
+        if (rawType == 0 || rawType > static_cast<std::uint32_t>(MessageType::SnapshotManifestRequest)) {
             SyncCrypto::wipe(plain.data(), plain.size());
             return ll::makeStringError("invalid secure frame type");
         }

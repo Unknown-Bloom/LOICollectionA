@@ -66,11 +66,22 @@ namespace LOICollection::data::sync {
             DatasetState& dataset, ChangeSet const& changeSet,
             bool writeJournal, bool updateApplied
         );
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<void> applyBatchMany(
+            DatasetState& dataset, std::vector<ChangeSet> const& changeSets,
+            bool writeJournal, bool updateApplied
+        );
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<void> installSnapshot(
+            DatasetState& dataset, OriginId origin, std::vector<RowChange> const& rows,
+            Seq watermarkSeq
+        );
         LOICOLLECTION_A_NDAPI virtual ll::Expected<SnapshotPage> snapshotPage(
             DatasetState& dataset, OriginId onlyOrigin,
             std::string const& afterKey, std::size_t limit
         );
         LOICOLLECTION_A_NDAPI virtual ll::Expected<std::uint64_t> cellCount(DatasetState& dataset);
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<OriginDigest> originDigest(
+            DatasetState& dataset, OriginId origin
+        );
         LOICOLLECTION_A_NDAPI virtual ll::Expected<RowExplanation> explainRow(
             DatasetState& dataset, std::string_view table, std::string_view key
         );

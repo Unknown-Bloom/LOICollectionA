@@ -331,6 +331,36 @@ namespace Config {
     struct C_DatabaseSyncTransport {
         long long BatchBytes = 262144;
         long long MaxFrameBytes = 8388608;
+        int BatchWindowMs = 2;
+        int MaxBatchLeaves = 128;
+        long long PackBytes = 1048576;
+        int IoThreads = 2;
+        int WorkerThreads = 4;
+        long long QueueBytes = 4194304;
+        int FrameDeadlineMs = 5000;
+        int WriteStallMs = 5000;
+        bool DurableWrites = true;
+    };
+
+    struct C_DatabaseSyncSpine {
+        int Fanout = 5;
+        int MaxHops = 12;
+        int FloodDedupEntries = 4096;
+    };
+
+    struct C_DatabaseSyncRepair {
+        int DigestIntervalSeconds = 300;
+        int SnapshotPageBytes = 262144;
+        long long SnapshotStageBytes = 67108864;
+        int SnapshotResumeWindowMs = 600000;
+        int MaxInboundSnapshots = 2;
+        bool InstallSnapshot = true;
+    };
+
+    struct C_DatabaseSyncPlayerFence {
+        std::string Mode = "Off";
+        int TimeoutMs = 1500;
+        int BatchWindowMs = 10;
     };
 
     struct C_DatabaseSyncDiagnostics {
@@ -364,6 +394,9 @@ namespace Config {
         C_DatabaseSyncElection Election;
         C_DatabaseSyncJournal Journal;
         C_DatabaseSyncTransport Transport;
+        C_DatabaseSyncSpine Spine;
+        C_DatabaseSyncRepair Repair;
+        C_DatabaseSyncPlayerFence PlayerFence;
         C_DatabaseSyncDiagnostics Diagnostics;
         std::vector<C_DatabaseSyncPolicy> Policies{};
     };

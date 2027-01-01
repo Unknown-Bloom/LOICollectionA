@@ -13,6 +13,13 @@
 namespace LOICollection::data::sync {
     class SyncRuntime;
 
+    struct PlayerFenceView {
+        bool present = false;
+        std::uint64_t fence = 0;
+        NodeId holder = 0;
+        bool ready = false;
+    };
+
     class SyncService {
     public:
         SyncService(SyncConfig const& config, SyncRuntime& runtime);
@@ -27,6 +34,8 @@ namespace LOICollection::data::sync {
 
         LOICOLLECTION_A_API void onLocalChange(std::string_view dataset, ChangeSet const& changeSet);
         LOICOLLECTION_A_API void requestLease();
+        LOICOLLECTION_A_API void requestFence(std::string const& xuid);
+        LOICOLLECTION_A_NDAPI PlayerFenceView playerFence(std::string const& xuid) const;
 
     private:
         struct Impl;

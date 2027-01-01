@@ -52,6 +52,39 @@ namespace LOICollection {
         syncConfig.journal.offlineGraceMinutes = config.Journal.OfflineGraceMinutes;
         syncConfig.transport.batchBytes = config.Transport.BatchBytes;
         syncConfig.transport.maxFrameBytes = static_cast<std::size_t>(config.Transport.MaxFrameBytes);
+        syncConfig.transport.batchWindowMs = config.Transport.BatchWindowMs;
+        syncConfig.transport.maxBatchLeaves = static_cast<std::size_t>(
+            config.Transport.MaxBatchLeaves > 0 ? config.Transport.MaxBatchLeaves : 128
+        );
+        syncConfig.transport.packBytes = static_cast<std::size_t>(
+            config.Transport.PackBytes > 0 ? config.Transport.PackBytes : 1048576
+        );
+        syncConfig.transport.ioThreads = config.Transport.IoThreads;
+        syncConfig.transport.workerThreads = config.Transport.WorkerThreads;
+        syncConfig.transport.queueBytes = static_cast<std::size_t>(
+            config.Transport.QueueBytes > 0 ? config.Transport.QueueBytes : 4194304
+        );
+        syncConfig.transport.frameDeadlineMs = config.Transport.FrameDeadlineMs;
+        syncConfig.transport.writeStallMs = config.Transport.WriteStallMs;
+        syncConfig.transport.durableWrites = config.Transport.DurableWrites;
+        syncConfig.spine.fanout = config.Spine.Fanout;
+        syncConfig.spine.maxHops = config.Spine.MaxHops;
+        syncConfig.spine.floodDedupEntries = static_cast<std::size_t>(
+            config.Spine.FloodDedupEntries > 0 ? config.Spine.FloodDedupEntries : 4096
+        );
+        syncConfig.repair.digestIntervalSeconds = config.Repair.DigestIntervalSeconds;
+        syncConfig.repair.snapshotPageBytes = static_cast<std::size_t>(
+            config.Repair.SnapshotPageBytes > 0 ? config.Repair.SnapshotPageBytes : 262144
+        );
+        syncConfig.repair.snapshotStageBytes = static_cast<std::size_t>(
+            config.Repair.SnapshotStageBytes > 0 ? config.Repair.SnapshotStageBytes : 67108864
+        );
+        syncConfig.repair.snapshotResumeWindowMs = config.Repair.SnapshotResumeWindowMs;
+        syncConfig.repair.maxInboundSnapshots = config.Repair.MaxInboundSnapshots;
+        syncConfig.repair.installSnapshot = config.Repair.InstallSnapshot;
+        syncConfig.playerFence.mode = config.PlayerFence.Mode;
+        syncConfig.playerFence.timeoutMs = config.PlayerFence.TimeoutMs;
+        syncConfig.playerFence.batchWindowMs = config.PlayerFence.BatchWindowMs;
         syncConfig.diagnostics.intervalSeconds = config.Diagnostics.IntervalSeconds;
         syncConfig.diagnostics.alertThrottleSeconds = config.Diagnostics.AlertThrottleSeconds;
         syncConfig.diagnostics.lagWarnMs = config.Diagnostics.LagWarnMs;

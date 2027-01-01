@@ -2,7 +2,6 @@
 
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -30,13 +29,20 @@ namespace LOICollection::data::sync::service_detail {
 
     struct Connection;
 
+    enum class FramePriority : std::uint8_t {
+        Control = 0,
+        Data = 1,
+        Snapshot = 2
+    };
+
     struct Task {
         std::shared_ptr<Connection> target;
+        NodeId targetNode = 0;
         MessageType type = MessageType::Error;
         SyncMessage message;
     };
 
-    struct Connection {
+    struct Connection : public std::enable_shared_from_this<Connection> {
         struct SnapshotSession {
             std::uint64_t token = 0;
             OriginId origin = 0;
@@ -45,27 +51,36 @@ namespace LOICollection::data::sync::service_detail {
             std::int64_t updatedAt = 0;
         };
 
-        explicit Connection(std::shared_ptr<asio::io_context> context);
+        using Strand = asio::strand<asio::io_context::executor_type>;
 
-        std::shared_ptr<asio::io_context> io;
+        explicit Connection(std::shared_ptr<asio::io_context> context);
+        Connection(std::shared_ptr<asio::io_context> context, asio::ip::tcp::socket socket);
+
+        Strand strand;
         NodeId nodeId = 0;
+        bool initiator = false;
         asio::ip::tcp::socket socket;
         SecureSession session;
 
         std::atomic<bool> alive{ true };
         std::atomic<bool> ready{ false };
         std::atomic<std::int64_t> lastSeen{ 0 };
-
-        std::thread readerThread;
-        std::thread writerThread;
+        std::atomic<bool> handshaking{ false };
 
         std::mutex sendMutex;
+        std::mutex recvMutex;
 
         std::mutex queueMutex;
-        std::condition_variable queueCv;
-        std::deque<std::string> queue;
-        std::size_t queuedBytes = 0;
+        std::deque<std::string> controlQueue;
+        std::deque<std::string> dataQueue;
+        std::deque<std::string> snapshotQueue;
+        std::size_t controlBytes = 0;
+        std::size_t dataBytes = 0;
+        std::size_t snapshotBytes = 0;
+        bool writing = false;
         bool queueClosed = false;
+        bool blockedData = false;
+        std::size_t queueLimit = 4u << 20;
 
         std::mutex dataMutex;
         std::unordered_map<std::string, std::unordered_map<OriginId, Seq>> peerApplied;
@@ -77,9 +92,23 @@ namespace LOICollection::data::sync::service_detail {
         std::unordered_set<std::string> blockedDatasets;
         std::unordered_map<std::string, SnapshotSession> snapshots;
 
-        void close();
-        bool queueFrame(std::string body);
-        bool sendSecure(MessageType type, std::string_view payload);
-        void joinThreads();
+        std::shared_ptr<asio::steady_timer> readTimer;
+        std::shared_ptr<asio::steady_timer> writeTimer;
+
+        enum class QueueResult {
+            Ok,
+            Full,
+            Failed
+        };
+
+        QueueResult sealAndQueue(
+            MessageType type, std::string_view payload, FramePriority priority, bool& startWrite
+        );
+        bool openFrom(std::string_view body, FrameData& out);
+        bool enqueueSealed(std::string_view sealed, FramePriority priority, bool& startWrite);
+        bool dequeueSealed(std::string& out);
+        void markWriteDone();
+        std::size_t queuedBytes() const noexcept;
+        bool close();
     };
 }

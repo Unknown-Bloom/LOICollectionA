@@ -11,6 +11,7 @@
 #include <ll/api/Expected.h>
 
 #include "LOICollectionA/base/Macro.h"
+#include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncTypes.h"
 
 namespace LOICollection::data::sync {
@@ -37,7 +38,19 @@ namespace LOICollection::data::sync {
         SchemaList = 27,
         Error = 28,
         Ping = 29,
-        Pong = 30
+        Pong = 30,
+        Pack = 31,
+        SpineAttach = 32,
+        SpineAck = 33,
+        FencePrepare = 34,
+        FencePromise = 35,
+        FenceGrant = 36,
+        DigestSummary = 37,
+        DigestMismatch = 38,
+        SnapshotManifest = 39,
+        SnapshotPageRequest = 40,
+        SnapshotPage = 41,
+        SnapshotManifestRequest = 42
     };
 
     struct HandshakePeer {
@@ -73,6 +86,10 @@ namespace LOICollection::data::sync {
     };
 
     struct SyncMessage {
+        NodeId sourceNode = 0;
+        NodeId targetNode = 0;
+        std::uint64_t msgId = 0;
+        std::uint32_t ttl = 0;
         std::uint64_t term = 0;
         std::uint64_t epoch = 0;
         NodeId nodeId = 0;
@@ -92,6 +109,9 @@ namespace LOICollection::data::sync {
         std::vector<ChangeSet> changeSets;
         std::vector<TableSchema> schemas;
         std::vector<VoteProof> proofs;
+        std::vector<OriginDigest> digests;
+        std::array<std::uint8_t, 32> hash{};
+        std::array<std::uint8_t, 64> signature{};
     };
 
     struct FrameData {
@@ -124,6 +144,16 @@ namespace LOICollection::data::sync {
     );
     LOICOLLECTION_A_NDAPI std::array<std::uint8_t, 64> deriveSessionSecrets(
         std::array<std::uint8_t, 32> const& masterKey
+    );
+
+    LOICOLLECTION_A_NDAPI std::string encodeSnapshotManifestSigningPayload(
+        SnapshotManifestData const& manifest
+    );
+    LOICOLLECTION_A_API void signSnapshotManifest(
+        SnapshotManifestData& manifest, NodeIdentity const& identity
+    );
+    LOICOLLECTION_A_NDAPI bool verifySnapshotManifest(
+        SnapshotManifestData const& manifest, std::array<std::uint8_t, 32> const& publicKey
     );
 
     LOICOLLECTION_A_NDAPI ll::Expected<std::string> encodeMessage(SyncMessage const& message);

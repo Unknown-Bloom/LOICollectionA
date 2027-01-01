@@ -31,6 +31,7 @@
 #include "LOICollectionA/data/sqlite/block/BlockStore.h"
 #include "LOICollectionA/data/sqlite/block/TypedTable.h"
 #include "LOICollectionA/data/sync/IdentityStore.h"
+#include "LOICollectionA/data/sync/SyncBatch.h"
 #include "LOICollectionA/data/sync/SyncCodec.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
 #include "LOICollectionA/data/sync/SyncTypes.h"
@@ -729,6 +730,7 @@ namespace LOICollection::data::sync {
                         "ds TEXT NOT NULL,tbl TEXT NOT NULL,key TEXT NOT NULL,"
                         "tomb INTEGER NOT NULL,tag INTEGER NOT NULL,val TEXT NOT NULL,"
                         "wall INTEGER NOT NULL,logic INTEGER NOT NULL,node INTEGER NOT NULL,"
+                        "fence INTEGER NOT NULL DEFAULT 0,"
                         "PRIMARY KEY(ds,tbl,key)) WITHOUT ROWID",
                         "CREATE TABLE IF NOT EXISTS js_journal("
                         "ds TEXT NOT NULL,origin INTEGER NOT NULL,seq INTEGER NOT NULL,"
@@ -1320,12 +1322,23 @@ namespace LOICollection::data::sync {
                         continue;
                     }
                     parsed->version = CellVersion{
-                        changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin
+                        changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin, row.fence
                     };
                     if (!row.versions.empty())
                         parsed->version = row.versions[0];
                     else if (row.origin != 0 && row.hlc.wall != 0)
                         parsed->version = CellVersion{ row.hlc.wall, row.hlc.logic, row.origin };
+                    if (parsed->version.fence == 0)
+                        parsed->version.fence = row.fence;
+                    if (row.fence != 0) {
+                        auto xuid = IdentityStore::xuidFromCanonical(row.key);
+                        if (xuid.has_value() && !runtime.acceptRemoteFence(*xuid, row.fence)) {
+                            runtime.recordFenceRejected();
+                            ++skipped;
+                            runtime.recordApplySkipped();
+                            continue;
+                        }
+                    }
                     auto policy = runtime.tablePolicy(dataset.name, row.table);
                     if (policy == SyncTablePolicy::LocalOnly) {
                         if (!localOrigin)
@@ -1363,15 +1376,17 @@ namespace LOICollection::data::sync {
                     SQLite::Transaction txn(*this->mDb);
                     SQLite::Statement cellStmt(
                         *this->mDb,
-                        "INSERT INTO js_cells(ds,tbl,key,tomb,tag,val,wall,logic,node)"
-                        " VALUES(?,?,?,?,?,?,?,?,?)"
+                        "INSERT INTO js_cells(ds,tbl,key,tomb,tag,val,wall,logic,node,fence)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?)"
                         " ON CONFLICT(ds,tbl,key) DO UPDATE SET"
                         " tomb=excluded.tomb,tag=excluded.tag,val=excluded.val,"
-                        " wall=excluded.wall,logic=excluded.logic,node=excluded.node"
-                        " WHERE excluded.wall>js_cells.wall"
+                        " wall=excluded.wall,logic=excluded.logic,node=excluded.node,"
+                        " fence=excluded.fence"
+                        " WHERE excluded.fence>js_cells.fence"
+                        " OR (excluded.fence=js_cells.fence AND (excluded.wall>js_cells.wall"
                         " OR (excluded.wall=js_cells.wall AND excluded.logic>js_cells.logic)"
                         " OR (excluded.wall=js_cells.wall AND excluded.logic=js_cells.logic"
-                        " AND excluded.node>=js_cells.node)"
+                        " AND excluded.node>=js_cells.node)))"
                     );
 
                     if (writeJournal) {
@@ -1418,6 +1433,7 @@ namespace LOICollection::data::sync {
                         cellStmt.bind(7, static_cast<long long>(slot.version.wall));
                         cellStmt.bind(8, static_cast<long long>(slot.version.logic));
                         cellStmt.bind(9, static_cast<long long>(slot.version.node));
+                        cellStmt.bind(10, static_cast<long long>(slot.version.fence));
                         int affected = cellStmt.exec();
                         if (affected > 0) {
                             anyChanged = true;
@@ -1464,6 +1480,128 @@ namespace LOICollection::data::sync {
                 return {};
             }
 
+            ll::Expected<OriginDigest> originDigest(DatasetState& dataset, OriginId origin) {
+                std::lock_guard lock(this->mMutex);
+                if (!this->mDb)
+                    return ll::makeStringError("json sync store is not open");
+                try {
+                    OriginDigest digest;
+                    digest.origin = origin;
+                    digest.seq = this->readAppliedLocked(dataset.name, origin);
+                    std::vector<std::array<std::uint8_t, 32>> leaves;
+                    SQLite::Statement q(
+                        *this->mDb,
+                        "SELECT tbl,key,wall,logic,node,fence FROM js_cells"
+                        " WHERE ds=? AND node=? ORDER BY tbl,key"
+                    );
+                    q.bind(1, dataset.name);
+                    q.bind(2, static_cast<long long>(origin));
+                    while (q.executeStep()) {
+                        CellVersion version;
+                        version.wall = q.getColumn(2).getInt64();
+                        version.logic = static_cast<std::uint32_t>(q.getColumn(3).getInt64());
+                        version.node = static_cast<NodeId>(q.getColumn(4).getInt64());
+                        version.fence = static_cast<std::uint64_t>(q.getColumn(5).getInt64());
+                        leaves.push_back(cellDigestLeaf(
+                            q.getColumn(0).getString(), q.getColumn(1).getString(), 0, version
+                        ));
+                    }
+                    digest.count = leaves.size();
+                    digest.root = batchMerkleRoot(leaves);
+                    return digest;
+                } catch (SQLite::Exception const& e) {
+                    return ll::makeStringError(std::string("json originDigest failed: ") + e.what());
+                }
+            }
+
+            ll::Expected<void> installSnapshot(
+                DatasetState& dataset, OriginId origin, std::vector<RowChange> const& rows,
+                Seq watermarkSeq
+            ) {
+                std::lock_guard lock(this->mMutex);
+                if (!this->mDb)
+                    return ll::makeStringError("json sync store is not open");
+                if (!isSupportedDatasetName(dataset.name) || origin == 0)
+                    return {};
+                Seq applied = 0;
+                try {
+                    applied = this->readAppliedLocked(dataset.name, origin);
+                } catch (SQLite::Exception const& e) {
+                    return ll::makeStringError(std::string("json installSnapshot failed: ") + e.what());
+                }
+                if (applied > watermarkSeq)
+                    return ll::makeStringError("snapshot watermark is behind local applied state");
+
+                std::set<std::string> changedTables;
+                try {
+                    SQLite::Transaction txn(*this->mDb);
+                    {
+                        SQLite::Statement del(
+                            *this->mDb, "DELETE FROM js_cells WHERE ds=? AND node=?"
+                        );
+                        del.bind(1, dataset.name);
+                        del.bind(2, static_cast<long long>(origin));
+                        del.exec();
+                    }
+                    SQLite::Statement cellStmt(
+                        *this->mDb,
+                        "INSERT INTO js_cells(ds,tbl,key,tomb,tag,val,wall,logic,node,fence)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?)"
+                        " ON CONFLICT(ds,tbl,key) DO UPDATE SET"
+                        " tomb=excluded.tomb,tag=excluded.tag,val=excluded.val,"
+                        " wall=excluded.wall,logic=excluded.logic,node=excluded.node,"
+                        " fence=excluded.fence"
+                        " WHERE excluded.fence>js_cells.fence"
+                        " OR (excluded.fence=js_cells.fence AND (excluded.wall>js_cells.wall"
+                        " OR (excluded.wall=js_cells.wall AND excluded.logic>js_cells.logic)"
+                        " OR (excluded.wall=js_cells.wall AND excluded.logic=js_cells.logic"
+                        " AND excluded.node>=js_cells.node)))"
+                    );
+                    for (auto const& row : rows) {
+                        auto parsed = parseIncomingRow(dataset.name, row);
+                        if (!parsed.has_value())
+                            continue;
+                        CellVersion version{
+                            row.hlc.wall, row.hlc.logic, row.origin != 0 ? row.origin : origin, row.fence
+                        };
+                        if (!row.versions.empty()) {
+                            version = row.versions[0];
+                            if (version.fence == 0)
+                                version.fence = row.fence;
+                        }
+                        cellStmt.reset();
+                        cellStmt.clearBindings();
+                        cellStmt.bind(1, dataset.name);
+                        cellStmt.bind(2, parsed->tbl);
+                        cellStmt.bind(3, parsed->key);
+                        cellStmt.bind(4, parsed->tomb ? 1 : 0);
+                        cellStmt.bind(5, parsed->tag);
+                        cellStmt.bind(6, parsed->val);
+                        cellStmt.bind(7, static_cast<long long>(version.wall));
+                        cellStmt.bind(8, static_cast<long long>(version.logic));
+                        cellStmt.bind(9, static_cast<long long>(version.node));
+                        cellStmt.bind(10, static_cast<long long>(version.fence));
+                        if (cellStmt.exec() > 0)
+                            changedTables.insert(parsed->tbl);
+                    }
+                    SQLite::Statement appliedStmt(
+                        *this->mDb,
+                        "INSERT INTO js_applied(ds,origin,seq) VALUES(?,?,?)"
+                        " ON CONFLICT(ds,origin) DO UPDATE SET seq=MAX(seq,excluded.seq)"
+                    );
+                    appliedStmt.bind(1, dataset.name);
+                    appliedStmt.bind(2, static_cast<long long>(origin));
+                    appliedStmt.bind(3, static_cast<long long>(watermarkSeq));
+                    appliedStmt.exec();
+                    txn.commit();
+                } catch (SQLite::Exception const& e) {
+                    return ll::makeStringError(std::string("json installSnapshot failed: ") + e.what());
+                }
+                for (auto const& tbl : changedTables)
+                    this->projectTableLocked(dataset, tbl);
+                return {};
+            }
+
             ll::Expected<SnapshotPage> snapshotPage(
                 DatasetState& dataset, OriginId onlyOrigin,
                 std::string const& afterKey, std::size_t limit
@@ -1480,7 +1618,7 @@ namespace LOICollection::data::sync {
                     && !decodeSnapshotCursor(afterKey, afterTable, afterRowKey))
                     return ll::makeStringError("invalid snapshot cursor");
                 try {
-                    std::string sql = "SELECT tbl,key,tomb,tag,val,wall,logic,node FROM js_cells WHERE ds=?";
+                    std::string sql = "SELECT tbl,key,tomb,tag,val,wall,logic,node,fence FROM js_cells WHERE ds=?";
                     if (onlyOrigin != 0)
                         sql += " AND node=?";
                     sql += " AND (tbl>? OR (tbl=? AND key>?)) ORDER BY tbl,key LIMIT ?";
@@ -1500,7 +1638,8 @@ namespace LOICollection::data::sync {
                         row.origin = static_cast<OriginId>(q.getColumn(7).getInt64());
                         row.hlc.wall = q.getColumn(5).getInt64();
                         row.hlc.logic = static_cast<std::uint32_t>(q.getColumn(6).getInt64());
-                        CellVersion version{ row.hlc.wall, row.hlc.logic, row.origin };
+                        row.fence = static_cast<std::uint64_t>(q.getColumn(8).getInt64());
+                        CellVersion version{ row.hlc.wall, row.hlc.logic, row.origin, row.fence };
                         bool tomb = q.getColumn(2).getInt() != 0;
                         std::int64_t tag = q.getColumn(3).getInt64();
                         std::string val = q.getColumn(4).getString();
@@ -1553,7 +1692,7 @@ namespace LOICollection::data::sync {
                 try {
                     SQLite::Statement q(
                         *this->mDb,
-                        "SELECT tomb,tag,val,wall,logic,node FROM js_cells"
+                        "SELECT tomb,tag,val,wall,logic,node,fence FROM js_cells"
                         " WHERE ds=? AND tbl=? AND key=?"
                     );
                     q.bind(1, dataset.name);
@@ -1568,6 +1707,7 @@ namespace LOICollection::data::sync {
                     version.wall = q.getColumn(3).getInt64();
                     version.logic = static_cast<std::uint32_t>(q.getColumn(4).getInt64());
                     version.node = static_cast<NodeId>(q.getColumn(5).getInt64());
+                    version.fence = static_cast<std::uint64_t>(q.getColumn(6).getInt64());
                     if (tomb) {
                         out.tombstone = true;
                         out.tombstoneVersion = version;
@@ -1986,15 +2126,17 @@ namespace LOICollection::data::sync {
                     );
                     SQLite::Statement cellStmt(
                         *this->mDb,
-                        "INSERT INTO js_cells(ds,tbl,key,tomb,tag,val,wall,logic,node)"
-                        " VALUES(?,?,?,?,?,?,?,?,?)"
+                        "INSERT INTO js_cells(ds,tbl,key,tomb,tag,val,wall,logic,node,fence)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?)"
                         " ON CONFLICT(ds,tbl,key) DO UPDATE SET"
                         " tomb=excluded.tomb,tag=excluded.tag,val=excluded.val,"
-                        " wall=excluded.wall,logic=excluded.logic,node=excluded.node"
-                        " WHERE excluded.wall>js_cells.wall"
+                        " wall=excluded.wall,logic=excluded.logic,node=excluded.node,"
+                        " fence=excluded.fence"
+                        " WHERE excluded.fence>js_cells.fence"
+                        " OR (excluded.fence=js_cells.fence AND (excluded.wall>js_cells.wall"
                         " OR (excluded.wall=js_cells.wall AND excluded.logic>js_cells.logic)"
                         " OR (excluded.wall=js_cells.wall AND excluded.logic=js_cells.logic"
-                        " AND excluded.node>=js_cells.node)"
+                        " AND excluded.node>=js_cells.node)))"
                     );
                     SQLite::Statement appliedStmt(
                         *this->mDb,
@@ -2048,6 +2190,7 @@ namespace LOICollection::data::sync {
                             cellStmt.bind(7, static_cast<long long>(cs.hlc.wall));
                             cellStmt.bind(8, static_cast<long long>(cs.hlc.logic));
                             cellStmt.bind(9, static_cast<long long>(cs.origin));
+                            cellStmt.bind(10, 0);
                             cellStmt.exec();
                         }
 
@@ -2233,7 +2376,7 @@ namespace LOICollection::data::sync {
                 try {
                     SQLite::Statement q(
                         *this->mDb,
-                        "SELECT key,tomb,tag,val,wall,logic,node FROM js_cells WHERE ds=? AND tbl=?"
+                        "SELECT key,tomb,tag,val,wall,logic,node,fence FROM js_cells WHERE ds=? AND tbl=?"
                     );
                     q.bind(1, ds);
                     q.bind(2, tbl);
@@ -2246,7 +2389,8 @@ namespace LOICollection::data::sync {
                         row.version = CellVersion{
                             q.getColumn(4).getInt64(),
                             static_cast<std::uint32_t>(q.getColumn(5).getInt64()),
-                            static_cast<NodeId>(q.getColumn(6).getInt64())
+                            static_cast<NodeId>(q.getColumn(6).getInt64()),
+                            static_cast<std::uint64_t>(q.getColumn(7).getInt64())
                         };
 
                         if (key.empty()) {
@@ -2491,6 +2635,20 @@ namespace LOICollection::data::sync {
         if (!this->mEngine)
             return ll::makeStringError("json sync engine is not open");
         return this->mEngine->applyBatch(dataset, changeSet, writeJournal, updateApplied);
+    }
+
+    ll::Expected<void> JsonSyncSource::installSnapshot(
+        DatasetState& dataset, OriginId origin, std::vector<RowChange> const& rows, Seq watermarkSeq
+    ) {
+        if (!this->mEngine)
+            return ll::makeStringError("json sync engine is not open");
+        return this->mEngine->installSnapshot(dataset, origin, rows, watermarkSeq);
+    }
+
+    ll::Expected<OriginDigest> JsonSyncSource::originDigest(DatasetState& dataset, OriginId origin) {
+        if (!this->mEngine)
+            return ll::makeStringError("json sync engine is not open");
+        return this->mEngine->originDigest(dataset, origin);
     }
 
     ll::Expected<SnapshotPage> JsonSyncSource::snapshotPage(

@@ -43,10 +43,13 @@ namespace LOICollection::data::sync {
         std::int64_t wall = 0;
         std::uint32_t logic = 0;
         NodeId node = 0;
+        std::uint64_t fence = 0;
 
         [[nodiscard]] friend bool operator==(CellVersion const&, CellVersion const&) noexcept = default;
 
         [[nodiscard]] friend auto operator<=>(CellVersion const& left, CellVersion const& right) noexcept {
+            if (left.fence != right.fence)
+                return left.fence <=> right.fence;
             if (left.wall != right.wall)
                 return left.wall <=> right.wall;
             if (left.logic != right.logic)
@@ -63,6 +66,7 @@ namespace LOICollection::data::sync {
         OriginId origin = 0;
         Hlc hlc{};
         std::vector<CellVersion> versions;
+        std::uint64_t fence = 0;
     };
 
     struct ChangeSet {
@@ -129,6 +133,24 @@ namespace LOICollection::data::sync {
         OriginId origin = 0;
         Seq seq = 0;
         Hlc hlc{};
+    };
+
+    struct OriginDigest {
+        OriginId origin = 0;
+        Seq seq = 0;
+        std::uint64_t count = 0;
+        std::array<std::uint8_t, 32> root{};
+    };
+
+    struct SnapshotManifestData {
+        std::string dataset;
+        OriginId origin = 0;
+        std::uint64_t generation = 0;
+        Seq watermarkSeq = 0;
+        std::uint32_t pageCount = 0;
+        std::uint64_t totalBytes = 0;
+        std::array<std::uint8_t, 32> root{};
+        std::array<std::uint8_t, 64> signature{};
     };
 
     struct JournalExtent {

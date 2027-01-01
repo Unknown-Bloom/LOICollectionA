@@ -63,7 +63,9 @@ namespace LOICollection::data::sync::detail {
                 this->i64(version.wall);
                 this->u32(version.logic);
                 this->u64(version.node);
+                this->u64(version.fence);
             }
+            this->u64(row.fence);
         }
 
         void changeSetBody(ChangeSet const& changeSet) {
@@ -187,7 +189,7 @@ namespace LOICollection::data::sync::detail {
                 return false;
             if (versionCount > kMaxCells || (versionCount != 0 && versionCount != cellCount))
                 return false;
-            if (versionCount > this->mData.size() / 20)
+            if (versionCount > this->mData.size() / 28)
                 return false;
 
             row.versions.clear();
@@ -195,11 +197,14 @@ namespace LOICollection::data::sync::detail {
             for (std::uint32_t k = 0; k < versionCount; ++k) {
                 CellVersion version;
                 std::uint64_t node = 0;
-                if (!this->i64(version.wall) || !this->u32(version.logic) || !this->u64(node))
+                if (!this->i64(version.wall) || !this->u32(version.logic) || !this->u64(node)
+                    || !this->u64(version.fence))
                     return false;
                 version.node = node;
                 row.versions.push_back(version);
             }
+            if (!this->u64(row.fence))
+                return false;
             return true;
         }
 
@@ -210,7 +215,7 @@ namespace LOICollection::data::sync::detail {
                 return false;
             if (count > kMaxRows)
                 return false;
-            if (count > this->mData.size() / 37)
+            if (count > this->mData.size() / 45)
                 return false;
 
             changeSet.rows.clear();

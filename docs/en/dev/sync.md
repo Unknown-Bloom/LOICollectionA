@@ -50,15 +50,14 @@ Boundaries:
 - When a follower receives a control request that needs the leader, it returns `Redirect(leaderId)` pointing to the current leader; after a connection is established, both sides exchange `Ready`, table schemas, and applied vectors.
 - An odd number of voting nodes is recommended so partitions can still form a majority; the runtime logs a warning when the voter count is even.
 
-### 2.2 Data Plane: Hierarchical Tree Distribution
+### 2.2 Data Plane: Static Spine Tree and Flooded Batches
 
-Once the leader becomes the tree root, it builds a distribution tree from **active connections** and broadcasts `TreeUpdate{term, treeEpoch, parent, children, backupParent}`:
+The data plane no longer relies on a leader-pushed `TreeUpdate`. Instead, nodes are ordered by `NodeId` and arranged into a fixed B-ary spine tree (`Spine.Fanout`, default 5; a 30-node cluster has height 2):
 
-- Members are placed in node-ID order into free slots of available parents until `Tree.MaxDepth` and `Tree.MaxChildren` are reached;
-- Each node keeps data connections only with its parent, children, and backup parent, so a full mesh is unnecessary;
-- A locally committed change is appended to the local journal and pushed to tree neighbors; after applying it, a node forwards it to its children, spreading the root's egress bandwidth across the tree;
-- Nodes periodically exchange applied vectors `Vectors` with neighbors and request missing ranges with `RequestRange`;
-- If the parent is unreachable, the child reattaches to `backupParent` within the same `treeEpoch`; after a leader change, the new leader increments `treeEpoch` and rebuilds the whole tree.
+- `SyncTopology` derives each node's parent, children and backup-parent candidates; steady state keeps links only to parent and children, so a node holds at most `Fanout + 1` connections;
+- Local commits are sealed by workers into `OriginBatch` records (at most 128 leaves / 256 KiB, Merkle root plus Ed25519 header signature) and carried in `Pack` frames (whole-pack XChaCha20-Poly1305 AEAD) flooded along tree edges;
+- Control messages (election, heartbeat, Fence, digest) and routed unicasts (`RequestRange`, `SpineAttach`, snapshot page requests) compute the next hop on the static tree; flooding uses TTL plus LRU dedup keyed by `(source, msgId)`, and backup/temporary parents restore connectivity when the primary parent is unreachable;
+- Neighbours periodically exchange `Vectors`; gaps are repaired through `RequestRange` or per-origin signed snapshots (`SnapshotManifest` + paged `SnapshotPage`), while digest mismatches trigger anti-entropy repair.
 
 ### 2.3 Conflicts and Convergence
 
@@ -66,30 +65,23 @@ Once the leader becomes the tree root, it builds a distribution tree from **acti
 - A receiver applies only changes with `seq == applied + 1`; duplicate or stale `seq` values are ignored idempotently. Changes that arrive early are buffered while the missing range is requested from the peer.
 - A whole `ChangeSet` is applied atomically inside one local SQLite transaction, so no partial application state is visible.
 
-### 2.4 Internal Modules, Lock Hierarchy, and Event-Driven Scheduling
+### 2.4 Internal Modules, Locking and asio Event-Driven Runtime
 
-`SyncService.cpp` keeps only the `SyncService` facade, the `Impl` composition root, `start`/`stop`, and tick scheduling. Internal implementations live in `src/LOICollectionA/data/sync/internal/` (private headers, not part of public includes):
+`SyncService.cpp` keeps only the `SyncService` facade, the `Impl` composition root and `start`/`stop`. Internals live under `src/LOICollectionA/data/sync/internal/`:
 
 | File | Responsibility |
 | --- | --- |
-| `SyncService.cpp` | Facade, composition root, `start`/`stop`, `tickLoop`, and periodic task scheduling |
-| `SyncFrame.{h,cpp}` | Frame structures, codec helpers, `Connection` definition and its `dataMutex`-protected data-plane state |
-| `SyncLink.{h,cpp}` | Sockets, accept/dial, handshakes, reader/writer threads, IP rate limiting, identity/TOFU validation, connection table |
-| `SyncControl.{h,cpp}` | Election, terms, heartbeats, tree construction, leases (dedicated `controlMutex`, never touches connection data structures) |
-| `SyncData.{h,cpp}` | Change application, pending ordered queue, ChangeBatch, vectors/acks, range, snapshot sessions, journal trimming and GC (dedicated `applyMutex`/dirty-set lock) |
+| `SyncService.cpp` | Facade, composition root, identity/trust store loading and lifecycle |
+| `SyncCore.{h,cpp}` | Runtime context, config, `SpineTopology`, `FloodDedup`, worker pool and I/O threads |
+| `SyncTopology.{h,cpp}` | Static B-ary spine tree: parent/children/neighbours/backup/next hop/max hops |
+| `SyncFrame.{h,cpp}` | Frame helpers, `Connection` (`asio::strand`, three-priority send queues, write timer, secure session) |
+| `SyncLink.{h,cpp}` | Async accept/connect, handshake, connection table, flood/routed/reply sends, send queues and read deadlines |
+| `SyncControl.{h,cpp}` | Raft-lite election, term, heartbeat aggregation, trim advice, player Fence prepare/promise/grant coordination and persistence |
+| `SyncData.{h,cpp}` | `Pack` verification, ordered per-`(dataset, origin)` batch apply, Merkle batch cache, vectors/gap repair, snapshot materialization and paged install, digest repair, journal trimming |
 
-**Lock hierarchy** (fixed outer-to-inner order; no path may acquire locks in reverse):
+**Concurrency model**: a fixed set of I/O threads (`Transport.IoThreads`) runs the `io_context`, and each connection has its own `asio::strand` serializing reads, writes and callbacks. Signature verification, batch application and snapshot staging run on an `asio::thread_pool` (`Transport.WorkerThreads`). Control messages are dispatched on the I/O thread; data-plane `Pack` frames and snapshot pages are handled on workers. Each dataset has a serialized apply stripe (`SyncData::stripeFor`) so batches for the same dataset commit sequentially.
 
-1. Connection/IO locks: `SyncLink::mConnMutex`, `Connection::sendMutex`, `Connection::queueMutex`, `Connection::dataMutex`, `SyncLink::mRateMutex`;
-2. `SyncControl::mControlMutex`;
-3. `SyncData::mApplyMutex`;
-4. `DatasetState::mutex`;
-5. SQLite connection/transaction locks (`BlockStore` connection pool and statement locks).
-
-Constraints: while `applyMutex` is held, no connection lock may be acquired and no network message may be sent; `ChangeBatch`, `RequestRange`, and `Ack` sends, dirty marking, and `notify()` all happen after `applyMutex` is released; `SyncControl` never calls into `SyncLink` to snapshot connections while holding `controlMutex` (it collects the live set outside the lock first); `SyncLink` invokes control/data callbacks without holding `mConnMutex`; `SyncCore::runtime` logging/wake mutexes are outermost and never call back into other components.
-
-**Event-driven scheduling**: `SyncCore` holds `wakeMutex`, `std::condition_variable wake`, and `wakeFlag`. `notify()` wakes the scheduler when a local transaction commits a ChangeSet, a reader receives a frame, a handshake completes or a connection becomes ready, a connection closes or a handshake fails, and when control-plane terms/deadlines change. `tickLoop` computes the nearest deadline (election timeout, heartbeat, tree broadcast, 1-second vector throttle, snapshot check, 30-second trim/GC, probe log) and waits using `wake.wait_until(deadline, predicate)`; it runs `tick()` only when woken or when the deadline expires. Idle time has no `sleep_for(20ms)` and no 20 ms scan of all connections/datasets. `dataTick` processes only datasets/connections marked in `mDirtyDatasets`/`mDirtyConnections` (local commits mark datasets; snapshot completion or disconnect/reconnect marks connections; a `node + dataset` key avoids duplicate pushes per cycle). Periodic ticks keep only the 1-second vector broadcast throttle, snapshot-gap checks, and trim/GC timing semantics. IO retry waits also use `waitDelay` with a stop predicate, so after `stop()` threads exit promptly and `join` cleanly.
-
+**Queueing and timeouts**: send queues are guarded by `Connection::sendMutex` and split into control (reserved 256 KiB), data and snapshot priorities; data and snapshot share `Transport.QueueBytes`. Writes are monitored against `Transport.WriteStallMs`, reads against the absolute `Transport.FrameDeadlineMs`. Dataset locks are never held while taking connection locks or sending network messages; sends and dirty marks happen after releasing dataset locks.
 
 ## 3. Consistency Model
 
@@ -226,7 +218,29 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
         "LeaseTtlMs": 3000
     },
     "Journal": { "RetentionHours": 72, "MaxEntries": 200000, "OfflineGraceMinutes": 30 },
-    "Transport": { "BatchBytes": 262144, "MaxFrameBytes": 8388608 },
+    "Transport": {
+        "BatchBytes": 262144,
+        "MaxFrameBytes": 8388608,
+        "BatchWindowMs": 2,
+        "MaxBatchLeaves": 128,
+        "PackBytes": 1048576,
+        "IoThreads": 2,
+        "WorkerThreads": 4,
+        "QueueBytes": 4194304,
+        "FrameDeadlineMs": 5000,
+        "WriteStallMs": 5000,
+        "DurableWrites": true
+    },
+    "Spine": { "Fanout": 5, "MaxHops": 12, "FloodDedupEntries": 4096 },
+    "Repair": {
+        "DigestIntervalSeconds": 300,
+        "SnapshotPageBytes": 262144,
+        "SnapshotStageBytes": 67108864,
+        "SnapshotResumeWindowMs": 600000,
+        "MaxInboundSnapshots": 2,
+        "InstallSnapshot": true
+    },
+    "PlayerFence": { "Mode": "Off", "TimeoutMs": 1500, "BatchWindowMs": 10 },
     "Diagnostics": { "IntervalSeconds": 60, "AlertThrottleSeconds": 300, "LagWarnMs": 5000 },
     "Policies": []
 }
@@ -245,13 +259,26 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 | `MaxHlcSkewMs` | `60000` | Maximum allowed wall-clock offset of remote change HLCs in ms; out-of-window batches are rejected to prevent clock poisoning (0 disables) |
 | `Nodes` | `[]` | Static cluster membership; each entry has `NodeId`, `Address`, `Port`, and optional `PublicKey` (64 hex chars of peer Ed25519 key); must include this node |
 | `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite datasets as `data:<file stem>` (e.g. `data:settings`; legacy bare names like `settings` are normalized automatically), JSON datasets as `json:cdk` / `json:notice` / `json:script` / `json:playerdata` (must be added explicitly; not in defaults); replicated in full without sharding |
-| `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | Maximum depth of the distribution tree and maximum children per node |
+| `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | Retained fields, only validated as positive; the data-plane topology is driven by `Spine.Fanout` |
 | `Election.HeartbeatMs` | `500` | Leader heartbeat interval (milliseconds) |
 | `Election.ElectionTimeoutMinMs` / `MaxMs` | `1200` / `2400` | Lower and upper bounds of the election timeout (milliseconds) |
 | `Election.LeaseTtlMs` | `3000` | Leader lease and tree broadcast period (milliseconds) |
 | `Journal.RetentionHours` / `MaxEntries` / `OfflineGraceMinutes` | `72` / `200000` / `30` | Journal retention in hours, maximum entries per dataset (forced trim keeps the newest entries), and the grace window in minutes before offline nodes stop blocking trimming (0 means offline nodes always block trimming) |
 | `Transport.BatchBytes` | `262144` | Byte budget of one change batch |
 | `Transport.MaxFrameBytes` | `8388608` | Maximum size of one encrypted frame in bytes; larger frames are rejected |
+| `Transport.BatchWindowMs` | `2` | Maximum wait before sealing a local batch (ms); full batches seal immediately |
+| `Transport.MaxBatchLeaves` | `128` | Maximum leaves per `OriginBatch` (hard limit 128) |
+| `Transport.PackBytes` | `1048576` | Maximum plaintext size of one `Pack`; must not exceed `MaxFrameBytes - 256` |
+| `Transport.IoThreads` / `WorkerThreads` | `2` / `4` | asio I/O thread count and verification/apply worker count |
+| `Transport.QueueBytes` | `4194304` | Per-connection send queue limit shared by data and snapshot priorities (control keeps a 256 KiB reserve) |
+| `Transport.FrameDeadlineMs` / `WriteStallMs` | `5000` / `5000` | Absolute per-frame read deadline and write-stall disconnect threshold (ms) |
+| `Transport.DurableWrites` | `true` | Whether durable writes are requested |
+| `Spine.Fanout` / `MaxHops` / `FloodDedupEntries` | `5` / `12` / `4096` | Static spine fan-out, hop/flood TTL limit and flood dedup LRU capacity |
+| `Repair.DigestIntervalSeconds` | `300` | Digest exchange period (seconds); 0 disables |
+| `Repair.SnapshotPageBytes` / `SnapshotStageBytes` | `262144` / `67108864` | Snapshot page target size and per-snapshot staging limit |
+| `Repair.SnapshotResumeWindowMs` / `MaxInboundSnapshots` | `600000` / `2` | Staging retention after interruption (ms) and concurrent inbound snapshot limit |
+| `Repair.InstallSnapshot` | `true` | Whether per-origin atomic snapshot installation is allowed |
+| `PlayerFence.Mode` / `TimeoutMs` / `BatchWindowMs` | `"Off"` / `1500` / `10` | Player write fence mode (`Off` / `BestEffort` / `Quorum`), timeout and leader batching window; when enabled, business writes go through the capture-layer check |
 | `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | Periodic diagnostics interval (seconds), minimum throttle between failure/lag alerts (seconds, 0 disables throttling), and apply-lag alert threshold (milliseconds) |
 | `Policies` | `[]` | Table policy declarations, each `{ "Dataset": "...", "Table": "...", "Policy": "Lww" | "SingleWriter" | "LocalOnly" }`; equivalent to code `setTablePolicy`, see section 3.7 |
 

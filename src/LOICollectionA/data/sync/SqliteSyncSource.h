@@ -52,6 +52,13 @@ namespace LOICollection::data::sync {
             DatasetState& dataset, ChangeSet const& changeSet,
             bool writeJournal, bool updateApplied
         ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<void> installSnapshot(
+            DatasetState& dataset, OriginId origin, std::vector<RowChange> const& rows,
+            Seq watermarkSeq
+        ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<OriginDigest> originDigest(
+            DatasetState& dataset, OriginId origin
+        ) override;
         LOICOLLECTION_A_NDAPI ll::Expected<SnapshotPage> snapshotPage(
             DatasetState& dataset, OriginId onlyOrigin,
             std::string const& afterKey, std::size_t limit

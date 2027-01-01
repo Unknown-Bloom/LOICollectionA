@@ -40,6 +40,36 @@ namespace LOICollection::data::sync {
     struct SyncTransportConfig {
         std::int64_t batchBytes = 262144;
         std::size_t maxFrameBytes = 8u << 20;
+        int batchWindowMs = 2;
+        std::size_t maxBatchLeaves = 128;
+        std::size_t packBytes = 1u << 20;
+        int ioThreads = 2;
+        int workerThreads = 4;
+        std::size_t queueBytes = 4u << 20;
+        int frameDeadlineMs = 5000;
+        int writeStallMs = 5000;
+        bool durableWrites = true;
+    };
+
+    struct SyncSpineConfig {
+        int fanout = 5;
+        int maxHops = 12;
+        std::size_t floodDedupEntries = 4096;
+    };
+
+    struct SyncRepairConfig {
+        int digestIntervalSeconds = 300;
+        int snapshotPageBytes = 262144;
+        std::size_t snapshotStageBytes = 64u << 20;
+        int snapshotResumeWindowMs = 600000;
+        int maxInboundSnapshots = 2;
+        bool installSnapshot = true;
+    };
+
+    struct SyncPlayerFenceConfig {
+        std::string mode = "Off";
+        int timeoutMs = 1500;
+        int batchWindowMs = 10;
     };
 
     struct SyncDiagnosticsConfig {
@@ -73,6 +103,9 @@ namespace LOICollection::data::sync {
         SyncElectionConfig election;
         SyncJournalConfig journal;
         SyncTransportConfig transport;
+        SyncSpineConfig spine;
+        SyncRepairConfig repair;
+        SyncPlayerFenceConfig playerFence;
         SyncDiagnosticsConfig diagnostics;
         std::vector<SyncTablePolicyConfig> tablePolicies;
 

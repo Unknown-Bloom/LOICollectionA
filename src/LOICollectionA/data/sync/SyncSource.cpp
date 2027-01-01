@@ -68,10 +68,41 @@ namespace LOICollection::data::sync {
         return source_detail_ns::unsupported();
     }
 
+    ll::Expected<void> ISyncSource::applyBatchMany(
+        DatasetState& dataset, std::vector<ChangeSet> const& changeSets, bool writeJournal, bool updateApplied
+    ) {
+        for (auto const& changeSet : changeSets) {
+            auto applied = this->applyBatch(dataset, changeSet, writeJournal, updateApplied);
+            if (!applied.has_value())
+                return ll::forwardError(applied.error());
+        }
+        return {};
+    }
+
+    ll::Expected<void> ISyncSource::installSnapshot(
+        DatasetState& dataset, OriginId origin, std::vector<RowChange> const& rows, Seq watermarkSeq
+    ) {
+        ChangeSet changeSet;
+        changeSet.origin = origin;
+        changeSet.seq = watermarkSeq;
+        changeSet.rows = rows;
+        return this->applyBatch(dataset, changeSet, false, true);
+    }
+
     ll::Expected<SnapshotPage> ISyncSource::snapshotPage(
         DatasetState&, OriginId, std::string const&, std::size_t
     ) {
         return source_detail_ns::unsupported();
+    }
+
+    ll::Expected<OriginDigest> ISyncSource::originDigest(DatasetState& dataset, OriginId origin) {
+        auto applied = this->readApplied(dataset, origin);
+        if (!applied.has_value())
+            return ll::forwardError(applied.error());
+        OriginDigest digest;
+        digest.origin = origin;
+        digest.seq = applied.value();
+        return digest;
     }
 
     ll::Expected<std::uint64_t> ISyncSource::cellCount(DatasetState&) {

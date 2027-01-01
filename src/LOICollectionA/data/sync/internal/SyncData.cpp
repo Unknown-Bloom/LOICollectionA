@@ -1,11 +1,9 @@
 #include <algorithm>
 #include <cstring>
-#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -13,8 +11,8 @@
 #include <utility>
 #include <vector>
 
-#include "LOICollectionA/data/sqlite/block/TypedTable.h"
-
+#include "LOICollectionA/data/sync/Hlc.h"
+#include "LOICollectionA/data/sync/SyncBatch.h"
 #include "LOICollectionA/data/sync/SyncCapture.h"
 #include "LOICollectionA/data/sync/SyncCodec.h"
 #include "LOICollectionA/data/sync/SyncJournal.h"
@@ -26,11 +24,35 @@
 #include "LOICollectionA/data/sync/internal/SyncLink.h"
 
 namespace LOICollection::data::sync::service_detail {
-    std::size_t changeSetApproxBytes(ChangeSet const& changeSet) {
-        std::size_t bytes = 64;
-        for (auto const& row : changeSet.rows)
-            bytes += approximateRowBytes(row);
-        return bytes;
+    namespace {
+        constexpr std::size_t kMaxSnapshotPages = 16384;
+        constexpr std::size_t kBatchCacheLimit = 512;
+        constexpr std::size_t kBatchCachePerKey = 64;
+
+        std::string cacheKey(std::string_view dataset, OriginId origin) {
+            return std::string(dataset) + "\x1f" + std::to_string(origin);
+        }
+
+        bool sameHash(std::array<std::uint8_t, 32> const& left, std::array<std::uint8_t, 32> const& right) {
+            return SyncCrypto::constantTimeEquals(
+                std::string_view(reinterpret_cast<char const*>(left.data()), left.size()),
+                std::string_view(reinterpret_cast<char const*>(right.data()), right.size())
+            );
+        }
+
+        std::size_t envelopeApproxBytes(BatchEnvelope const& envelope) {
+            std::size_t bytes = 256;
+            for (auto const& leaf : envelope.leaves)
+                bytes += leaf.payload.size() + 48;
+            return bytes;
+        }
+
+        std::size_t changeSetApproxBytes(ChangeSet const& changeSet) {
+            std::size_t bytes = 64;
+            for (auto const& row : changeSet.rows)
+                bytes += approximateRowBytes(row);
+            return bytes;
+        }
     }
 
     SyncData::SyncData(SyncCore& core) : mCore(core) {}
@@ -38,6 +60,10 @@ namespace LOICollection::data::sync::service_detail {
     void SyncData::bind(SyncLink& link, SyncControl& control) {
         this->mLink = &link;
         this->mControl = &control;
+    }
+
+    std::mutex& SyncData::stripeFor(std::string_view dataset) {
+        return this->mStripes[std::hash<std::string_view>{}(dataset) % this->mStripes.size()];
     }
 
     void SyncData::markDirtyDataset(std::string_view name) {
@@ -52,8 +78,11 @@ namespace LOICollection::data::sync::service_detail {
 
     void SyncData::onLocalChange(std::string_view dataset, ChangeSet const& changeSet) {
         (void)changeSet;
+        {
+            std::lock_guard lock(this->mStateMutex);
+            this->mDirtySince.try_emplace(std::string(dataset), steadyMs());
+        }
         this->markDirtyDataset(dataset);
-        this->mCore.notify();
     }
 
     void SyncData::sendSchemas(std::shared_ptr<Connection> const& conn) {
@@ -62,8 +91,10 @@ namespace LOICollection::data::sync::service_detail {
         for (auto dataset : this->mCore.runtime.datasets()) {
             if (!dataset)
                 continue;
-            for (auto const& [name, schema] : this->mCore.runtime.tableList(dataset->name))
+            for (auto const& [name, schema] : this->mCore.runtime.tableList(dataset->name)) {
+                (void)name;
                 message.schemas.push_back(schema);
+            }
         }
         if (!message.schemas.empty())
             this->mLink->sendMessage(conn, MessageType::SchemaList, message);
@@ -73,7 +104,8 @@ namespace LOICollection::data::sync::service_detail {
         SyncMessage message;
         message.dataset = dataset.name;
         message.nodeId = this->mCore.config.nodeId;
-        this->mControl->stamp(message);
+        if (this->mControl)
+            this->mControl->stamp(message);
 
         auto src = this->mCore.sourceFor(dataset);
         if (!src)
@@ -101,6 +133,8 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncData::sendAllVectors(std::shared_ptr<Connection> const& conn) {
+        if (!this->mLink || !conn)
+            return;
         for (auto dataset : this->mCore.runtime.datasets())
             if (dataset)
                 this->sendVectors(conn, *dataset);
@@ -110,7 +144,8 @@ namespace LOICollection::data::sync::service_detail {
         SyncMessage message;
         message.dataset = dataset.name;
         message.nodeId = this->mCore.config.nodeId;
-        this->mControl->stamp(message);
+        if (this->mControl)
+            this->mControl->stamp(message);
         auto src = this->mCore.sourceFor(dataset);
         if (!src)
             return;
@@ -121,6 +156,7 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncData::handleSchemaList(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        (void)conn;
         for (auto const& schema : message.schemas) {
             if (schema.dataset.empty() || schema.name.empty())
                 continue;
@@ -158,6 +194,10 @@ namespace LOICollection::data::sync::service_detail {
     void SyncData::handleVectors(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.dataset.empty() || !this->mCore.config.hasDataset(message.dataset))
             return;
+        auto dataset = this->mCore.runtime.dataset(message.dataset);
+        if (!dataset)
+            return;
+        std::vector<VectorExtent> extentsCopy;
         {
             std::lock_guard lock(conn->dataMutex);
             auto& applied = conn->peerApplied[message.dataset];
@@ -176,8 +216,56 @@ namespace LOICollection::data::sync::service_detail {
                 if (it != sent.end() && it->second <= seq)
                     sent.erase(it);
             }
+            extentsCopy = extents;
         }
-        this->markDirtyConnection(conn->nodeId);
+        this->requestMissing(conn, *dataset, extentsCopy, steadyMs());
+    }
+
+    void SyncData::requestMissing(
+        std::shared_ptr<Connection> const& conn, DatasetState& dataset,
+        std::vector<VectorExtent> const& extents, std::int64_t now
+    ) {
+        if (!this->mLink)
+            return;
+        auto src = this->mCore.sourceFor(dataset);
+        if (!src)
+            return;
+        auto appliedList = src->listApplied(dataset);
+        if (!appliedList.has_value())
+            return;
+        std::unordered_map<OriginId, Seq> ours;
+        for (auto const& [origin, seq] : *appliedList)
+            ours[origin] = seq;
+        for (auto const& extent : extents) {
+            auto origin = extent.origin;
+            if (origin == 0 || origin == this->mCore.config.nodeId)
+                continue;
+            if (!extent.hasData)
+                continue;
+            Seq have = ours.contains(origin) ? ours[origin] : 0;
+            if (extent.floorSeq > 0 && have < extent.floorSeq) {
+                this->requestSnapshotManifest(dataset.name, origin, now);
+                continue;
+            }
+            Seq minSeq = extent.minSeq == 0 ? 1 : extent.minSeq;
+            if (have + 1 < minSeq) {
+                this->requestSnapshotManifest(dataset.name, origin, now);
+                continue;
+            }
+            Seq from = std::max(have + 1, minSeq);
+            if (extent.maxSeq > have && from <= extent.maxSeq) {
+                Seq to = std::min<Seq>(extent.maxSeq, from + kMaxBatchLeaves - 1);
+                SyncMessage request;
+                request.dataset = dataset.name;
+                request.nodeId = this->mCore.config.nodeId;
+                request.origin = origin;
+                request.fromSeq = from;
+                request.toSeq = to;
+                if (this->mControl)
+                    this->mControl->stamp(request);
+                this->mLink->sendMessage(conn, MessageType::RequestRange, request);
+            }
+        }
     }
 
     void SyncData::handleAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
@@ -196,154 +284,157 @@ namespace LOICollection::data::sync::service_detail {
                     sent.erase(it);
             }
         }
-        this->markDirtyConnection(conn->nodeId);
     }
 
     void SyncData::handleChangeBatch(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        (void)conn;
         auto dataset = this->mCore.runtime.dataset(message.dataset);
         if (!dataset)
             return;
-        {
-            std::lock_guard lock(conn->dataMutex);
-            if (conn->blockedDatasets.contains(message.dataset))
-                return;
+        std::vector<ChangeSet> accepted;
+        auto nowMs = HlcClock::nowMilliseconds();
+        for (auto const& changeSet : message.changeSets) {
+            if (changeSet.origin == 0 || changeSet.seq == 0
+                || changeSet.origin == this->mCore.config.nodeId
+                || !this->mCore.config.findNode(changeSet.origin))
+                continue;
+            auto publicKey = this->mCore.publicKeyFor(changeSet.origin);
+            if (!publicKey.has_value())
+                continue;
+            if (!verifyChangeSetSignature(dataset->name, changeSet, *publicKey)) {
+                this->mCore.runtime.recordVerifyFailure();
+                continue;
+            }
+            if (this->mCore.wallAhead(changeSet.hlc.wall, nowMs)
+                || !this->mCore.validChangeSetRows(changeSet, nowMs))
+                continue;
+            accepted.push_back(changeSet);
         }
-
-        for (auto const& changeSet : message.changeSets)
-            this->ingestChangeSet(conn, *dataset, changeSet);
-        this->sendAck(conn, *dataset);
+        if (!accepted.empty())
+            this->ingestChangeSets(*dataset, 0, accepted);
     }
 
-    void SyncData::ingestChangeSet(
-        std::shared_ptr<Connection> const& conn, DatasetState& dataset, ChangeSet const& changeSet
-    ) {
-        if (changeSet.origin == 0 || changeSet.seq == 0)
-            return;
-        if (changeSet.origin == this->mCore.config.nodeId)
-            return;
-        if (!this->mCore.config.findNode(changeSet.origin)) {
-            this->mCore.warnThrottled(
-                "origin:" + std::to_string(changeSet.origin),
-                "DatabaseSync rejected changeset from unauthorized origin "
-                + std::to_string(changeSet.origin)
-            );
-            return;
+    void SyncData::cacheBatch(std::string const& dataset, BatchRecord const& record, std::int64_t now) {
+        std::lock_guard lock(this->mCacheMutex);
+        auto& queue = this->mBatchCache[cacheKey(dataset, record.header.origin)];
+        for (auto const& entry : queue)
+            if (entry.record.header.root == record.header.root)
+                return;
+        queue.push_back(BatchCacheEntry{ record, now });
+        this->mBatchCacheEntries += 1;
+        while (queue.size() > kBatchCachePerKey) {
+            queue.pop_front();
+            if (this->mBatchCacheEntries > 0)
+                this->mBatchCacheEntries -= 1;
         }
-        auto publicKey = this->mCore.publicKeyFor(changeSet.origin);
-        if (!publicKey.has_value()) {
-            this->mCore.warnThrottled(
-                "origin-key:" + std::to_string(changeSet.origin),
-                "DatabaseSync dropped changeset without pinned key for origin "
-                + std::to_string(changeSet.origin)
-            );
-            return;
+        while (this->mBatchCacheEntries > kBatchCacheLimit) {
+            bool removed = false;
+            for (auto it = this->mBatchCache.begin(); it != this->mBatchCache.end();) {
+                if (it->second.empty()) {
+                    it = this->mBatchCache.erase(it);
+                    continue;
+                }
+                it->second.pop_front();
+                this->mBatchCacheEntries -= 1;
+                removed = true;
+                break;
+            }
+            if (!removed)
+                break;
         }
-        if (!verifyChangeSetSignature(dataset.name, changeSet, *publicKey)) {
-            this->mCore.runtime.recordVerifyFailure();
-            this->mCore.warnThrottled(
-                "origin-sig:" + std::to_string(conn->nodeId) + ":" + std::to_string(changeSet.origin),
-                "DatabaseSync rejected changeset with invalid signature from node "
-                + std::to_string(conn->nodeId) + " claiming origin "
-                + std::to_string(changeSet.origin)
-            );
-            return;
-        }
-        auto nowMs = HlcClock::nowMilliseconds();
-        if (this->mCore.wallAhead(changeSet.hlc.wall, nowMs)
-            || !this->mCore.validChangeSetRows(changeSet, nowMs)) {
-            this->mCore.warnThrottled(
-                "origin-hlc:" + std::to_string(changeSet.origin),
-                "DatabaseSync rejected changeset with invalid ownership or future HLC from origin "
-                + std::to_string(changeSet.origin)
-            );
-            return;
-        }
-        this->mCore.runtime.recordApplyLagMs(
-            nowMs > changeSet.hlc.wall ? nowMs - changeSet.hlc.wall : 0
-        );
+    }
 
+    void SyncData::ingestChangeSets(
+        DatasetState& dataset, NodeId ingress, std::vector<ChangeSet> const& changes
+    ) {
         auto src = this->mCore.sourceFor(dataset);
         if (!src)
             return;
-
-        bool appliedNow = false;
-        std::optional<SyncMessage> request;
+        bool appliedAny = false;
+        struct Gap {
+            OriginId origin = 0;
+            Seq from = 0;
+            Seq to = 0;
+        };
+        std::vector<Gap> gaps;
         {
-            std::lock_guard applyLock(this->mApplyMutex);
-            auto applied = src->readApplied(dataset, changeSet.origin);
-            if (!applied.has_value())
-                return;
-            Seq current = applied.value();
-            if (changeSet.seq <= current)
-                return;
-
-            if (changeSet.seq == current + 1) {
-                auto result = src->applyBatch(dataset, changeSet, true, true);
-                if (!result.has_value()) {
-                    this->mCore.runtime.logWarn(
-                        "DatabaseSync apply failed for " + dataset.name + " origin "
-                        + std::to_string(changeSet.origin) + " seq " + std::to_string(changeSet.seq)
-                        + ": " + result.error().message()
-                    );
-                    return;
+            std::lock_guard lock(this->stripeFor(dataset.name));
+            std::map<OriginId, std::vector<ChangeSet const*>> byOrigin;
+            for (auto const& changeSet : changes)
+                if (changeSet.origin != 0 && changeSet.seq != 0
+                    && changeSet.origin != this->mCore.config.nodeId)
+                    byOrigin[changeSet.origin].push_back(&changeSet);
+            for (auto& [origin, list] : byOrigin) {
+                auto appliedValue = src->readApplied(dataset, origin);
+                if (!appliedValue.has_value())
+                    continue;
+                Seq applied = appliedValue.value();
+                auto& pending = this->mPending[dataset.name][origin];
+                std::vector<ChangeSet> ready;
+                Seq highest = applied;
+                for (auto const* changeSet : list) {
+                    highest = std::max(highest, changeSet->seq);
+                    if (changeSet->seq <= applied)
+                        continue;
+                    if (changeSet->seq == applied + 1) {
+                        ready.push_back(*changeSet);
+                        applied = changeSet->seq;
+                    } else {
+                        pending.insert_or_assign(changeSet->seq, *changeSet);
+                    }
                 }
-                this->drainPending(dataset, changeSet.origin, changeSet.seq);
-                appliedNow = true;
-            } else {
-                auto& pending = this->mPending[dataset.name][changeSet.origin];
-                pending.insert_or_assign(changeSet.seq, changeSet);
+                while (true) {
+                    auto next = pending.find(applied + 1);
+                    if (next == pending.end())
+                        break;
+                    ready.push_back(std::move(next->second));
+                    pending.erase(next);
+                    applied = ready.back().seq;
+                }
                 while (pending.size() > kMaxPendingPerOrigin)
                     pending.erase(std::prev(pending.end()));
-
-                SyncMessage pendingRequest;
-                pendingRequest.dataset = dataset.name;
-                pendingRequest.origin = changeSet.origin;
-                pendingRequest.fromSeq = current + 1;
-                pendingRequest.toSeq = changeSet.seq - 1;
-                pendingRequest.nodeId = this->mCore.config.nodeId;
-                request = std::move(pendingRequest);
+                if (!ready.empty()) {
+                    auto appliedResult = src->applyBatchMany(dataset, ready, true, true);
+                    if (!appliedResult.has_value()) {
+                        this->mCore.warnThrottled(
+                            "apply:" + dataset.name + ":" + std::to_string(origin),
+                            "DatabaseSync apply batch failed for " + dataset.name + " origin "
+                            + std::to_string(origin) + ": " + appliedResult.error().message()
+                        );
+                        continue;
+                    }
+                    appliedAny = true;
+                    if (!pending.contains(applied + 1) && applied < highest)
+                        gaps.push_back(Gap{ origin, applied + 1, std::min<Seq>(highest, applied + kMaxBatchLeaves) });
+                } else if (pending.contains(applied + 1)) {
+                    continue;
+                } else if (applied < highest) {
+                    gaps.push_back(Gap{ origin, applied + 1, std::min<Seq>(highest, applied + kMaxBatchLeaves) });
+                }
+                if (pending.empty())
+                    this->mPending[dataset.name].erase(origin);
             }
         }
-        if (appliedNow) {
+        if (appliedAny)
             this->markDirtyDataset(dataset.name);
-            this->mCore.notify();
+        if (!this->mLink)
+            return;
+        for (auto const& gap : gaps) {
+            SyncMessage request;
+            request.dataset = dataset.name;
+            request.nodeId = this->mCore.config.nodeId;
+            request.origin = gap.origin;
+            request.fromSeq = gap.from;
+            request.toSeq = gap.to;
+            if (this->mControl)
+                this->mControl->stamp(request);
+            if (ingress != 0) {
+                if (auto conn = this->mLink->connectionFor(ingress))
+                    this->mLink->sendMessage(conn, MessageType::RequestRange, request);
+            } else {
+                this->mLink->sendRouted(gap.origin, MessageType::RequestRange, request);
+            }
         }
-        if (request.has_value()) {
-            this->mControl->stamp(*request);
-            this->mLink->sendMessage(conn, MessageType::RequestRange, *request);
-        }
-    }
-
-    bool SyncData::drainPending(DatasetState& dataset, OriginId origin, Seq fromSeq) {
-        auto datasetIt = this->mPending.find(dataset.name);
-        if (datasetIt == this->mPending.end())
-            return false;
-        auto originIt = datasetIt->second.find(origin);
-        if (originIt == datasetIt->second.end())
-            return false;
-
-        auto src = this->mCore.sourceFor(dataset);
-        if (!src)
-            return false;
-        auto applied = src->readApplied(dataset, origin);
-        if (!applied.has_value())
-            return false;
-        Seq current = std::max(applied.value(), fromSeq);
-        auto& map = originIt->second;
-        bool appliedAny = false;
-        while (true) {
-            auto next = map.find(current + 1);
-            if (next == map.end())
-                break;
-            ChangeSet ready = std::move(next->second);
-            map.erase(next);
-            auto result = src->applyBatch(dataset, ready, true, true);
-            if (!result.has_value())
-                break;
-            current = ready.seq;
-            appliedAny = true;
-        }
-        return appliedAny;
     }
 
     void SyncData::handleRequestRange(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
@@ -352,807 +443,989 @@ namespace LOICollection::data::sync::service_detail {
         auto dataset = this->mCore.runtime.dataset(message.dataset);
         if (!dataset)
             return;
-
+        if (!this->mCore.config.findNode(message.origin)
+            && message.origin != this->mCore.config.nodeId)
+            return;
         Seq from = message.fromSeq;
         Seq to = message.toSeq >= from ? message.toSeq : from;
+        if (to - from > kMaxBatchLeaves * 8)
+            to = from + kMaxBatchLeaves * 8;
         auto src = this->mCore.sourceFor(*dataset);
         if (!src)
             return;
-        Seq floorSeq = 0;
-        auto extents = src->journalExtents(*dataset);
-        if (extents.has_value()) {
-            for (auto const& extent : extents.value())
-                if (extent.origin == message.origin) {
-                    floorSeq = extent.floorSeq;
-                    break;
-                }
-        }
-        if (floorSeq > 0 && from <= floorSeq) {
-            SyncMessage gap;
-            gap.dataset = dataset->name;
-            gap.nodeId = this->mCore.config.nodeId;
-            gap.origin = message.origin;
-            gap.text = "requested range is below compaction floor";
-            this->mControl->stamp(gap);
-            this->mLink->sendMessage(conn, MessageType::Error, gap);
-            this->sendVectors(conn, *dataset);
-            return;
-        }
-        auto changes = src->readJournal(*dataset, message.origin, from, to, 128);
-        if (!changes.has_value()) {
-            this->mCore.runtime.logWarn("DatabaseSync read journal failed: " + changes.error().message());
-            return;
-        }
-        if (changes->empty()) {
-            this->sendVectors(conn, *dataset);
-            return;
-        }
+        std::vector<BatchEnvelope> envelopes;
 
-        SyncMessage batch;
-        batch.dataset = dataset->name;
-        batch.nodeId = this->mCore.config.nodeId;
-        this->mControl->stamp(batch);
-        batch.changeSets = std::move(*changes);
-        this->mLink->sendMessage(conn, MessageType::ChangeBatch, std::move(batch));
-    }
-
-    std::uint64_t SyncData::newSnapshotToken() const {
-        auto nonce = SyncCrypto::randomNonce();
-        std::uint64_t token = 0;
-        std::memcpy(&token, nonce.data(), sizeof(token));
-        return token == 0 ? 1 : token;
-    }
-
-    void SyncData::handleSnapshotRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-        auto dataset = this->mCore.runtime.dataset(message.dataset);
-        if (!dataset) {
-            SyncMessage error;
-            error.dataset = message.dataset;
-            error.nodeId = this->mCore.config.nodeId;
-            error.text = "dataset not mounted";
-            this->mLink->sendMessage(conn, MessageType::Error, error);
-            return;
-        }
-
-        {
-            std::lock_guard lock(conn->dataMutex);
-            auto now = steadyMs();
-            auto it = conn->lastSnapshotServe.find(message.dataset);
-            if (it != conn->lastSnapshotServe.end() && now - it->second < 2000) {
-                this->mCore.runtime.recordRateLimited();
-                this->mCore.runtime.logWarn(
-                    "DatabaseSync throttled snapshot request from node " + std::to_string(conn->nodeId)
-                );
+        if (message.origin == this->mCore.config.nodeId) {
+            auto changes = src->readJournal(*dataset, message.origin, from, to, kMaxBatchLeaves);
+            if (!changes.has_value() || changes->empty())
                 return;
-            }
-            conn->lastSnapshotServe[message.dataset] = now;
-        }
-
-        if (message.origin != this->mCore.config.nodeId) {
-            SyncMessage error;
-            error.dataset = message.dataset;
-            error.nodeId = this->mCore.config.nodeId;
-            error.text = "snapshot origin mismatch";
-            this->mLink->sendMessage(conn, MessageType::Error, error);
-            return;
-        }
-
-        auto src = this->mCore.sourceFor(*dataset);
-        if (!src)
-            return;
-
-        std::vector<std::pair<OriginId, Seq>> appliedAtStart;
-        std::vector<ChangeSet> proofs;
-        Seq appliedSelf = 0;
-        auto appliedSnapshot = src->listApplied(*dataset);
-        if (appliedSnapshot.has_value()) {
-            for (auto const& [origin, seq] : appliedSnapshot.value())
-                if (origin == this->mCore.config.nodeId && seq > appliedSelf)
-                    appliedSelf = seq;
-        }
-
-        std::optional<CompactionFloor> ownFloor;
-        auto extents = src->journalExtents(*dataset);
-        if (extents.has_value()) {
-            for (auto const& extent : extents.value()) {
-                if (extent.origin != this->mCore.config.nodeId || extent.floorSeq == 0)
-                    continue;
-                ownFloor = CompactionFloor{ extent.origin, extent.floorSeq, extent.floorHlc };
-                break;
-            }
-        }
-        if (ownFloor.has_value()) {
-            Seq watermark = std::max(appliedSelf, ownFloor->seq);
-            appliedAtStart.emplace_back(this->mCore.config.nodeId, watermark);
-            ChangeSet proof;
-            proof.origin = this->mCore.config.nodeId;
-            proof.seq = ownFloor->seq;
-            proof.hlc = ownFloor->hlc;
-            signChangeSet(dataset->name, proof, this->mCore.identity);
-            proofs.push_back(std::move(proof));
-        }
-
-        auto token = this->newSnapshotToken();
-        SyncMessage begin;
-        begin.dataset = dataset->name;
-        begin.nodeId = this->mCore.config.nodeId;
-        begin.origin = this->mCore.config.nodeId;
-        begin.valueA = token;
-        begin.hlc = this->mCore.runtime.nextHlc(dataset->name);
-        this->mControl->stamp(begin);
-        this->mLink->sendMessage(conn, MessageType::SnapshotBegin, begin);
-        this->mCore.runtime.logInfo(
-            "DatabaseSync sending snapshot for dataset '" + dataset->name
-            + "' to node " + std::to_string(conn->nodeId)
-        );
-
-        std::string afterKey;
-        for (;;) {
-            auto page = src->snapshotPage(
-                *dataset, this->mCore.config.nodeId, afterKey, kSnapshotPageSize
-            );
-            if (!page.has_value()) {
-                this->mCore.runtime.logWarn(
-                    "DatabaseSync snapshot for '" + dataset->name + "' failed: "
-                    + page.error().message()
-                );
+            auto record = buildBatch(dataset->name, message.origin, *changes, this->mCore.identity);
+            if (!record.has_value())
                 return;
-            }
-            auto& rows = page.value().rows;
-            if (rows.empty())
-                break;
-            std::size_t offset = 0;
-            while (offset < rows.size()) {
-                ChangeSet chunk;
-                chunk.origin = this->mCore.config.nodeId;
-                chunk.seq = 0;
-                chunk.hlc = this->mCore.runtime.nextHlc(dataset->name);
-                std::size_t bytes = 0;
-                while (offset < rows.size()
-                       && chunk.rows.size() < kSnapshotRowsPerChunk
-                       && bytes < kSnapshotChunkBytes) {
-                    bytes += approximateRowBytes(rows[offset]);
-                    chunk.rows.push_back(std::move(rows[offset]));
-                    ++offset;
-                }
-                this->mCore.runtime.recordSnapshotRowsSent(chunk.rows.size());
-                signChangeSet(dataset->name, chunk, this->mCore.identity);
-
-                SyncMessage chunkMessage;
-                chunkMessage.dataset = dataset->name;
-                chunkMessage.nodeId = this->mCore.config.nodeId;
-                chunkMessage.origin = this->mCore.config.nodeId;
-                chunkMessage.valueA = token;
-                this->mControl->stamp(chunkMessage);
-                chunkMessage.changeSets.push_back(std::move(chunk));
-                this->mLink->sendMessage(conn, MessageType::SnapshotChunk, std::move(chunkMessage));
-            }
-            if (rows.size() < kSnapshotPageSize)
-                break;
-            if (page.value().nextKey.empty())
-                break;
-            afterKey = page.value().nextKey;
-        }
-
-        SyncMessage end;
-        end.dataset = dataset->name;
-        end.nodeId = this->mCore.config.nodeId;
-        end.origin = this->mCore.config.nodeId;
-        end.valueA = token;
-        this->mControl->stamp(end);
-        end.applied = std::move(appliedAtStart);
-        end.changeSets = std::move(proofs);
-        this->mLink->sendMessage(conn, MessageType::SnapshotEnd, std::move(end));
-    }
-
-    void SyncData::handleSnapshotBegin(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-        if (message.dataset.empty() || message.valueA == 0 || message.origin != conn->nodeId)
-            return;
-        bool rejected = false;
-        {
-            std::lock_guard lock(conn->dataMutex);
-            auto it = conn->snapshots.find(message.dataset);
-            if (it == conn->snapshots.end() || !it->second.awaitingBegin
-                || it->second.origin != message.origin) {
-                rejected = true;
-            } else {
-                it->second.token = message.valueA;
-                it->second.awaitingBegin = false;
-                it->second.receiving = true;
-                it->second.updatedAt = steadyMs();
-            }
-        }
-        if (rejected)
-            this->mCore.warnThrottled(
-                "snap-begin:" + std::to_string(conn->nodeId),
-                "DatabaseSync rejected unsolicited snapshot begin from node "
-                + std::to_string(conn->nodeId)
-            );
-    }
-
-    bool SyncData::validSnapshotChunk(
-        std::shared_ptr<Connection> const& conn, SyncMessage const& message, std::int64_t nowMs
-    ) const {
-        if (message.changeSets.empty())
-            return false;
-        for (auto const& changeSet : message.changeSets) {
-            if (changeSet.origin != conn->nodeId || changeSet.seq != 0)
-                return false;
-            if (!this->mCore.hlcWithinWindow(changeSet.hlc, nowMs))
-                return false;
-            if (!this->mCore.validChangeSetRows(changeSet, nowMs))
-                return false;
-            for (auto const& row : changeSet.rows) {
-                if (row.origin != conn->nodeId)
-                    return false;
-                if (row.kind == ChangeKind::Upsert
-                    && (row.cells.empty() || row.versions.size() != row.cells.size()))
-                    return false;
-            }
-        }
-        return true;
-    }
-
-    void SyncData::handleSnapshotChunk(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-        if (message.dataset.empty())
-            return;
-        auto dataset = this->mCore.runtime.dataset(message.dataset);
-        if (!dataset)
-            return;
-
-        bool rejected = false;
-        {
-            std::lock_guard lock(conn->dataMutex);
-            auto it = conn->snapshots.find(message.dataset);
-            if (it == conn->snapshots.end() || !it->second.receiving
-                || it->second.token == 0 || it->second.token != message.valueA
-                || it->second.origin != conn->nodeId || message.origin != conn->nodeId) {
-                rejected = true;
-            } else {
-                it->second.updatedAt = steadyMs();
-            }
-        }
-        if (rejected) {
-            this->mCore.warnThrottled(
-                "snap-chunk:" + std::to_string(conn->nodeId),
-                "DatabaseSync rejected snapshot chunk without active session from node "
-                + std::to_string(conn->nodeId)
-            );
-            return;
-        }
-        if (!this->validSnapshotChunk(conn, message, HlcClock::nowMilliseconds())) {
-            this->mCore.warnThrottled(
-                "snap-chunk-data:" + std::to_string(conn->nodeId),
-                "DatabaseSync rejected snapshot chunk with invalid origin or version from node "
-                + std::to_string(conn->nodeId)
-            );
-            return;
-        }
-        auto publicKey = this->mCore.publicKeyFor(conn->nodeId);
-        if (!publicKey.has_value()) {
-            this->mCore.warnThrottled(
-                "snap-chunk-key:" + std::to_string(conn->nodeId),
-                "DatabaseSync rejected snapshot chunk without pinned key for node "
-                + std::to_string(conn->nodeId)
-            );
-            return;
-        }
-        for (auto const& changeSet : message.changeSets) {
-            if (!verifyChangeSetSignature(dataset->name, changeSet, *publicKey)) {
-                this->mCore.runtime.recordVerifyFailure();
-                this->mCore.warnThrottled(
-                    "snap-chunk-sign:" + std::to_string(conn->nodeId),
-                    "DatabaseSync rejected snapshot chunk with invalid signature from node "
-                    + std::to_string(conn->nodeId)
-                );
+            auto envelope = makeFullEnvelope(*record, *changes);
+            if (!envelope.has_value())
                 return;
-            }
-        }
-        std::uint64_t receivedRows = 0;
-        for (auto const& changeSet : message.changeSets)
-            receivedRows += changeSet.rows.size();
-
-        auto src = this->mCore.sourceFor(*dataset);
-        if (!src)
-            return;
-        std::lock_guard applyLock(this->mApplyMutex);
-        for (auto const& changeSet : message.changeSets) {
-            auto result = src->applyBatch(*dataset, changeSet, false, false);
-            if (!result.has_value())
-                this->mCore.warnThrottled(
-                    "snap-apply:" + std::to_string(conn->nodeId),
-                    "DatabaseSync snapshot chunk apply failed for " + dataset->name + ": "
-                    + result.error().message()
-                );
-        }
-        this->mCore.runtime.recordSnapshotRowsReceived(receivedRows);
-    }
-
-    void SyncData::handleSnapshotEnd(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-        if (message.dataset.empty())
-            return;
-        auto dataset = this->mCore.runtime.dataset(message.dataset);
-        if (!dataset)
-            return;
-
-        bool rejected = false;
-        {
-            std::lock_guard lock(conn->dataMutex);
-            auto it = conn->snapshots.find(message.dataset);
-            if (it == conn->snapshots.end() || !it->second.receiving
-                || it->second.token == 0 || it->second.token != message.valueA
-                || it->second.origin != conn->nodeId || message.origin != conn->nodeId) {
-                rejected = true;
-            } else {
-                it->second.receiving = false;
-                it->second.updatedAt = steadyMs();
-            }
-        }
-        if (rejected) {
-            this->mCore.warnThrottled(
-                "snap-end:" + std::to_string(conn->nodeId),
-                "DatabaseSync rejected snapshot end without active session from node "
-                + std::to_string(conn->nodeId)
-            );
-            return;
-        }
-
-        std::map<OriginId, Seq> wanted;
-        for (auto const& [origin, seq] : message.applied) {
-            if (origin == 0 || origin != conn->nodeId || seq == 0)
-                continue;
-            if (!this->mCore.isAllowedNode(origin))
-                continue;
-            auto it = wanted.find(origin);
-            if (it == wanted.end() || it->second < seq)
-                wanted[origin] = seq;
-        }
-        std::map<OriginId, ChangeSet> proofs;
-        auto nowMs = HlcClock::nowMilliseconds();
-        for (auto const& candidate : message.changeSets) {
-            if (candidate.origin != conn->nodeId)
-                continue;
-            auto wantedIt = wanted.find(candidate.origin);
-            if (wantedIt == wanted.end() || candidate.seq == 0 || candidate.seq > wantedIt->second)
-                continue;
-            if (this->mCore.wallAhead(candidate.hlc.wall, nowMs)
-                || !this->mCore.validChangeSetRows(candidate, nowMs))
-                continue;
-            auto publicKey = this->mCore.publicKeyFor(candidate.origin);
-            if (!publicKey.has_value() || !verifyChangeSetSignature(dataset->name, candidate, *publicKey)) {
-                if (publicKey.has_value())
-                    this->mCore.runtime.recordVerifyFailure();
-                continue;
-            }
-            auto existing = proofs.find(candidate.origin);
-            if (existing == proofs.end() || existing->second.seq < candidate.seq)
-                proofs[candidate.origin] = candidate;
-        }
-        if (proofs.size() < wanted.size()) {
-            this->mCore.warnThrottled(
-                "snap-end-proof:" + std::to_string(conn->nodeId),
-                "DatabaseSync ignored snapshot end watermark without origin proof from node "
-                + std::to_string(conn->nodeId)
-            );
-        }
-        auto src = this->mCore.sourceFor(*dataset);
-        if (!src)
-            return;
-
-        {
-            std::lock_guard applyLock(this->mApplyMutex);
-            std::vector<std::pair<OriginId, Seq>> accepted;
-            accepted.reserve(proofs.size());
-            for (auto const& [origin, proof] : proofs)
-                accepted.emplace_back(origin, proof.seq);
-            if (!accepted.empty()) {
-                ApplyGuard guard;
-                auto written = src->writeAppliedBatch(*dataset, accepted);
-                if (!written.has_value()) {
-                    this->mCore.warnThrottled(
-                        "snap-finalize:" + std::to_string(conn->nodeId),
-                        "DatabaseSync snapshot finalize failed: " + written.error().message()
-                    );
-                    return;
-                }
-            }
-
-            Seq proofWatermark = 0;
-            for (auto const& [origin, seq] : accepted)
-                if (origin == conn->nodeId && seq > proofWatermark)
-                    proofWatermark = seq;
-            if (proofWatermark > 0) {
-                auto pendingIt = this->mPending.find(dataset->name);
-                if (pendingIt != this->mPending.end()) {
-                    auto originIt = pendingIt->second.find(conn->nodeId);
-                    if (originIt != pendingIt->second.end()) {
-                        auto& pending = originIt->second;
-                        for (auto it = pending.begin(); it != pending.end();) {
-                            if (it->first <= proofWatermark)
-                                it = pending.erase(it);
-                            else
-                                ++it;
-                        }
-                        if (pending.empty())
-                            pendingIt->second.erase(originIt);
-                    }
-                }
-            }
-            bumpTypedTableRevision();
-        }
-
-        this->mCore.runtime.logInfo(
-            "DatabaseSync snapshot for dataset '" + dataset->name
-            + "' completed from node " + std::to_string(conn->nodeId)
-        );
-        this->markDirtyDataset(dataset->name);
-        this->sendVectors(conn, *dataset);
-    }
-
-    void SyncData::requestSnapshotFor(std::string const& datasetName, OriginId origin, std::int64_t now) {
-        auto target = this->mLink->connectionFor(origin);
-        if (!target || !target->alive || !target->ready)
-            return;
-        {
-            std::lock_guard lock(target->dataMutex);
-            auto& session = target->snapshots[datasetName];
-            if ((session.awaitingBegin || session.receiving)
-                && session.origin == origin && now - session.updatedAt < kSnapshotSessionMs)
-                return;
-            auto& last = target->lastSnapshotRequest[datasetName];
-            if (last != 0 && now - last < 5000)
-                return;
-            last = now;
-            session = Connection::SnapshotSession{};
-            session.origin = origin;
-            session.awaitingBegin = true;
-            session.updatedAt = now;
-        }
-
-        SyncMessage request;
-        request.dataset = datasetName;
-        request.nodeId = this->mCore.config.nodeId;
-        request.origin = origin;
-        this->mControl->stamp(request);
-        this->mLink->sendMessage(target, MessageType::SnapshotRequest, request);
-    }
-
-    void SyncData::pushDelta(
-        std::shared_ptr<Connection> const& conn, DatasetState& dataset,
-        std::vector<JournalExtent> const& extents
-    ) {
-        {
-            std::lock_guard lock(conn->dataMutex);
-            if (conn->blockedDatasets.contains(dataset.name))
-                return;
-        }
-
-        auto src = this->mCore.sourceFor(dataset);
-        if (!src)
-            return;
-
-        std::vector<std::tuple<OriginId, Seq, Seq>> ranges;
-        std::vector<OriginId> snapshotOrigins;
-        {
-            std::lock_guard lock(conn->dataMutex);
-            auto& applied = conn->peerApplied[dataset.name];
-            auto& sent = conn->sentMax[dataset.name];
-            for (auto const& extent : extents) {
-                if (extent.origin == conn->nodeId)
-                    continue;
-                Seq peer = 0;
-                if (auto it = applied.find(extent.origin); it != applied.end())
-                    peer = it->second;
-
-                if (extent.floorSeq > 0 && peer < extent.floorSeq) {
-                    if (std::find(snapshotOrigins.begin(), snapshotOrigins.end(), extent.origin)
-                        == snapshotOrigins.end())
-                        snapshotOrigins.push_back(extent.origin);
-                    continue;
-                }
-                if (extent.maxSeq == 0)
-                    continue;
-                Seq from = std::max(extent.minSeq == 0 ? Seq{ 1 } : extent.minSeq, peer + 1);
-                if (auto it = sent.find(extent.origin); it != sent.end() && it->second >= from)
-                    from = it->second + 1;
-                if (from > extent.maxSeq)
-                    continue;
-
-                Seq to = std::min<Seq>(extent.maxSeq, from + kChangeBatchRows - 1);
-                sent[extent.origin] = to;
-                ranges.emplace_back(extent.origin, from, to);
-            }
-        }
-        auto now = steadyMs();
-        for (OriginId origin : snapshotOrigins)
-            this->requestSnapshotFor(dataset.name, origin, now);
-
-        for (auto const& [origin, from, to] : ranges) {
-            auto changes = src->readJournal(dataset, origin, from, to, kChangeBatchRows);
-            if (!changes.has_value() || changes->empty()) {
-                std::lock_guard lock(conn->dataMutex);
-                auto& sent = conn->sentMax[dataset.name];
-                if (auto it = sent.find(origin); it != sent.end() && it->second >= from)
-                    it->second = from > 0 ? from - 1 : 0;
-                if (!changes.has_value())
-                    this->mCore.runtime.logWarn("DatabaseSync journal read failed: " + changes.error().message());
-                continue;
-            }
-
-            auto budget = this->mCore.config.transport.batchBytes;
-            if (budget > 0 && changes->size() > 1) {
-                std::size_t total = 0;
-                std::size_t keep = 0;
-                for (; keep < changes->size(); ++keep) {
-                    auto bytes = changeSetApproxBytes((*changes)[keep]);
-                    if (keep > 0 && total + bytes > static_cast<std::size_t>(budget))
-                        break;
-                    total += bytes;
-                }
-                if (keep < changes->size())
-                    changes->resize(keep);
-            }
-            if (changes->empty()) {
-                std::lock_guard lock(conn->dataMutex);
-                auto& sent = conn->sentMax[dataset.name];
-                if (auto it = sent.find(origin); it != sent.end() && it->second >= from)
-                    it->second = from > 0 ? from - 1 : 0;
-                continue;
-            }
-            Seq lastSeq = changes->back().seq;
+            envelopes.push_back(std::move(*envelope));
+        } else {
+            std::vector<BatchRecord> records;
             {
-                std::lock_guard lock(conn->dataMutex);
-                auto& sent = conn->sentMax[dataset.name];
-                if (auto it = sent.find(origin); it != sent.end() && it->second > lastSeq)
-                    it->second = lastSeq;
-            }
-
-            SyncMessage batch;
-            batch.dataset = dataset.name;
-            batch.nodeId = this->mCore.config.nodeId;
-            this->mControl->stamp(batch);
-            batch.changeSets = std::move(*changes);
-            this->mLink->sendMessage(conn, MessageType::ChangeBatch, std::move(batch));
-        }
-    }
-
-    void SyncData::checkSnapshotNeed(DatasetState& dataset, std::int64_t now) {
-        auto src = this->mCore.sourceFor(dataset);
-        if (!src)
-            return;
-
-        std::vector<std::tuple<OriginId, Seq, Seq, Seq>> peers;
-        for (auto const& conn : this->mLink->connectionSnapshot()) {
-            if (!conn || !conn->alive || !conn->ready)
-                continue;
-            std::lock_guard lock(conn->dataMutex);
-            auto it = conn->peerExtents.find(dataset.name);
-            if (it == conn->peerExtents.end())
-                continue;
-            for (auto const& extent : it->second) {
-                if (!extent.hasData || (extent.maxSeq == 0 && extent.floorSeq == 0))
-                    continue;
-                if (extent.origin == 0 || extent.origin == this->mCore.config.nodeId)
-                    continue;
-                if (!this->mCore.isAllowedNode(extent.origin))
-                    continue;
-                peers.emplace_back(extent.origin, extent.minSeq, extent.maxSeq, extent.floorSeq);
-            }
-        }
-        if (peers.empty())
-            return;
-
-        auto appliedList = src->listApplied(dataset);
-        if (!appliedList.has_value())
-            return;
-        std::unordered_map<OriginId, Seq> applied;
-        for (auto const& [origin, seq] : appliedList.value())
-            applied[origin] = seq;
-
-        std::vector<OriginId> missing;
-        for (auto const& [origin, minSeq, maxSeq, floorSeq] : peers) {
-            Seq ours = 0;
-            if (auto it = applied.find(origin); it != applied.end())
-                ours = it->second;
-            bool gap = false;
-            if (floorSeq > 0 && ours < floorSeq)
-                gap = true;
-            else if (maxSeq > ours && minSeq > ours + 1)
-                gap = true;
-            if (!gap)
-                continue;
-            if (std::find(missing.begin(), missing.end(), origin) == missing.end())
-                missing.push_back(origin);
-        }
-
-        for (OriginId origin : missing)
-            this->requestSnapshotFor(dataset.name, origin, now);
-    }
-
-    void SyncData::dataTick(std::int64_t now, bool periodic) {
-        NodeId parentId = 0;
-        NodeId backupId = 0;
-        std::unordered_set<NodeId> children;
-        this->mControl->neighborNodes(parentId, backupId, children);
-
-        std::unordered_set<NodeId> neighbors = children;
-        if (parentId != 0)
-            neighbors.insert(parentId);
-
-        auto conns = this->mLink->connectionSnapshot();
-        std::unordered_map<NodeId, std::shared_ptr<Connection>> byNode;
-        for (auto const& conn : conns)
-            if (conn && conn->alive && conn->ready)
-                byNode[conn->nodeId] = conn;
-
-        if (parentId != 0 && !byNode.contains(parentId) && backupId != 0)
-            neighbors.insert(backupId);
-
-        std::vector<std::shared_ptr<Connection>> targets;
-        for (NodeId id : neighbors) {
-            auto it = byNode.find(id);
-            if (it != byNode.end() && it->second && it->second->alive && it->second->ready)
-                targets.push_back(it->second);
-        }
-
-        std::unordered_set<NodeId> dirtyConns;
-        std::unordered_set<std::string> dirtySets;
-        {
-            std::lock_guard lock(this->mDirtyMutex);
-            dirtyConns.swap(this->mDirtyConnections);
-            dirtySets.swap(this->mDirtyDatasets);
-        }
-
-        std::unordered_set<std::string> processed;
-        auto keyOf = [](NodeId node, std::string const& dataset) {
-            return std::to_string(node) + "\x1f" + dataset;
-        };
-
-        auto loadExtents = [&](DatasetState& dataset) {
-            std::vector<JournalExtent> extents;
-            if (auto src = this->mCore.sourceFor(dataset)) {
-                auto loaded = src->journalExtents(dataset);
-                if (loaded.has_value())
-                    extents = std::move(*loaded);
-            }
-            return extents;
-        };
-
-        if (periodic) {
-            for (auto dataset : this->mCore.runtime.datasets()) {
-                if (!dataset)
-                    continue;
-                auto extents = loadExtents(*dataset);
-                for (auto const& conn : targets) {
-                    bool sendVector = false;
-                    {
-                        std::lock_guard lock(conn->dataMutex);
-                        auto& last = conn->lastVectorSent[dataset->name];
-                        if (now - last >= kVectorIntervalMs) {
-                            last = now;
-                            sendVector = true;
-                        }
-                    }
-                    if (sendVector)
-                        this->sendVectors(conn, *dataset);
-                    if (!extents.empty()) {
-                        processed.insert(keyOf(conn->nodeId, dataset->name));
-                        this->pushDelta(conn, *dataset, extents);
+                std::lock_guard lock(this->mCacheMutex);
+                auto it = this->mBatchCache.find(cacheKey(dataset->name, message.origin));
+                if (it != this->mBatchCache.end()) {
+                    for (auto const& entry : it->second) {
+                        if (entry.record.header.lastSeq < from || entry.record.header.firstSeq > to)
+                            continue;
+                        if (entry.record.leafHashes.size() != entry.record.header.leafCount)
+                            continue;
+                        records.push_back(entry.record);
                     }
                 }
-                this->checkSnapshotNeed(*dataset, now);
+            }
+            std::sort(records.begin(), records.end(), [](BatchRecord const& a, BatchRecord const& b) {
+                return a.header.firstSeq < b.header.firstSeq;
+            });
+            for (auto const& record : records) {
+                Seq batchFrom = std::max(from, record.header.firstSeq);
+                Seq batchTo = std::min(to, record.header.lastSeq);
+                auto changes = src->readJournal(
+                    *dataset, message.origin, record.header.firstSeq, record.header.lastSeq,
+                    record.header.leafCount
+                );
+                if (!changes.has_value() || changes->size() != record.header.leafCount)
+                    continue;
+                auto envelope = makePartialEnvelope(record, *changes, batchFrom, batchTo);
+                if (!envelope.has_value())
+                    continue;
+                envelopes.push_back(std::move(*envelope));
+            }
+            if (envelopes.empty()) {
+                this->sendVectors(conn, *dataset);
+                return;
             }
         }
+        auto pack = encodePack(envelopes);
+        if (!pack.has_value()) {
+            this->mCore.warnThrottled(
+                "range-pack:" + dataset->name,
+                "DatabaseSync range pack encode failed: " + pack.error().message()
+            );
+            return;
+        }
+        this->mLink->sendPackTo(conn, *pack);
+    }
 
-        for (auto const& name : dirtySets) {
-            auto dataset = this->mCore.runtime.dataset(name);
+    void SyncData::handlePack(std::shared_ptr<Connection> const& conn, std::string const& payload) {
+        auto decoded = decodePack(payload);
+        if (!decoded.has_value()) {
+            this->mCore.warnThrottled(
+                "pack-decode:" + std::to_string(conn->nodeId),
+                "DatabaseSync rejected undecodable pack from node " + std::to_string(conn->nodeId)
+            );
+            return;
+        }
+        auto nowMs = HlcClock::nowMilliseconds();
+        auto nowSteady = steadyMs();
+        bool anyAccepted = false;
+        struct Accepted {
+            DatasetState* dataset = nullptr;
+            std::vector<ChangeSet> changes;
+        };
+        std::vector<Accepted> accepted;
+        for (auto const& envelope : *decoded) {
+            auto const& header = envelope.header;
+            if (!this->mCore.config.hasDataset(header.dataset))
+                continue;
+            auto dataset = this->mCore.runtime.dataset(header.dataset);
             if (!dataset)
                 continue;
-            auto extents = loadExtents(*dataset);
-            if (extents.empty())
+            if (header.origin == 0 || header.origin == this->mCore.config.nodeId
+                || !this->mCore.config.findNode(header.origin)) {
+                this->mCore.runtime.recordVerifyFailure();
                 continue;
-            for (auto const& conn : targets) {
-                auto key = keyOf(conn->nodeId, name);
-                if (!processed.insert(key).second)
-                    continue;
-                this->pushDelta(conn, *dataset, extents);
             }
-        }
-
-        for (NodeId node : dirtyConns) {
-            auto it = byNode.find(node);
-            if (it == byNode.end())
+            auto publicKey = this->mCore.publicKeyFor(header.origin);
+            if (!publicKey.has_value()) {
+                this->mCore.warnThrottled(
+                    "pack-key:" + std::to_string(header.origin),
+                    "DatabaseSync dropped pack without pinned key for origin " + std::to_string(header.origin)
+                );
                 continue;
-            auto const& conn = it->second;
-            for (auto dataset : this->mCore.runtime.datasets()) {
-                if (!dataset)
-                    continue;
-                auto key = keyOf(node, dataset->name);
-                if (!processed.insert(key).second)
-                    continue;
-                auto extents = loadExtents(*dataset);
-                if (!extents.empty())
-                    this->pushDelta(conn, *dataset, extents);
+            }
+            auto verified = verifyBatchEnvelope(envelope, header.dataset, *publicKey, this->mCore.config.transport.packBytes);
+            if (!verified.has_value() || !verified.value()) {
+                this->mCore.runtime.recordVerifyFailure();
+                this->mCore.warnThrottled(
+                    "pack-verify:" + std::to_string(conn->nodeId) + ":" + std::to_string(header.origin),
+                    "DatabaseSync rejected batch from node " + std::to_string(conn->nodeId)
+                    + " claiming origin " + std::to_string(header.origin)
+                );
+                continue;
+            }
+            bool valid = true;
+            std::vector<ChangeSet> changes;
+            changes.reserve(envelope.leaves.size());
+            for (auto const& leaf : envelope.leaves) {
+                auto changeSet = decodeChangeSet(leaf.payload);
+                if (!changeSet.has_value()) {
+                    valid = false;
+                    break;
+                }
+                if (this->mCore.wallAhead(changeSet->hlc.wall, nowMs)
+                    || !this->mCore.validChangeSetRows(*changeSet, nowMs)) {
+                    valid = false;
+                    break;
+                }
+                if (!changeSet->rows.empty()) {
+                    auto lag = nowMs > changeSet->hlc.wall ? nowMs - changeSet->hlc.wall : 0;
+                    this->mCore.runtime.recordApplyLagMs(lag);
+                }
+                changes.push_back(std::move(*changeSet));
+            }
+            if (!valid) {
+                this->mCore.runtime.recordVerifyFailure();
+                this->mCore.warnThrottled(
+                    "pack-content:" + std::to_string(conn->nodeId) + ":" + std::to_string(header.origin),
+                    "DatabaseSync rejected batch content from node " + std::to_string(conn->nodeId)
+                );
+                continue;
+            }
+            if (!envelope.partial && changes.size() == header.leafCount) {
+                BatchRecord record;
+                record.header = header;
+                record.leafHashes.reserve(envelope.leaves.size());
+                for (auto const& leaf : envelope.leaves)
+                    record.leafHashes.push_back(batchLeafHash(leaf.payload));
+                this->cacheBatch(header.dataset, record, nowSteady);
+            }
+            anyAccepted = true;
+            accepted.push_back(Accepted{ dataset, std::move(changes) });
+        }
+        if (!anyAccepted)
+            return;
+        this->mLink->forwardPack(payload, conn->nodeId);
+        for (auto& item : accepted)
+            this->ingestChangeSets(*item.dataset, conn->nodeId, item.changes);
+    }
+
+    void SyncData::handleDigestSummary(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        if (message.dataset.empty() || message.digests.empty() || !conn)
+            return;
+        auto dataset = this->mCore.runtime.dataset(message.dataset);
+        if (!dataset)
+            return;
+        auto src = this->mCore.sourceFor(*dataset);
+        if (!src)
+            return;
+        auto now = steadyMs();
+        for (auto const& remote : message.digests) {
+            if (remote.origin == 0)
+                continue;
+            auto local = src->originDigest(*dataset, remote.origin);
+            if (!local.has_value())
+                continue;
+            if (local->count == remote.count && local->root == remote.root)
+                continue;
+            this->mCore.runtime.recordDigestMismatch();
+            this->mCore.warnThrottled(
+                "digest:" + dataset->name + ":" + std::to_string(remote.origin),
+                "DatabaseSync digest mismatch on " + dataset->name + " origin "
+                + std::to_string(remote.origin) + " with node " + std::to_string(conn->nodeId)
+            );
+            auto applied = src->readApplied(*dataset, remote.origin);
+            Seq localSeq = applied.has_value() ? applied.value() : 0;
+            if (localSeq < remote.seq && this->mLink) {
+                SyncMessage request;
+                request.dataset = dataset->name;
+                request.nodeId = this->mCore.config.nodeId;
+                request.origin = remote.origin;
+                request.fromSeq = localSeq + 1;
+                request.toSeq = std::min<Seq>(remote.seq, localSeq + kMaxBatchLeaves);
+                if (this->mControl)
+                    this->mControl->stamp(request);
+                this->mLink->sendRouted(remote.origin, MessageType::RequestRange, request);
+            } else {
+                this->requestSnapshotManifest(dataset->name, remote.origin, now);
             }
         }
     }
 
-    void SyncData::trimJournals(std::int64_t now) {
-        if (!this->mControl->isLeader())
+    void SyncData::pushDigests(std::int64_t now) {
+        if (!this->mLink)
             return;
-
-        auto wallNow = HlcClock::nowMilliseconds();
-        auto conns = this->mLink->connectionSnapshot();
-        std::unordered_map<NodeId, std::shared_ptr<Connection>> byNode;
-        for (auto const& conn : conns)
-            if (conn && conn->alive && conn->ready)
-                byNode[conn->nodeId] = conn;
-        this->mControl->recordOnlineConnections(conns, now);
-        auto lastOnline = this->mControl->lastOnlineSnapshot();
-        auto startedAt = this->mControl->startedAt();
-
-        std::int64_t graceMs = this->mCore.config.journal.offlineGraceMinutes > 0
-            ? static_cast<std::int64_t>(this->mCore.config.journal.offlineGraceMinutes) * 60000
-            : std::numeric_limits<std::int64_t>::max();
-        std::int64_t timeCutoffMs = wallNow
-            - static_cast<std::int64_t>(this->mCore.config.journal.retentionHours) * 3600000;
-
+        auto self = this->mCore.config.nodeId;
         for (auto dataset : this->mCore.runtime.datasets()) {
             if (!dataset)
                 continue;
+            auto src = this->mCore.sourceFor(*dataset);
+            if (!src)
+                continue;
+            auto applied = src->listApplied(*dataset);
+            if (!applied.has_value() || applied->empty())
+                continue;
+            SyncMessage message;
+            message.dataset = dataset->name;
+            message.nodeId = self;
+            for (auto const& [origin, seq] : applied.value()) {
+                (void)seq;
+                auto digest = src->originDigest(*dataset, origin);
+                if (digest.has_value())
+                    message.digests.push_back(*digest);
+            }
+            if (message.digests.empty())
+                continue;
+            if (this->mControl)
+                this->mControl->stamp(message);
+            for (auto const& conn : this->mLink->connectionSnapshot()) {
+                if (!conn || !conn->alive.load() || !conn->ready.load())
+                    continue;
+                this->mLink->sendMessage(conn, MessageType::DigestSummary, message);
+            }
+        }
+        (void)now;
+    }
 
+    void SyncData::tick(std::int64_t now) {
+        if (!this->mCore.running.load() || this->mCore.stopping.load())
+            return;
+        if (!this->mCore.workers)
+            return;
+        if (this->mTickBusy.exchange(true))
+            return;
+        this->mCore.postWorker([this, now]() -> void {
+            if (!this->mCore.stopping.load()) {
+                try {
+                    this->tickWorker(now);
+                } catch (...) {
+                }
+            }
+            this->mTickBusy.store(false);
+        });
+    }
+
+    void SyncData::tickWorker(std::int64_t now) {
+        if (!this->mProbed) {
+            this->mProbed = true;
+            this->mLastProbe = now;
+            for (auto dataset : this->mCore.runtime.datasets()) {
+                if (!dataset)
+                    continue;
+                {
+                    std::lock_guard lock(this->mStateMutex);
+                    this->mDirtySince.try_emplace(dataset->name, now);
+                }
+                this->markDirtyDataset(dataset->name);
+            }
+        }
+        this->sealLocalBatches(now);
+        this->flushOutgoingPacks(false);
+
+        for (auto const& conn : this->mLink->connectionSnapshot()) {
+            if (!conn || !conn->alive.load() || !conn->ready.load())
+                continue;
+            for (auto dataset : this->mCore.runtime.datasets()) {
+                if (!dataset)
+                    continue;
+                bool due = false;
+                {
+                    std::lock_guard lock(conn->dataMutex);
+                    auto& last = conn->lastVectorSent[dataset->name];
+                    if (now - last >= kVectorIntervalMs) {
+                        last = now;
+                        due = true;
+                    }
+                }
+                if (due)
+                    this->sendVectors(conn, *dataset);
+            }
+        }
+
+        {
+            std::lock_guard lock(this->mSnapshotMutex);
+            auto resumeWindow = static_cast<std::int64_t>(this->mCore.config.repair.snapshotResumeWindowMs);
+            for (auto it = this->mSnapshotIn.begin(); it != this->mSnapshotIn.end();) {
+                auto& inbound = it->second;
+                if (inbound.manifest.pageCount == 0) {
+                    if (now - inbound.updatedAt > 5000)
+                        it = this->mSnapshotIn.erase(it);
+                    else
+                        ++it;
+                    continue;
+                }
+                if (now - inbound.updatedAt > resumeWindow) {
+                    this->mCore.runtime.logWarn(
+                        "DatabaseSync snapshot staging expired for " + inbound.manifest.dataset
+                        + " origin " + std::to_string(inbound.manifest.origin)
+                    );
+                    it = this->mSnapshotIn.erase(it);
+                    continue;
+                }
+                if (inbound.pages.size() >= inbound.manifest.pageCount) {
+                    ++it;
+                    continue;
+                }
+                if (inbound.outstanding < 2 && this->mLink) {
+                    auto conn = this->mLink->connectionFor(inbound.provider);
+                    if (conn && conn->alive.load() && conn->ready.load()) {
+                        while (inbound.outstanding < 2 && inbound.requested < inbound.manifest.pageCount) {
+                            SyncMessage request;
+                            request.dataset = inbound.manifest.dataset;
+                            request.origin = inbound.manifest.origin;
+                            request.nodeId = this->mCore.config.nodeId;
+                            request.valueA = inbound.manifest.generation;
+                            request.valueB = inbound.requested;
+                            if (this->mControl)
+                                this->mControl->stamp(request);
+                            this->mLink->sendMessage(conn, MessageType::SnapshotPageRequest, request);
+                            inbound.requested += 1;
+                            inbound.outstanding += 1;
+                            inbound.updatedAt = now;
+                        }
+                    }
+                }
+                ++it;
+            }
+        }
+
+        if (now - this->mLastTrim >= kTrimIntervalMs) {
+            this->mLastTrim = now;
+            this->trimJournals(now);
+        }
+        if (now - this->mLastProbe >= 30000) {
+            this->mLastProbe = now;
+            if (this->mControl)
+                this->mControl->logClusterProbe();
+        }
+        auto digestInterval = static_cast<std::int64_t>(
+            this->mCore.config.repair.digestIntervalSeconds
+        ) * 1000;
+        if (digestInterval > 0 && now - this->mLastDigest >= digestInterval) {
+            this->mLastDigest = now;
+            this->pushDigests(now);
+        }
+    }
+
+    void SyncData::sealLocalBatches(std::int64_t now) {
+        std::vector<std::string> dirty;
+        {
+            std::lock_guard lock(this->mDirtyMutex);
+            dirty.assign(this->mDirtyDatasets.begin(), this->mDirtyDatasets.end());
+            this->mDirtyDatasets.clear();
+        }
+        if (dirty.empty())
+            return;
+        auto self = this->mCore.config.nodeId;
+        auto maxLeaves = std::max<std::size_t>(1, this->mCore.config.transport.maxBatchLeaves);
+        auto byteBudget = this->mCore.config.transport.batchBytes > 0
+            ? static_cast<std::size_t>(this->mCore.config.transport.batchBytes)
+            : std::numeric_limits<std::size_t>::max();
+        auto windowMs = static_cast<std::int64_t>(std::max(0, this->mCore.config.transport.batchWindowMs));
+        std::vector<std::string> keep;
+        for (auto const& name : dirty) {
+            auto dataset = this->mCore.runtime.dataset(name);
+            if (!dataset)
+                continue;
+            auto src = this->mCore.sourceFor(*dataset);
+            if (!src)
+                continue;
+            std::int64_t dirtySince = now;
+            {
+                std::lock_guard lock(this->mStateMutex);
+                auto it = this->mDirtySince.find(name);
+                if (it != this->mDirtySince.end())
+                    dirtySince = it->second;
+            }
+            auto extents = src->journalExtents(*dataset);
+            if (!extents.has_value())
+                continue;
+            Seq minSeq = 0;
+            Seq floorSeq = 0;
+            Seq maxSeq = 0;
+            bool found = false;
+            for (auto const& extent : *extents) {
+                if (extent.origin == self) {
+                    minSeq = extent.minSeq;
+                    floorSeq = extent.floorSeq;
+                    maxSeq = extent.maxSeq;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found || maxSeq == 0) {
+                std::lock_guard lock(this->mStateMutex);
+                this->mDirtySince.erase(name);
+                continue;
+            }
+            Seq sealed = 0;
+            {
+                std::lock_guard lock(this->mStateMutex);
+                auto it = this->mSealedSeq.find(name);
+                if (it != this->mSealedSeq.end())
+                    sealed = it->second;
+            }
+            Seq base = std::max(sealed, std::max(floorSeq, minSeq == 0 ? Seq{ 0 } : minSeq - 1));
+            if (base >= maxSeq) {
+                std::lock_guard lock(this->mStateMutex);
+                this->mSealedSeq[name] = base;
+                this->mDirtySince.erase(name);
+                continue;
+            }
+            bool full = maxSeq - base >= maxLeaves;
+            if (!full && now - dirtySince < windowMs) {
+                keep.push_back(name);
+                continue;
+            }
+            Seq from = base + 1;
+            int produced = 0;
+            while (from <= maxSeq && produced < 8) {
+                Seq to = std::min<Seq>(maxSeq, from + maxLeaves - 1);
+                auto read = src->readJournal(*dataset, self, from, to, maxLeaves);
+                if (!read.has_value() || read->empty())
+                    break;
+                std::vector<ChangeSet> batch;
+                std::size_t bytes = 0;
+                for (auto& changeSet : *read) {
+                    if (changeSet.origin != self)
+                        continue;
+                    auto encoded = encodeChangeSet(changeSet);
+                    std::size_t size = encoded.has_value() ? encoded->size() : changeSetApproxBytes(changeSet);
+                    if (!batch.empty() && bytes + size > byteBudget)
+                        break;
+                    bytes += size;
+                    batch.push_back(std::move(changeSet));
+                }
+                if (batch.empty())
+                    break;
+                auto record = buildBatch(dataset->name, self, batch, this->mCore.identity);
+                if (!record.has_value()) {
+                    this->mCore.warnThrottled(
+                        "seal-build:" + dataset->name,
+                        "DatabaseSync batch build failed for " + dataset->name + ": " + record.error().message()
+                    );
+                    break;
+                }
+                auto envelope = makeFullEnvelope(*record, batch);
+                if (!envelope.has_value()) {
+                    this->mCore.warnThrottled(
+                        "seal-envelope:" + dataset->name,
+                        "DatabaseSync batch envelope failed for " + dataset->name + ": " + envelope.error().message()
+                    );
+                    break;
+                }
+                this->cacheBatch(dataset->name, *record, now);
+                sealed = batch.back().seq;
+                from = sealed + 1;
+                produced += 1;
+                {
+                    std::lock_guard lock(this->mOutgoingMutex);
+                    if (this->mOutgoing.empty())
+                        this->mOutgoingSince = now;
+                    this->mOutgoingBytes += envelopeApproxBytes(*envelope);
+                    this->mOutgoing.push_back(std::move(*envelope));
+                }
+                {
+                    std::lock_guard lock(this->mStateMutex);
+                    this->mSealedSeq[name] = sealed;
+                }
+            }
+            if (from <= maxSeq) {
+                keep.push_back(name);
+            } else {
+                std::lock_guard lock(this->mStateMutex);
+                this->mDirtySince.erase(name);
+            }
+        }
+        if (!keep.empty()) {
+            std::lock_guard lock(this->mDirtyMutex);
+            for (auto const& name : keep)
+                this->mDirtyDatasets.insert(name);
+        }
+    }
+
+    void SyncData::flushOutgoingPacks(bool force) {
+        std::vector<BatchEnvelope> envelopes;
+        {
+            std::lock_guard lock(this->mOutgoingMutex);
+            if (this->mOutgoing.empty())
+                return;
+            auto packBytes = this->mCore.config.transport.packBytes;
+            auto windowMs = static_cast<std::int64_t>(std::max(0, this->mCore.config.transport.batchWindowMs));
+            auto elapsed = steadyMs() - this->mOutgoingSince;
+            if (!force && this->mOutgoingBytes < packBytes && elapsed < windowMs)
+                return;
+            envelopes.swap(this->mOutgoing);
+            this->mOutgoingBytes = 0;
+        }
+        auto packBytes = std::max<std::size_t>(4096, this->mCore.config.transport.packBytes);
+        std::vector<BatchEnvelope> chunk;
+        std::size_t chunkBytes = 0;
+        auto flushChunk = [&]() -> void {
+            if (chunk.empty() || !this->mLink)
+                return;
+            auto encoded = encodePack(chunk);
+            if (!encoded.has_value()) {
+                this->mCore.warnThrottled(
+                    "pack-encode:local",
+                    "DatabaseSync pack encode failed: " + encoded.error().message()
+                );
+            } else {
+                this->mLink->broadcastPack(*encoded);
+            }
+            chunk.clear();
+            chunkBytes = 0;
+        };
+        for (auto& envelope : envelopes) {
+            auto size = envelopeApproxBytes(envelope);
+            if (!chunk.empty() && (chunk.size() >= kMaxPackEnvelopes || chunkBytes + size > packBytes))
+                flushChunk();
+            chunk.push_back(std::move(envelope));
+            chunkBytes += size;
+        }
+        flushChunk();
+    }
+
+    void SyncData::requestSnapshotManifest(std::string const& dataset, OriginId origin, std::int64_t now) {
+        if (!this->mLink || origin == 0 || origin == this->mCore.config.nodeId)
+            return;
+        std::string key = cacheKey(dataset, origin);
+        {
+            std::lock_guard lock(this->mSnapshotMutex);
+            auto it = this->mSnapshotIn.find(key);
+            if (it != this->mSnapshotIn.end()) {
+                if (it->second.outstanding > 0 || !it->second.pages.empty())
+                    return;
+                if (now - it->second.updatedAt < 5000)
+                    return;
+                it->second.updatedAt = now;
+            } else {
+                SnapshotInbound inbound;
+                inbound.manifest.dataset = dataset;
+                inbound.manifest.origin = origin;
+                inbound.provider = origin;
+                inbound.updatedAt = now;
+                this->mSnapshotIn.emplace(key, std::move(inbound));
+            }
+        }
+        SyncMessage request;
+        request.dataset = dataset;
+        request.origin = origin;
+        request.nodeId = this->mCore.config.nodeId;
+        if (this->mControl)
+            this->mControl->stamp(request);
+        this->mLink->sendRouted(origin, MessageType::SnapshotManifestRequest, request);
+    }
+
+    SyncMessage SyncData::manifestMessage(SnapshotManifestData const& manifest) {
+        SyncMessage message;
+        message.dataset = manifest.dataset;
+        message.origin = manifest.origin;
+        message.nodeId = manifest.origin;
+        message.valueA = manifest.generation;
+        message.valueB = manifest.pageCount;
+        message.fromSeq = manifest.watermarkSeq;
+        message.toSeq = manifest.totalBytes;
+        message.hash = manifest.root;
+        message.signature = manifest.signature;
+        return message;
+    }
+
+    SnapshotManifestData SyncData::manifestFromMessage(SyncMessage const& message) {
+        SnapshotManifestData manifest;
+        manifest.dataset = message.dataset;
+        manifest.origin = message.origin;
+        manifest.generation = message.valueA;
+        manifest.pageCount = static_cast<std::uint32_t>(message.valueB);
+        manifest.watermarkSeq = message.fromSeq;
+        manifest.totalBytes = message.toSeq;
+        manifest.root = message.hash;
+        manifest.signature = message.signature;
+        return manifest;
+    }
+
+    void SyncData::handleSnapshotManifestRequest(
+        std::shared_ptr<Connection> const& conn, SyncMessage const& message
+    ) {
+        if (message.dataset.empty() || message.origin != this->mCore.config.nodeId)
+            return;
+        if (message.sourceNode == 0 || !this->mCore.isAllowedNode(message.sourceNode))
+            return;
+        auto dataset = this->mCore.runtime.dataset(message.dataset);
+        if (!dataset)
+            return;
+        this->sendSnapshotManifest(conn, message, *dataset);
+    }
+
+    void SyncData::sendSnapshotManifest(
+        std::shared_ptr<Connection> const& conn, SyncMessage const& request, DatasetState& dataset
+    ) {
+        auto src = this->mCore.sourceFor(dataset);
+        if (!src)
+            return;
+        std::vector<std::string> pages;
+        std::vector<std::array<std::uint8_t, 32>> hashes;
+        std::uint64_t totalBytes = 0;
+        std::uint64_t generation = 0;
+        {
+            std::lock_guard lock(this->mStateMutex);
+            generation = ++this->mSnapshotGeneration[dataset.name];
+        }
+        Seq watermark = 0;
+        auto appliedSelf = src->readApplied(dataset, this->mCore.config.nodeId);
+        if (appliedSelf.has_value())
+            watermark = appliedSelf.value();
+        auto stageLimit = this->mCore.config.repair.snapshotStageBytes;
+        auto pageTarget = std::max<std::size_t>(4096, static_cast<std::size_t>(this->mCore.config.repair.snapshotPageBytes));
+        std::string afterKey;
+        std::vector<RowChange> pageRows;
+        std::size_t pageApprox = 0;
+        bool failed = false;
+        auto flushPage = [&]() -> bool {
+            if (pageRows.empty())
+                return true;
+            ChangeSet changeSet;
+            changeSet.origin = this->mCore.config.nodeId;
+            changeSet.seq = 0;
+            changeSet.hlc = Hlc{};
+            changeSet.rows = std::move(pageRows);
+            pageRows.clear();
+            pageApprox = 0;
+            auto encoded = encodeChangeSet(changeSet);
+            if (!encoded.has_value())
+                return false;
+            if (pages.size() >= kMaxSnapshotPages)
+                return false;
+            totalBytes += encoded->size();
+            if (totalBytes > stageLimit)
+                return false;
+            hashes.push_back(batchLeafHash(*encoded));
+            pages.push_back(std::move(*encoded));
+            return true;
+        };
+        while (true) {
+            auto page = src->snapshotPage(dataset, this->mCore.config.nodeId, afterKey, 128);
+            if (!page.has_value()) {
+                failed = true;
+                break;
+            }
+            if (page->rows.empty())
+                break;
+            for (auto& row : page->rows) {
+                auto rowBytes = approximateRowBytes(row);
+                if (!pageRows.empty() && pageApprox + rowBytes > pageTarget) {
+                    if (!flushPage()) {
+                        failed = true;
+                        break;
+                    }
+                }
+                pageRows.push_back(std::move(row));
+                pageApprox += rowBytes;
+            }
+            if (failed)
+                break;
+            if (page->nextKey.empty())
+                break;
+            afterKey = page->nextKey;
+        }
+        if (!failed)
+            failed = !flushPage();
+        if (failed) {
+            this->mCore.warnThrottled(
+                "snap-manifest:" + dataset.name,
+                "DatabaseSync snapshot materialization failed for " + dataset.name
+            );
+            return;
+        }
+        SnapshotManifestData manifest;
+        manifest.dataset = dataset.name;
+        manifest.origin = this->mCore.config.nodeId;
+        manifest.generation = generation;
+        manifest.watermarkSeq = watermark;
+        manifest.pageCount = static_cast<std::uint32_t>(pages.size());
+        manifest.totalBytes = totalBytes;
+        manifest.root = batchMerkleRoot(hashes);
+        signSnapshotManifest(manifest, this->mCore.identity);
+        {
+            std::lock_guard lock(this->mSnapshotMutex);
+            SnapshotOutbound out;
+            out.manifest = manifest;
+            out.pages = std::move(pages);
+            out.createdAt = steadyMs();
+            this->mSnapshotOut[dataset.name] = std::move(out);
+        }
+        if (this->mLink)
+            this->mLink->sendReply(conn, MessageType::SnapshotManifest, manifestMessage(manifest), request);
+    }
+
+    void SyncData::handleSnapshotManifest(
+        std::shared_ptr<Connection> const& conn, SyncMessage const& message
+    ) {
+        auto manifest = manifestFromMessage(message);
+        if (manifest.dataset.empty() || manifest.origin == 0)
+            return;
+        if (message.sourceNode != manifest.origin || conn->nodeId != manifest.origin) {
+            this->mCore.warnThrottled(
+                "snap-manifest-src:" + std::to_string(conn->nodeId),
+                "DatabaseSync rejected snapshot manifest from non-origin node " + std::to_string(conn->nodeId)
+            );
+            return;
+        }
+        auto dataset = this->mCore.runtime.dataset(manifest.dataset);
+        if (!dataset)
+            return;
+        auto publicKey = this->mCore.publicKeyFor(manifest.origin);
+        if (!publicKey.has_value() || !verifySnapshotManifest(manifest, *publicKey)) {
+            this->mCore.runtime.recordVerifyFailure();
+            this->mCore.warnThrottled(
+                "snap-manifest-sig:" + std::to_string(manifest.origin),
+                "DatabaseSync rejected snapshot manifest with invalid signature from node "
+                + std::to_string(manifest.origin)
+            );
+            return;
+        }
+        if (manifest.pageCount > kMaxSnapshotPages
+            || manifest.totalBytes > this->mCore.config.repair.snapshotStageBytes) {
+            this->mCore.warnThrottled(
+                "snap-manifest-size:" + manifest.dataset,
+                "DatabaseSync rejected oversized snapshot manifest for " + manifest.dataset
+            );
+            return;
+        }
+        auto src = this->mCore.sourceFor(*dataset);
+        if (!src)
+            return;
+        auto appliedValue = src->readApplied(*dataset, manifest.origin);
+        if (!appliedValue.has_value())
+            return;
+        if (appliedValue.value() > manifest.watermarkSeq) {
+            this->mCore.warnThrottled(
+                "snap-manifest-stale:" + manifest.dataset + ":" + std::to_string(manifest.origin),
+                "DatabaseSync ignored stale snapshot manifest for " + manifest.dataset
+                + " origin " + std::to_string(manifest.origin)
+            );
+            return;
+        }
+        std::string key = cacheKey(manifest.dataset, manifest.origin);
+        std::lock_guard lock(this->mSnapshotMutex);
+        int active = 0;
+        for (auto const& [otherKey, other] : this->mSnapshotIn) {
+            if (otherKey == key)
+                continue;
+            if (other.manifest.pageCount > 0)
+                active += 1;
+        }
+        if (active >= std::max(1, this->mCore.config.repair.maxInboundSnapshots)) {
+            this->mCore.warnThrottled(
+                "snap-manifest-busy",
+                "DatabaseSync deferred snapshot for " + manifest.dataset + ": too many inbound snapshots"
+            );
+            return;
+        }
+        SnapshotInbound inbound;
+        inbound.manifest = manifest;
+        inbound.provider = manifest.origin;
+        inbound.updatedAt = steadyMs();
+        this->mSnapshotIn[key] = std::move(inbound);
+    }
+
+    void SyncData::handleSnapshotPageRequest(
+        std::shared_ptr<Connection> const& conn, SyncMessage const& message
+    ) {
+        if (message.dataset.empty() || message.origin != this->mCore.config.nodeId)
+            return;
+        if (message.sourceNode == 0 || !this->mCore.isAllowedNode(message.sourceNode))
+            return;
+        std::uint64_t generation = message.valueA;
+        auto index = static_cast<std::uint32_t>(message.valueB);
+        std::string payload;
+        {
+            std::lock_guard lock(this->mSnapshotMutex);
+            auto it = this->mSnapshotOut.find(message.dataset);
+            if (it == this->mSnapshotOut.end())
+                return;
+            if (it->second.manifest.generation != generation || index >= it->second.pages.size())
+                return;
+            payload = it->second.pages[index];
+        }
+        auto changeSet = decodeChangeSet(payload);
+        if (!changeSet.has_value())
+            return;
+        SyncMessage page;
+        page.dataset = message.dataset;
+        page.origin = this->mCore.config.nodeId;
+        page.nodeId = this->mCore.config.nodeId;
+        page.valueA = generation;
+        page.valueB = index;
+        page.hash = batchLeafHash(payload);
+        page.changeSets.push_back(std::move(*changeSet));
+        if (this->mControl)
+            this->mControl->stamp(page);
+        this->mLink->sendMessage(conn, MessageType::SnapshotPage, page);
+    }
+
+    void SyncData::handleSnapshotPage(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        if (message.dataset.empty() || message.origin == 0)
+            return;
+        if (message.changeSets.size() != 1)
+            return;
+        auto encoded = encodeChangeSet(message.changeSets[0]);
+        if (!encoded.has_value())
+            return;
+        auto pageHash = batchLeafHash(*encoded);
+        if (!sameHash(pageHash, message.hash)) {
+            this->mCore.runtime.recordVerifyFailure();
+            this->mCore.warnThrottled(
+                "snap-page-hash:" + std::to_string(conn->nodeId),
+                "DatabaseSync rejected snapshot page with mismatched hash from node "
+                + std::to_string(conn->nodeId)
+            );
+            return;
+        }
+        std::uint64_t generation = message.valueA;
+        auto index = static_cast<std::uint32_t>(message.valueB);
+        std::string key = cacheKey(message.dataset, message.origin);
+        bool complete = false;
+        SnapshotManifestData manifest;
+        std::vector<std::string> orderedPages;
+        {
+            std::lock_guard lock(this->mSnapshotMutex);
+            auto it = this->mSnapshotIn.find(key);
+            if (it == this->mSnapshotIn.end())
+                return;
+            auto& inbound = it->second;
+            if (inbound.manifest.pageCount == 0 || inbound.manifest.generation != generation
+                || inbound.provider != conn->nodeId || index >= inbound.manifest.pageCount)
+                return;
+            if (!inbound.pages.contains(index)) {
+                if (inbound.bytes + encoded->size() > this->mCore.config.repair.snapshotStageBytes)
+                    return;
+                inbound.pages.emplace(index, *encoded);
+                inbound.bytes += encoded->size();
+                if (inbound.outstanding > 0)
+                    inbound.outstanding -= 1;
+            }
+            inbound.updatedAt = steadyMs();
+            if (inbound.pages.size() == inbound.manifest.pageCount) {
+                complete = true;
+                manifest = inbound.manifest;
+                orderedPages.reserve(inbound.pages.size());
+                for (auto const& [pageIndex, payload] : inbound.pages) {
+                    (void)pageIndex;
+                    orderedPages.push_back(payload);
+                }
+            }
+        }
+        if (!complete)
+            return;
+        std::vector<std::array<std::uint8_t, 32>> hashes;
+        hashes.reserve(orderedPages.size());
+        for (auto const& payload : orderedPages)
+            hashes.push_back(batchLeafHash(payload));
+        auto root = batchMerkleRoot(hashes);
+        if (!sameHash(root, manifest.root)) {
+            this->mCore.runtime.recordVerifyFailure();
+            this->mCore.warnThrottled(
+                "snap-page-root:" + std::to_string(manifest.origin),
+                "DatabaseSync rejected snapshot with mismatched root from node "
+                + std::to_string(manifest.origin)
+            );
+            std::lock_guard lock(this->mSnapshotMutex);
+            this->mSnapshotIn.erase(key);
+            return;
+        }
+        if (!this->mCore.config.repair.installSnapshot) {
+            std::lock_guard lock(this->mSnapshotMutex);
+            this->mSnapshotIn.erase(key);
+            return;
+        }
+        auto dataset = this->mCore.runtime.dataset(manifest.dataset);
+        if (!dataset) {
+            std::lock_guard lock(this->mSnapshotMutex);
+            this->mSnapshotIn.erase(key);
+            return;
+        }
+        auto src = this->mCore.sourceFor(*dataset);
+        if (!src) {
+            std::lock_guard lock(this->mSnapshotMutex);
+            this->mSnapshotIn.erase(key);
+            return;
+        }
+        std::vector<RowChange> rows;
+        for (auto const& payload : orderedPages) {
+            auto changeSet = decodeChangeSet(payload);
+            if (!changeSet.has_value())
+                continue;
+            for (auto& row : changeSet->rows)
+                rows.push_back(std::move(row));
+        }
+        {
+            std::lock_guard lock(this->mSnapshotMutex);
+            this->mSnapshotIn.erase(key);
+        }
+        auto& stripe = this->stripeFor(dataset->name);
+        std::lock_guard lock(stripe);
+        auto installed = src->installSnapshot(*dataset, manifest.origin, rows, manifest.watermarkSeq);
+        if (!installed.has_value()) {
+            this->mCore.warnThrottled(
+                "snap-install:" + dataset->name + ":" + std::to_string(manifest.origin),
+                "DatabaseSync snapshot install failed for " + dataset->name + ": "
+                + installed.error().message()
+            );
+            return;
+        }
+        auto pendingIt = this->mPending.find(dataset->name);
+        if (pendingIt != this->mPending.end()) {
+            auto originIt = pendingIt->second.find(manifest.origin);
+            if (originIt != pendingIt->second.end()) {
+                auto& pending = originIt->second;
+                for (auto it = pending.begin(); it != pending.end();) {
+                    if (it->first <= manifest.watermarkSeq)
+                        it = pending.erase(it);
+                    else
+                        ++it;
+                }
+                if (pending.empty())
+                    pendingIt->second.erase(originIt);
+            }
+        }
+        this->mCore.runtime.recordSnapshotRowsReceived(rows.size());
+        this->mCore.runtime.logInfo(
+            "DatabaseSync installed snapshot for dataset '" + dataset->name
+            + "' from origin " + std::to_string(manifest.origin)
+        );
+        this->markDirtyDataset(dataset->name);
+    }
+
+    void SyncData::trimJournals(std::int64_t now) {
+        auto wallNow = HlcClock::nowMilliseconds();
+        std::unordered_map<OriginId, Seq> advice;
+        if (this->mControl)
+            advice = this->mControl->trimAdvice();
+        if (advice.empty())
+            return;
+        std::int64_t timeCutoffMs = wallNow
+            - static_cast<std::int64_t>(this->mCore.config.journal.retentionHours) * 3600000;
+        for (auto dataset : this->mCore.runtime.datasets()) {
+            if (!dataset)
+                continue;
             auto src = this->mCore.sourceFor(*dataset);
             if (!src)
                 continue;
             auto extents = src->journalExtents(*dataset);
             if (!extents.has_value() || extents->empty())
                 continue;
-
             auto appliedList = src->listApplied(*dataset);
             if (!appliedList.has_value())
                 continue;
             std::unordered_map<OriginId, Seq> selfApplied;
             for (auto const& [origin, seq] : appliedList.value())
                 selfApplied[origin] = seq;
-
             for (auto const& extent : extents.value()) {
                 if (extent.maxSeq == 0)
                     continue;
+                auto adviceIt = advice.find(extent.origin);
+                if (adviceIt == advice.end())
+                    continue;
                 Seq safe = selfApplied.contains(extent.origin) ? selfApplied[extent.origin] : 0;
-                for (auto const& node : this->mCore.config.nodes) {
-                    if (node.id == this->mCore.config.nodeId)
-                        continue;
-                    Seq peerSeq = 0;
-                    bool connected = false;
-                    if (auto it = byNode.find(node.id); it != byNode.end()) {
-                        auto const& conn = it->second;
-                        connected = conn && conn->alive && conn->ready;
-                        if (connected) {
-                            std::lock_guard lock(conn->dataMutex);
-                            auto datasetIt = conn->peerApplied.find(dataset->name);
-                            if (datasetIt != conn->peerApplied.end()) {
-                                auto originIt = datasetIt->second.find(extent.origin);
-                                if (originIt != datasetIt->second.end())
-                                    peerSeq = originIt->second;
-                            }
-                        }
-                    }
-                    if (!connected) {
-                        auto seen = lastOnline.find(node.id);
-                        std::int64_t last = seen == lastOnline.end() ? startedAt : seen->second;
-                        if (now - last > graceMs) {
-                            this->mCore.warnThrottled(
-                                "trim-lag:" + std::to_string(node.id),
-                                "DatabaseSync trimming past offline node "
-                                + std::to_string(node.id) + " for dataset '" + dataset->name + "'"
-                            );
-                            continue;
-                        }
-                        peerSeq = 0;
-                    }
-                    safe = std::min(safe, peerSeq);
-                }
-
+                safe = std::min(safe, adviceIt->second);
                 Seq target = 0;
                 if (safe > 0) {
                     auto wallCut = src->journalWallCutoff(*dataset, extent.origin, timeCutoffMs);
@@ -1167,7 +1440,6 @@ namespace LOICollection::data::sync::service_detail {
                     target = std::max(target, countCut.value());
                 if (target <= extent.floorSeq || target == 0)
                     continue;
-
                 auto trimmed = src->trimJournal(*dataset, extent.origin, target);
                 if (!trimmed.has_value())
                     this->mCore.warnThrottled(
@@ -1177,5 +1449,6 @@ namespace LOICollection::data::sync::service_detail {
                     );
             }
         }
+        (void)now;
     }
 }

@@ -1,6 +1,9 @@
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -11,6 +14,7 @@
 #include <vector>
 
 #include "LOICollectionA/base/Ownership.h"
+#include "LOICollectionA/data/sync/SyncBatch.h"
 #include "LOICollectionA/data/sync/internal/SyncCore.h"
 #include "LOICollectionA/data/sync/internal/SyncFrame.h"
 
@@ -38,39 +42,88 @@ namespace LOICollection::data::sync::service_detail {
         void handleAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
         void handleChangeBatch(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
         void handleRequestRange(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleSnapshotRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleSnapshotBegin(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleSnapshotChunk(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleSnapshotEnd(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handlePack(std::shared_ptr<Connection> const& conn, std::string const& payload);
+        void handleSnapshotManifestRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleSnapshotManifest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleSnapshotPageRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleSnapshotPage(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleDigestSummary(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
 
-        void dataTick(std::int64_t now, bool periodic);
+        void tick(std::int64_t now);
         void trimJournals(std::int64_t now);
+        void pushDigests(std::int64_t now);
 
     private:
-        void ingestChangeSet(
-            std::shared_ptr<Connection> const& conn, DatasetState& dataset, ChangeSet const& changeSet
-        );
-        bool drainPending(DatasetState& dataset, OriginId origin, Seq fromSeq);
-        std::uint64_t newSnapshotToken() const;
-        bool validSnapshotChunk(
-            std::shared_ptr<Connection> const& conn, SyncMessage const& message, std::int64_t nowMs
-        ) const;
-        void requestSnapshotFor(std::string const& datasetName, OriginId origin, std::int64_t now);
-        void pushDelta(
+        struct BatchCacheEntry {
+            BatchRecord record;
+            std::int64_t storedAt = 0;
+        };
+
+        struct SnapshotOutbound {
+            SnapshotManifestData manifest;
+            std::vector<std::string> pages;
+            std::int64_t createdAt = 0;
+        };
+
+        struct SnapshotInbound {
+            SnapshotManifestData manifest;
+            std::map<std::uint32_t, std::string> pages;
+            NodeId provider = 0;
+            std::int64_t updatedAt = 0;
+            std::size_t outstanding = 0;
+            std::size_t requested = 0;
+            std::size_t bytes = 0;
+        };
+
+        std::mutex& stripeFor(std::string_view dataset);
+        void tickWorker(std::int64_t now);
+        void sealLocalBatches(std::int64_t now);
+        void flushOutgoingPacks(bool force);
+        void ingestChangeSets(DatasetState& dataset, NodeId ingress, std::vector<ChangeSet> const& changes);
+        void cacheBatch(std::string const& dataset, BatchRecord const& record, std::int64_t now);
+        void requestMissing(
             std::shared_ptr<Connection> const& conn, DatasetState& dataset,
-            std::vector<JournalExtent> const& extents
+            std::vector<VectorExtent> const& extents, std::int64_t now
         );
-        void checkSnapshotNeed(DatasetState& dataset, std::int64_t now);
+        void requestSnapshotManifest(std::string const& dataset, OriginId origin, std::int64_t now);
+        void sendSnapshotManifest(std::shared_ptr<Connection> const& conn, SyncMessage const& request, DatasetState& dataset);
+        static SyncMessage manifestMessage(SnapshotManifestData const& manifest);
+        static SnapshotManifestData manifestFromMessage(SyncMessage const& message);
 
         SyncCore& mCore;
         observer<SyncLink> mLink{};
         observer<SyncControl> mControl{};
 
-        std::mutex mApplyMutex;
+        std::array<std::mutex, 16> mStripes;
         std::unordered_map<std::string, std::unordered_map<OriginId, std::map<Seq, ChangeSet>>> mPending;
 
         std::mutex mDirtyMutex;
         std::unordered_set<std::string> mDirtyDatasets;
         std::unordered_set<NodeId> mDirtyConnections;
+
+        std::mutex mStateMutex;
+        std::unordered_map<std::string, Seq> mSealedSeq;
+        std::unordered_map<std::string, std::int64_t> mDirtySince;
+        std::unordered_map<std::string, std::uint64_t> mSnapshotGeneration;
+        std::int64_t mLastTrim = 0;
+        std::int64_t mLastProbe = 0;
+        std::int64_t mLastDigest = 0;
+        bool mProbed = false;
+
+        std::mutex mOutgoingMutex;
+        std::vector<BatchEnvelope> mOutgoing;
+        std::size_t mOutgoingBytes = 0;
+        std::int64_t mOutgoingSince = 0;
+
+        std::mutex mCacheMutex;
+        std::unordered_map<std::string, std::deque<BatchCacheEntry>> mBatchCache;
+        std::size_t mBatchCacheEntries = 0;
+
+        std::mutex mSnapshotMutex;
+        std::unordered_map<std::string, SnapshotOutbound> mSnapshotOut;
+        std::unordered_map<std::string, SnapshotInbound> mSnapshotIn;
+        std::unordered_set<std::string> mSnapshotNeedCooldown;
+
+        std::atomic<bool> mTickBusy{ false };
     };
 }

@@ -127,7 +127,7 @@ namespace LOICollection::data::sync::journal {
         constexpr std::size_t kCellVersionChunk = 500;
 
         std::string cellVersionBatchSql() {
-            std::string sql = "SELECT key,col,wall,logic,node FROM _sync_cells WHERE tbl=? AND key IN (";
+            std::string sql = "SELECT key,col,wall,logic,node,fence FROM _sync_cells WHERE tbl=? AND key IN (";
             for (std::size_t i = 0; i < kCellVersionChunk; ++i) {
                 if (i)
                     sql.push_back(',');
@@ -149,6 +149,7 @@ namespace LOICollection::data::sync::journal {
             "CREATE TABLE IF NOT EXISTS _sync_cells("
             "tbl TEXT NOT NULL, key TEXT NOT NULL, col INTEGER NOT NULL,"
             "wall INTEGER NOT NULL, logic INTEGER NOT NULL, node INTEGER NOT NULL,"
+            "fence INTEGER NOT NULL DEFAULT 0,"
             "PRIMARY KEY(tbl, key, col)) WITHOUT ROWID",
             "CREATE INDEX IF NOT EXISTS idx_sync_cells_tbl_key ON _sync_cells(tbl, key)",
             "CREATE TABLE IF NOT EXISTS _sync_applied("
@@ -195,16 +196,17 @@ namespace LOICollection::data::sync::journal {
         return execPrepared(
             conn,
             "syncCellUpsert",
-            "INSERT INTO _sync_cells(tbl,key,col,wall,logic,node) VALUES(?,?,?,?,?,?)"
+            "INSERT INTO _sync_cells(tbl,key,col,wall,logic,node,fence) VALUES(?,?,?,?,?,?,?)"
             " ON CONFLICT(tbl,key,col) DO UPDATE SET"
-            " wall=excluded.wall, logic=excluded.logic, node=excluded.node",
+            " wall=excluded.wall, logic=excluded.logic, node=excluded.node, fence=excluded.fence",
             {
                 textParam(table),
                 textParam(key),
                 intParam(slot),
                 intParam(version.wall),
                 intParam(static_cast<std::int64_t>(version.logic)),
-                intParam(static_cast<std::int64_t>(version.node))
+                intParam(static_cast<std::int64_t>(version.node)),
+                intParam(static_cast<std::int64_t>(version.fence))
             }
         );
     }
@@ -217,7 +219,7 @@ namespace LOICollection::data::sync::journal {
             return ll::forwardError(journal.error());
 
         for (auto const& row : changeSet.rows) {
-            CellVersion base{ changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin };
+            CellVersion base{ changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin, row.fence };
             if (row.origin != 0)
                 base.node = row.origin;
             if (row.hlc.wall != 0) {
@@ -249,13 +251,14 @@ namespace LOICollection::data::sync::journal {
         CellVersionMap out;
         auto result = store.withQuery(
             "syncCellVersionList",
-            "SELECT key,col,wall,logic,node FROM _sync_cells WHERE tbl=?",
+            "SELECT key,col,wall,logic,node,fence FROM _sync_cells WHERE tbl=?",
             std::span<const BlockProp>(&param, 1),
             [&](SQLite::Statement& statement) {
                 CellVersion version;
                 version.wall = statement.getColumn(2).getInt64();
                 version.logic = static_cast<std::uint32_t>(statement.getColumn(3).getInt64());
                 version.node = static_cast<NodeId>(statement.getColumn(4).getInt64());
+                version.fence = static_cast<std::uint64_t>(statement.getColumn(5).getInt64());
                 out[statement.getColumn(0).getString()].emplace_back(
                     static_cast<std::int32_t>(statement.getColumn(1).getInt64()), version
                 );
@@ -294,6 +297,7 @@ namespace LOICollection::data::sync::journal {
                 version.wall = stmt->getColumn(2).getInt64();
                 version.logic = static_cast<std::uint32_t>(stmt->getColumn(3).getInt64());
                 version.node = static_cast<NodeId>(stmt->getColumn(4).getInt64());
+                version.fence = static_cast<std::uint64_t>(stmt->getColumn(5).getInt64());
                 out[key].emplace_back(
                     static_cast<std::int32_t>(stmt->getColumn(1).getInt64()), version
                 );
@@ -335,6 +339,7 @@ namespace LOICollection::data::sync::journal {
                     version.wall = statement.getColumn(2).getInt64();
                     version.logic = static_cast<std::uint32_t>(statement.getColumn(3).getInt64());
                     version.node = static_cast<NodeId>(statement.getColumn(4).getInt64());
+                    version.fence = static_cast<std::uint64_t>(statement.getColumn(5).getInt64());
                     out[key].emplace_back(
                         static_cast<std::int32_t>(statement.getColumn(1).getInt64()), version
                     );
@@ -353,13 +358,14 @@ namespace LOICollection::data::sync::journal {
         std::vector<std::pair<std::string, CellVersion>> out;
         auto result = store.withQuery(
             "syncTombstoneList",
-            "SELECT key,wall,logic,node FROM _sync_cells WHERE tbl=? AND col=-1 ORDER BY key",
+            "SELECT key,wall,logic,node,fence FROM _sync_cells WHERE tbl=? AND col=-1 ORDER BY key",
             std::span<const BlockProp>(&param, 1),
             [&](SQLite::Statement& statement) {
                 CellVersion version;
                 version.wall = statement.getColumn(1).getInt64();
                 version.logic = static_cast<std::uint32_t>(statement.getColumn(2).getInt64());
                 version.node = static_cast<NodeId>(statement.getColumn(3).getInt64());
+                version.fence = static_cast<std::uint64_t>(statement.getColumn(4).getInt64());
                 out.emplace_back(statement.getColumn(0).getString(), version);
             }
         );

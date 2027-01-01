@@ -51,54 +51,128 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     Connection::Connection(std::shared_ptr<asio::io_context> context)
-        : io(std::move(context)), socket(*this->io) {}
+        : strand(asio::make_strand(*context)), socket(*context) {}
 
-    void Connection::close() {
-        bool expected = true;
-        if (this->alive.compare_exchange_strong(expected, false)) {
-            asio::error_code ec;
-            this->socket.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
-            this->socket.close(ec);
-        }
-        {
-            std::lock_guard lock(this->queueMutex);
-            this->queueClosed = true;
-            this->queue.clear();
-            this->queuedBytes = 0;
-        }
-        this->queueCv.notify_all();
-    }
+    Connection::Connection(std::shared_ptr<asio::io_context> context, asio::ip::tcp::socket socket)
+        : strand(asio::make_strand(*context)), socket(std::move(socket)) {}
 
-    bool Connection::queueFrame(std::string body) {
-        std::unique_lock lock(this->queueMutex);
-        bool ready = this->queueCv.wait_for(lock, std::chrono::seconds(10), [&]() -> bool {
-            return this->queueClosed || !this->alive
-                || this->queuedBytes + body.size() <= kMaxQueueBytes;
-        });
-        if (!ready || this->queueClosed || !this->alive) {
-            lock.unlock();
-            this->close();
-            return false;
-        }
-        this->queuedBytes += body.size();
-        this->queue.push_back(std::move(body));
-        lock.unlock();
-        this->queueCv.notify_one();
-        return true;
-    }
-
-    bool Connection::sendSecure(MessageType type, std::string_view payload) {
+    Connection::QueueResult Connection::sealAndQueue(
+        MessageType type, std::string_view payload, FramePriority priority, bool& startWrite
+    ) {
         std::lock_guard lock(this->sendMutex);
         auto sealed = this->session.seal(type, payload);
         if (!sealed.has_value())
-            return false;
-        return this->queueFrame(std::move(*sealed));
+            return QueueResult::Failed;
+        if (!this->enqueueSealed(*sealed, priority, startWrite))
+            return QueueResult::Full;
+        return QueueResult::Ok;
     }
 
-    void Connection::joinThreads() {
-        if (this->readerThread.joinable() && this->readerThread.get_id() != std::this_thread::get_id())
-            this->readerThread.join();
-        if (this->writerThread.joinable() && this->writerThread.get_id() != std::this_thread::get_id())
-            this->writerThread.join();
+    bool Connection::openFrom(std::string_view body, FrameData& out) {
+        std::lock_guard lock(this->recvMutex);
+        auto frame = this->session.open(body);
+        if (!frame.has_value())
+            return false;
+        out = std::move(*frame);
+        return true;
+    }
+
+    bool Connection::enqueueSealed(std::string_view sealed, FramePriority priority, bool& startWrite) {
+        constexpr std::size_t kControlReserve = 256u << 10;
+        std::lock_guard lock(this->queueMutex);
+        startWrite = false;
+        if (this->queueClosed || !this->alive.load())
+            return false;
+        auto total = this->controlBytes + this->dataBytes + this->snapshotBytes;
+        auto size = sealed.size();
+        if (priority == FramePriority::Control) {
+            if (this->controlBytes + size > kControlReserve)
+                return false;
+        } else if (total + size > this->queueLimit) {
+            return false;
+        }
+        std::string packet;
+        packet.reserve(size + 4);
+        putU32(packet, static_cast<std::uint32_t>(size));
+        packet.append(sealed);
+        if (priority == FramePriority::Control) {
+            this->controlQueue.push_back(std::move(packet));
+            this->controlBytes += size;
+        } else if (priority == FramePriority::Data) {
+            this->dataQueue.push_back(std::move(packet));
+            this->dataBytes += size;
+        } else {
+            this->snapshotQueue.push_back(std::move(packet));
+            this->snapshotBytes += size;
+        }
+        if (!this->writing) {
+            this->writing = true;
+            startWrite = true;
+        }
+        return true;
+    }
+
+    bool Connection::dequeueSealed(std::string& out) {
+        std::lock_guard lock(this->queueMutex);
+        if (!this->controlQueue.empty()) {
+            out = std::move(this->controlQueue.front());
+            this->controlQueue.pop_front();
+            auto size = out.size() >= 4 ? out.size() - 4 : 0;
+            this->controlBytes = this->controlBytes >= size ? this->controlBytes - size : 0;
+            return true;
+        }
+        if (!this->dataQueue.empty()) {
+            out = std::move(this->dataQueue.front());
+            this->dataQueue.pop_front();
+            auto size = out.size() >= 4 ? out.size() - 4 : 0;
+            this->dataBytes = this->dataBytes >= size ? this->dataBytes - size : 0;
+            return true;
+        }
+        if (!this->snapshotQueue.empty()) {
+            out = std::move(this->snapshotQueue.front());
+            this->snapshotQueue.pop_front();
+            auto size = out.size() >= 4 ? out.size() - 4 : 0;
+            this->snapshotBytes = this->snapshotBytes >= size ? this->snapshotBytes - size : 0;
+            return true;
+        }
+        this->writing = false;
+        return false;
+    }
+
+    void Connection::markWriteDone() {
+        std::lock_guard lock(this->queueMutex);
+        this->writing = false;
+    }
+
+    std::size_t Connection::queuedBytes() const noexcept {
+        return this->controlBytes + this->dataBytes + this->snapshotBytes;
+    }
+
+    bool Connection::close() {
+        bool expected = true;
+        if (!this->alive.compare_exchange_strong(expected, false))
+            return false;
+        {
+            std::lock_guard lock(this->queueMutex);
+            this->queueClosed = true;
+            this->controlQueue.clear();
+            this->dataQueue.clear();
+            this->snapshotQueue.clear();
+            this->controlBytes = 0;
+            this->dataBytes = 0;
+            this->snapshotBytes = 0;
+            this->writing = false;
+        }
+        auto self = this->shared_from_this();
+        asio::post(this->strand, [self]() -> void {
+            asio::error_code ec;
+            if (self->readTimer)
+                self->readTimer->cancel(ec);
+            if (self->writeTimer)
+                self->writeTimer->cancel(ec);
+            self->socket.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
+            self->socket.close(ec);
+        });
+        return true;
     }
 }

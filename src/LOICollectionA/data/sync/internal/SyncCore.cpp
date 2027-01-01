@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <utility>
@@ -15,7 +16,16 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     SyncCore::SyncCore(SyncConfig const& cfg, SyncRuntime& rt)
-        : config(cfg), runtime(rt), io(makeShared<asio::io_context>()) {}
+        : config(cfg), runtime(rt), io(makeShared<asio::io_context>()),
+          floodSeen(cfg.spine.floodDedupEntries) {
+        std::vector<NodeId> ids;
+        ids.reserve(cfg.nodes.size());
+        for (auto const& node : cfg.nodes)
+            ids.push_back(node.id);
+        if (cfg.nodeId != 0 && std::find(ids.begin(), ids.end(), cfg.nodeId) == ids.end())
+            ids.push_back(cfg.nodeId);
+        this->topology = SpineTopology(std::move(ids), cfg.spine.fanout, cfg.spine.maxHops);
+    }
 
     void SyncCore::notify() {
         {

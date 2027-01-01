@@ -25,6 +25,7 @@
 
 #include "LOICollectionA/data/sync/IdentityStore.h"
 #include "LOICollectionA/data/sync/SqliteSyncSource.h"
+#include "LOICollectionA/data/sync/SyncBatch.h"
 #include "LOICollectionA/data/sync/SyncCapture.h"
 #include "LOICollectionA/data/sync/SyncCodec.h"
 #include "LOICollectionA/data/sync/SyncJournal.h"
@@ -208,7 +209,8 @@ namespace LOICollection::data::sync::source {
             auto stmt = conn.statements().ensure(
                 "syncNewerCell",
                 "SELECT 1 FROM _sync_cells WHERE tbl=? AND key=? AND col>=0 AND"
-                " (wall>? OR (wall=? AND logic>?) OR (wall=? AND logic=? AND node>?)) LIMIT 1"
+                " (fence>? OR (fence=? AND (wall>? OR (wall=? AND logic>?)"
+                " OR (wall=? AND logic=? AND node>?)))) LIMIT 1"
             );
             if (!stmt)
                 return ll::makeStringError("prepare statement 'syncNewerCell' failed");
@@ -216,12 +218,14 @@ namespace LOICollection::data::sync::source {
             stmt->reset();
             stmt->bind(1, std::string(table));
             stmt->bind(2, std::string(key));
-            stmt->bind(3, incoming.wall);
-            stmt->bind(4, incoming.wall);
-            stmt->bind(5, static_cast<std::int64_t>(incoming.logic));
+            stmt->bind(3, static_cast<std::int64_t>(incoming.fence));
+            stmt->bind(4, static_cast<std::int64_t>(incoming.fence));
+            stmt->bind(5, incoming.wall);
             stmt->bind(6, incoming.wall);
             stmt->bind(7, static_cast<std::int64_t>(incoming.logic));
-            stmt->bind(8, static_cast<std::int64_t>(incoming.node));
+            stmt->bind(8, incoming.wall);
+            stmt->bind(9, static_cast<std::int64_t>(incoming.logic));
+            stmt->bind(10, static_cast<std::int64_t>(incoming.node));
 
             int rc = stmt->tryExecuteStep();
             stmt->reset();
@@ -946,6 +950,204 @@ namespace LOICollection::data::sync {
         return source::applyChangeSet(dataset, changeSet, writeJournal, updateApplied);
     }
 
+    ll::Expected<OriginDigest> SqliteSyncSource::originDigest(DatasetState& dataset, OriginId origin) {
+        if (!dataset.store)
+            return ll::makeStringError("sync dataset store is missing");
+        auto applied = journal::readApplied(*dataset.store, origin);
+        if (!applied.has_value())
+            return ll::forwardError(applied.error());
+        OriginDigest digest;
+        digest.origin = origin;
+        digest.seq = applied.value();
+        std::vector<std::array<std::uint8_t, 32>> leaves;
+        BlockProp param = source::detail::intCell(0, static_cast<std::int64_t>(origin));
+        auto queried = dataset.store->withQuery(
+            "syncOriginDigest",
+            "SELECT tbl,key,col,wall,logic,node,fence FROM _sync_cells"
+            " WHERE node=? ORDER BY tbl,key,col",
+            std::span<const BlockProp>(&param, 1),
+            [&](SQLite::Statement& statement) {
+                CellVersion version;
+                version.wall = statement.getColumn(3).getInt64();
+                version.logic = static_cast<std::uint32_t>(statement.getColumn(4).getInt64());
+                version.node = static_cast<NodeId>(statement.getColumn(5).getInt64());
+                version.fence = static_cast<std::uint64_t>(statement.getColumn(6).getInt64());
+                leaves.push_back(cellDigestLeaf(
+                    statement.getColumn(0).getString(),
+                    statement.getColumn(1).getString(),
+                    static_cast<std::int32_t>(statement.getColumn(2).getInt64()),
+                    version
+                ));
+            }
+        );
+        if (!queried.has_value())
+            return ll::forwardError(queried.error());
+        digest.count = leaves.size();
+        digest.root = batchMerkleRoot(leaves);
+        return digest;
+    }
+
+    ll::Expected<void> SqliteSyncSource::installSnapshot(
+        DatasetState& dataset, OriginId origin, std::vector<RowChange> const& rows, Seq watermarkSeq
+    ) {
+        if (!dataset.store)
+            return ll::makeStringError("sync dataset store is missing");
+        if (origin == 0)
+            return ll::makeStringError("snapshot origin is missing");
+        auto applied = journal::readApplied(*dataset.store, origin);
+        if (!applied.has_value())
+            return ll::forwardError(applied.error());
+        if (applied.value() > watermarkSeq)
+            return ll::makeStringError("snapshot watermark is behind local applied state");
+
+        struct AffectedKey {
+            std::string table;
+            std::string key;
+        };
+        std::vector<AffectedKey> affected;
+        std::unordered_set<std::string> affectedIndex;
+        auto indexOf = [](std::string_view table, std::string_view key) {
+            std::string out(table);
+            out.push_back('\0');
+            out.append(key);
+            return out;
+        };
+        {
+            BlockProp param = source::detail::intCell(0, static_cast<std::int64_t>(origin));
+            auto queried = dataset.store->withQuery(
+                "syncSnapshotAffected",
+                "SELECT DISTINCT tbl,key FROM _sync_cells WHERE node=?",
+                std::span<const BlockProp>(&param, 1),
+                [&](SQLite::Statement& statement) {
+                    std::string table = statement.getColumn(0).getString();
+                    std::string key = statement.getColumn(1).getString();
+                    if (affectedIndex.insert(indexOf(table, key)).second)
+                        affected.push_back(AffectedKey{ std::move(table), std::move(key) });
+                }
+            );
+            if (!queried.has_value())
+                return ll::forwardError(queried.error());
+        }
+        std::unordered_set<std::string> snapshotKeys;
+        for (auto const& row : rows)
+            snapshotKeys.insert(indexOf(row.table, row.key));
+
+        ApplyGuard guard;
+        auto batch = WriteBatch::begin(*dataset.store);
+        if (!batch.has_value())
+            return ll::forwardError(batch.error());
+        auto& conn = (*batch)->connection();
+        auto deleteStmt = conn.statements().ensure(
+            "syncSnapshotOriginDelete", "DELETE FROM _sync_cells WHERE node=?"
+        );
+        if (!deleteStmt) {
+            (void)(*batch)->rollback();
+            return ll::makeStringError("prepare statement 'syncSnapshotOriginDelete' failed");
+        }
+        deleteStmt->reset();
+        deleteStmt->bind(1, static_cast<std::int64_t>(origin));
+        int rc = deleteStmt->tryExecuteStep();
+        deleteStmt->reset();
+        if (rc != SQLITE_DONE) {
+            (void)(*batch)->rollback();
+            return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+        }
+
+        ChangeSet snapshot;
+        snapshot.origin = origin;
+        snapshot.seq = watermarkSeq;
+        snapshot.rows = rows;
+        auto appliedRows = source::applyChangeSet(dataset, snapshot, false, false);
+        if (!appliedRows.has_value()) {
+            (void)(*batch)->rollback();
+            return ll::forwardError(appliedRows.error());
+        }
+
+        auto cellLeftStmt = conn.statements().ensure(
+            "syncSnapshotCellLeft",
+            "SELECT 1 FROM _sync_cells WHERE tbl=? AND key=? LIMIT 1"
+        );
+        if (!cellLeftStmt) {
+            (void)(*batch)->rollback();
+            return ll::makeStringError("prepare statement 'syncSnapshotCellLeft' failed");
+        }
+        for (auto const& key : affected) {
+            if (snapshotKeys.contains(indexOf(key.table, key.key)))
+                continue;
+            cellLeftStmt->reset();
+            cellLeftStmt->bind(1, key.table);
+            cellLeftStmt->bind(2, key.key);
+            int left = cellLeftStmt->tryExecuteStep();
+            cellLeftStmt->reset();
+            if (left == SQLITE_ROW)
+                continue;
+            if (left != SQLITE_DONE) {
+                (void)(*batch)->rollback();
+                return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+            }
+            auto entry = source::detail::ensureTable(dataset, key.table);
+            if (!entry.has_value())
+                continue;
+            if (entry->timeFold) {
+                auto root = dataset.store->idOf(0, source::detail::timeFoldRootName(key.table));
+                if (!root.has_value() || !root->has_value())
+                    continue;
+                auto id = source::detail::findRowId(conn, **root, key.key);
+                if (!id.has_value())
+                    continue;
+                if (!id->has_value())
+                    continue;
+                BlockProp param = source::detail::intCell(0, **id);
+                std::span<const BlockProp> params(&param, 1);
+                auto props = (*batch)->execCells(
+                    "syncTimeFoldDeleteProps", "DELETE FROM prop WHERE block_id=?", params
+                );
+                if (!props.has_value()) {
+                    (void)(*batch)->rollback();
+                    return ll::forwardError(props.error());
+                }
+                auto block = (*batch)->execCells(
+                    "syncTimeFoldDeleteBlock", "DELETE FROM block WHERE id=?", params
+                );
+                if (!block.has_value()) {
+                    (void)(*batch)->rollback();
+                    return ll::forwardError(block.error());
+                }
+                continue;
+            }
+            if (!entry->core.has_value())
+                continue;
+            auto physical = source::detail::resolvePhysicalKey(entry->schema, key.key);
+            auto id = source::detail::findRowId(conn, entry->core->root(), physical);
+            if (!id.has_value())
+                continue;
+            if (!id->has_value())
+                continue;
+            auto removed = (*batch)->control(**id, BlockLifecycle::Deleted);
+            if (!removed.has_value()) {
+                (void)(*batch)->rollback();
+                return ll::forwardError(removed.error());
+            }
+            auto cleared = source::detail::clearSideRow(
+                **batch, source::detail::sideTableOf(entry->core->root()), **id
+            );
+            if (!cleared.has_value()) {
+                (void)(*batch)->rollback();
+                return ll::forwardError(cleared.error());
+            }
+        }
+
+        auto advanced = journal::writeApplied(conn, origin, watermarkSeq);
+        if (!advanced.has_value()) {
+            (void)(*batch)->rollback();
+            return ll::forwardError(advanced.error());
+        }
+        auto committed = (*batch)->commit();
+        if (!committed.has_value())
+            return ll::forwardError(committed.error());
+        return {};
+    }
+
     ll::Expected<SnapshotPage> SqliteSyncSource::snapshotPage(
         DatasetState& dataset, OriginId onlyOrigin,
         std::string const& afterKey, std::size_t limit
@@ -1180,7 +1382,7 @@ namespace LOICollection::data::sync {
                     return ll::forwardError(journalled.error());
             }
 
-            CellVersion baseIncoming{ changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin };
+            CellVersion baseIncoming{ changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin, 0 };
             bool changed = false;
             for (auto const& row : changeSet.rows) {
                 auto located = tableIndex.find(row.table);
@@ -1195,6 +1397,15 @@ namespace LOICollection::data::sync {
                 }
                 if (row.origin != 0)
                     incoming.node = row.origin;
+                incoming.fence = row.fence;
+                if (row.fence != 0) {
+                    auto xuid = IdentityStore::xuidFromCanonical(row.key);
+                    if (xuid.has_value()
+                        && !SyncRuntime::getInstance().acceptRemoteFence(*xuid, row.fence)) {
+                        SyncRuntime::getInstance().recordFenceRejected();
+                        continue;
+                    }
+                }
 
                 auto policy = SyncRuntime::getInstance().tablePolicy(dataset.name, row.table);
                 if (policy == SyncTablePolicy::LocalOnly
@@ -1409,6 +1620,7 @@ namespace LOICollection::data::sync {
                     change.key = key;
                     change.kind = ChangeKind::Delete;
                     change.origin = onlyOrigin;
+                    change.fence = version.fence;
                     change.hlc = Hlc{ version.wall, version.logic };
                     out.push_back(std::move(change));
                 }
@@ -1690,7 +1902,7 @@ namespace LOICollection::data::sync {
                 params.push_back(intCell(0, static_cast<std::int64_t>(limit)));
                 auto result = store.withQuery(
                     "syncSnapTombs:" + table,
-                    "SELECT key,wall,logic,node FROM _sync_cells"
+                    "SELECT key,wall,logic,node,fence FROM _sync_cells"
                     " WHERE tbl=? AND col=-1 AND node=? AND key>? ORDER BY key LIMIT ?",
                     params,
                     [&](SQLite::Statement& statement) {
@@ -1699,6 +1911,7 @@ namespace LOICollection::data::sync {
                         tomb.version.wall = statement.getColumn(1).getInt64();
                         tomb.version.logic = static_cast<std::uint32_t>(statement.getColumn(2).getInt64());
                         tomb.version.node = static_cast<NodeId>(statement.getColumn(3).getInt64());
+                        tomb.version.fence = static_cast<std::uint64_t>(statement.getColumn(4).getInt64());
                         out.push_back(std::move(tomb));
                     }
                 );
@@ -1798,6 +2011,8 @@ namespace LOICollection::data::sync {
                                 change.hlc.logic = cv.logic;
                                 change.origin = cv.node;
                             }
+                            if (cv.fence > change.fence)
+                                change.fence = cv.fence;
                         }
                         if (onlyOrigin != 0 && change.cells.empty())
                             return std::optional<RowChange>{};
@@ -1827,6 +2042,8 @@ namespace LOICollection::data::sync {
                             change.hlc.logic = cv.logic;
                             change.origin = cv.node;
                         }
+                        if (cv.fence > change.fence)
+                            change.fence = cv.fence;
                         change.cells.push_back(std::move(cell));
                         change.versions.push_back(cv);
                     }
@@ -1864,6 +2081,7 @@ namespace LOICollection::data::sync {
                     change.key = tomb.key;
                     change.kind = ChangeKind::Delete;
                     change.origin = onlyOrigin;
+                    change.fence = tomb.version.fence;
                     change.hlc = Hlc{ tomb.version.wall, tomb.version.logic };
                     out.push_back(std::move(change));
                 }

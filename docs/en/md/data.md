@@ -309,7 +309,34 @@ When you upgrade the plugin version, newly added configuration items are automat
             },
             "Transport": { // Transport configuration
                 "BatchBytes": 262144, // Byte budget of one change batch
-                "MaxFrameBytes": 8388608 // Maximum size of one encrypted frame in bytes
+                "MaxFrameBytes": 8388608, // Maximum size of one encrypted frame in bytes
+                "BatchWindowMs": 2, // Maximum local batch sealing wait (ms)
+                "MaxBatchLeaves": 128, // Maximum leaves per OriginBatch
+                "PackBytes": 1048576, // Maximum plaintext size of one Pack
+                "IoThreads": 2, // asio I/O thread count
+                "WorkerThreads": 4, // Verification/apply worker thread count
+                "QueueBytes": 4194304, // Per-connection send queue limit
+                "FrameDeadlineMs": 5000, // Absolute per-frame read deadline (ms)
+                "WriteStallMs": 5000, // Write-stall disconnect threshold (ms)
+                "DurableWrites": true // Whether durable writes are required
+            },
+            "Spine": { // Static spine configuration
+                "Fanout": 5, // Static tree fan-out
+                "MaxHops": 12, // Routed/flood TTL limit
+                "FloodDedupEntries": 4096 // Flood dedup LRU capacity
+            },
+            "Repair": { // Snapshot and digest repair configuration
+                "DigestIntervalSeconds": 300, // Digest exchange period (seconds, 0 disables)
+                "SnapshotPageBytes": 262144, // Snapshot page target size
+                "SnapshotStageBytes": 67108864, // Per-snapshot staging limit
+                "SnapshotResumeWindowMs": 600000, // Staging retention window (ms)
+                "MaxInboundSnapshots": 2, // Concurrent inbound snapshots
+                "InstallSnapshot": true // Whether per-origin atomic snapshot install is enabled
+            },
+            "PlayerFence": { // Player write fence configuration
+                "Mode": "Off", // Off / BestEffort / Quorum
+                "TimeoutMs": 1500, // Acquire and catch-up timeout (ms)
+                "BatchWindowMs": 10 // Leader batching window (ms)
             },
             "Diagnostics": { // Diagnostics logging configuration
                 "IntervalSeconds": 60, // Periodic diagnostics log interval (in seconds)

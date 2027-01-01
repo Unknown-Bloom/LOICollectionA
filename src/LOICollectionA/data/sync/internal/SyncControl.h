@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -24,6 +25,13 @@ namespace LOICollection::data::sync::service_detail {
             std::vector<NodeId> offline;
         };
 
+        struct FenceState {
+            bool present = false;
+            std::uint64_t fence = 0;
+            NodeId holder = 0;
+            bool ready = false;
+        };
+
         explicit SyncControl(SyncCore& core);
 
         void bind(SyncLink& link);
@@ -41,13 +49,23 @@ namespace LOICollection::data::sync::service_detail {
         SyncMessage readyMessage();
         std::vector<Task> connectionReadyTasks();
 
+        void handleReady(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
         void handleVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
         void handleVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
         void handleHeartbeat(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleTreeUpdate(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleLeaseRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleLeaseGrant(SyncMessage const& message);
-        void requestLease();
+        void handleHeartbeatAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleSpineAttach(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleSpineAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleFencePrepare(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleFencePromise(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleFenceGrant(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+
+        void requestFence(std::string const& xuid);
+        FenceState fenceState(std::string const& xuid);
+
+        [[nodiscard]] NodeId temporaryParent();
+        [[nodiscard]] std::unordered_map<OriginId, Seq> trimAdvice();
+        [[nodiscard]] bool fenceEnabled() const noexcept;
 
         void recordOnlineConnections(
             std::vector<std::shared_ptr<Connection>> const& conns, std::int64_t now
@@ -63,21 +81,45 @@ namespace LOICollection::data::sync::service_detail {
         void neighborNodes(NodeId& parent, NodeId& backup, std::unordered_set<NodeId>& children);
 
     private:
+        struct HeartbeatAgg {
+            NodeId upstream = 0;
+            std::int64_t deadline = 0;
+            std::map<OriginId, Seq> merged;
+            bool replied = false;
+        };
+
+        struct FenceRequest {
+            NodeId holder = 0;
+            std::uint64_t fence = 0;
+            std::uint64_t term = 0;
+            std::int64_t deadline = 0;
+            std::unordered_set<NodeId> promises;
+            std::map<OriginId, Seq> watermark;
+        };
+
+        struct FenceWait {
+            std::uint64_t fence = 0;
+            std::map<OriginId, Seq> watermark;
+            std::int64_t deadline = 0;
+            bool requesting = false;
+        };
+
         std::int64_t nextElectionDeadline();
         std::uint64_t localMaxSeq();
-        NodeId computeBackup(
-            std::unordered_map<NodeId, NodeId> const& parents, NodeId node, NodeId root
-        ) const;
-        void buildTreeLocked(std::unordered_set<NodeId> const& live);
-        void becomeLeaderLocked(std::unordered_set<NodeId> const& live);
+        void becomeLeaderLocked();
         void stepDownLocked(std::uint64_t newTerm);
-        bool validTreeEdgesLocked(
-            std::vector<std::pair<NodeId, NodeId>> const& edges, NodeId leader
-        ) const;
         bool validLeaderProofsLocked(SyncMessage const& message) const;
         std::unordered_set<NodeId> liveNodes();
         SyncMessage heartbeatMessageLocked() const;
-        SyncMessage treeMessageLocked() const;
+        std::map<OriginId, Seq> localAppliedMinLocked();
+        void loadFencesLocked();
+        void saveFencesLocked();
+        void persistFenceLocked(std::string const& xuid, std::uint64_t fence, NodeId holder);
+        void replyFenceLocked(
+            std::shared_ptr<Connection> const& conn, SyncMessage const& request,
+            std::vector<Task>& tasks, bool granted, std::uint64_t fence,
+            std::map<OriginId, Seq> watermark
+        );
 
         SyncCore& mCore;
         observer<SyncLink> mLink{};
@@ -88,19 +130,26 @@ namespace LOICollection::data::sync::service_detail {
         NodeId mLeaderId = 0;
         std::uint64_t mEpoch = 0;
         bool mIsLeader = false;
-        NodeId mParent = 0;
-        NodeId mBackupParent = 0;
-        std::unordered_set<NodeId> mChildren;
-        std::vector<std::pair<NodeId, NodeId>> mTree;
+        NodeId mTempParent = 0;
+        std::unordered_set<NodeId> mTempChildren;
         std::int64_t mElectionDeadline = 0;
         std::int64_t mLastHeartbeat = 0;
-        std::int64_t mLastTreeBroadcast = 0;
         std::int64_t mLastLeaderContact = 0;
         std::int64_t mStartedAt = 0;
+        std::uint64_t mHeartbeatSeq = 0;
+        std::map<OriginId, Seq> mTrimAdvice;
+        std::map<OriginId, Seq> mNextTrimAdvice;
+        std::unordered_map<std::uint64_t, HeartbeatAgg> mHeartbeatAggs;
+        std::unordered_map<std::uint64_t, std::unordered_map<NodeId, std::map<OriginId, Seq>>> mHeartbeatAcks;
         std::unordered_map<NodeId, std::int64_t> mLastOnlineAt;
         std::unordered_set<NodeId> mVotes;
         std::unordered_map<NodeId, std::array<std::uint8_t, 64>> mVoteProofs;
         std::vector<VoteProof> mLeaderProofs;
-        std::unordered_map<OriginId, std::uint64_t> mLeaseEpoch;
+
+        std::uint32_t mFenceCounter = 0;
+        std::unordered_map<std::string, std::pair<std::uint64_t, NodeId>> mFences;
+        std::unordered_map<std::string, FenceRequest> mFenceRequests;
+        std::unordered_map<std::string, FenceWait> mFenceWaits;
+        std::unordered_set<std::string> mFenceReady;
     };
 }

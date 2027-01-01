@@ -66,6 +66,28 @@ namespace LOICollection::data::sync {
         if (this->journal.retentionHours < 0 || this->journal.maxEntries <= 0
             || this->journal.offlineGraceMinutes < 0)
             return ll::makeStringError("database sync journal limits are invalid");
+        if (this->transport.batchBytes < 1024 || this->transport.maxFrameBytes < 4096
+            || this->transport.batchWindowMs < 0
+            || this->transport.maxBatchLeaves == 0 || this->transport.maxBatchLeaves > 128
+            || this->transport.packBytes < 4096
+            || this->transport.packBytes + 256 > this->transport.maxFrameBytes
+            || this->transport.ioThreads < 1 || this->transport.workerThreads < 1
+            || this->transport.queueBytes < 4096
+            || this->transport.frameDeadlineMs < 100 || this->transport.writeStallMs < 100)
+            return ll::makeStringError("database sync transport limits are invalid");
+        if (this->spine.fanout < 1 || this->spine.maxHops < 1
+            || this->spine.floodDedupEntries < 64)
+            return ll::makeStringError("database sync spine limits are invalid");
+        if (this->repair.digestIntervalSeconds < 0
+            || this->repair.snapshotPageBytes < 1024 || this->repair.snapshotStageBytes < 4096
+            || this->repair.snapshotResumeWindowMs < 1000
+            || this->repair.maxInboundSnapshots < 1)
+            return ll::makeStringError("database sync repair limits are invalid");
+        if (this->playerFence.mode != "Off" && this->playerFence.mode != "BestEffort"
+            && this->playerFence.mode != "Quorum")
+            return ll::makeStringError("database sync player fence mode is invalid");
+        if (this->playerFence.timeoutMs < 100 || this->playerFence.batchWindowMs < 0)
+            return ll::makeStringError("database sync player fence timings are invalid");
         if (this->diagnostics.intervalSeconds <= 0
             || this->diagnostics.alertThrottleSeconds < 0
             || this->diagnostics.lagWarnMs < 0)

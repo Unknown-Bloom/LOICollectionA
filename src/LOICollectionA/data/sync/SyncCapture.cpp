@@ -151,6 +151,19 @@ namespace LOICollection::data::sync {
 
                 auto& runtime = SyncRuntime::getInstance();
                 auto const& datasetName = this->mContext->datasetName;
+                for (auto& row : this->mContext->rows) {
+                    auto xuid = IdentityStore::xuidFromCanonical(row.key);
+                    if (!xuid.has_value())
+                        continue;
+                    std::uint64_t fence = 0;
+                    if (!runtime.authorizePlayerWrite(*xuid, fence)) {
+                        runtime.recordFenceRejected();
+                        return ll::makeStringError(
+                            "player fence rejected local write for xuid " + *xuid
+                        );
+                    }
+                    row.fence = fence;
+                }
                 ChangeSet changeSet;
                 changeSet.origin = runtime.config().nodeId;
                 changeSet.seq = runtime.peekNextSeq(datasetName);

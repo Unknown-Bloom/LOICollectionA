@@ -1,7 +1,7 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
-#include <deque>
 #include <memory>
 #include <string>
 #include <utility>
@@ -10,6 +10,8 @@
 #include <asio.hpp>
 
 #include "LOICollectionA/base/Ownership.h"
+#include "LOICollectionA/data/sync/SyncBatch.h"
+#include "LOICollectionA/data/sync/SyncCodec.h"
 #include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncProtocol.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
@@ -19,6 +21,40 @@
 #include "LOICollectionA/data/sync/internal/SyncLink.h"
 
 namespace LOICollection::data::sync::service_detail {
+    namespace {
+        FramePriority priorityOf(MessageType type) {
+            switch (type) {
+                case MessageType::Ready:
+                case MessageType::VoteRequest:
+                case MessageType::VoteResponse:
+                case MessageType::Heartbeat:
+                case MessageType::HeartbeatAck:
+                case MessageType::TreeUpdate:
+                case MessageType::LeaseRequest:
+                case MessageType::LeaseGrant:
+                case MessageType::Redirect:
+                case MessageType::Ping:
+                case MessageType::Pong:
+                case MessageType::SpineAttach:
+                case MessageType::SpineAck:
+                case MessageType::FencePrepare:
+                case MessageType::FencePromise:
+                case MessageType::FenceGrant:
+                case MessageType::DigestSummary:
+                case MessageType::DigestMismatch:
+                case MessageType::Error:
+                    return FramePriority::Control;
+                case MessageType::SnapshotPage:
+                case MessageType::SnapshotManifest:
+                case MessageType::SnapshotPageRequest:
+                case MessageType::SnapshotManifestRequest:
+                    return FramePriority::Snapshot;
+                default:
+                    return FramePriority::Data;
+            }
+        }
+    }
+
     SyncLink::SyncLink(SyncCore& core) : mCore(core) {}
 
     void SyncLink::bind(SyncControl& control, SyncData& data) {
@@ -44,65 +80,920 @@ namespace LOICollection::data::sync::service_detail {
         if (ec)
             return ll::makeStringError("database sync listen failed: " + ec.message());
 
-        this->mAcceptThread = std::thread([this]() -> void { this->acceptLoop(); });
-        for (auto const& node : this->mCore.config.nodes) {
-            if (node.id == this->mCore.config.nodeId)
-                continue;
-            if (this->mCore.config.nodeId < node.id)
-                this->mDialThreads.emplace_back([this, node]() -> void { this->dialLoop(node); });
-        }
+        this->mCore.workers = makeOwned<asio::thread_pool>(
+            static_cast<std::size_t>(this->mCore.config.transport.workerThreads)
+        );
+        this->mCore.work = makeOwned<asio::executor_work_guard<asio::io_context::executor_type>>(
+            asio::make_work_guard(*this->mCore.io)
+        );
+        auto threadCount = std::max(1, this->mCore.config.transport.ioThreads);
+        for (int i = 0; i < threadCount; ++i)
+            this->mCore.ioThreads.emplace_back([this]() -> void { this->mCore.io->run(); });
+
+        this->startAccept();
+        this->startMaintenance();
         return {};
     }
 
     void SyncLink::stop() {
-        if (this->mAcceptor) {
-            asio::error_code ec;
-            this->mAcceptor->close(ec);
-        }
+        if (this->mCore.stopping.exchange(true))
+            return;
+        this->mCore.running.store(false);
         this->mCore.notify();
+
+        if (this->mCore.work)
+            this->mCore.work->reset();
+        this->mCore.io->stop();
+        for (auto& thread : this->mCore.ioThreads)
+            if (thread.joinable())
+                thread.join();
+        this->mCore.ioThreads.clear();
+        if (this->mCore.workers) {
+            this->mCore.workers->join();
+            this->mCore.workers.reset();
+        }
+        this->mCore.work.reset();
 
         std::vector<std::shared_ptr<Connection>> conns;
         {
             std::lock_guard lock(this->mConnMutex);
-            for (auto& [node, conn] : this->mConnections)
+            for (auto& [id, conn] : this->mConnections) {
+                (void)id;
                 if (conn)
                     conns.push_back(conn);
-            for (auto& conn : this->mRetired)
-                if (conn)
-                    conns.push_back(conn);
+            }
             this->mConnections.clear();
-            this->mRetired.clear();
+            this->mDialing.clear();
         }
-        for (auto& conn : conns)
-            conn->close();
+        for (auto& conn : conns) {
+            bool expected = true;
+            if (conn->alive.compare_exchange_strong(expected, false)) {
+                asio::error_code ec;
+                conn->socket.close(ec);
+            }
+        }
+        if (this->mAcceptor) {
+            asio::error_code ec;
+            this->mAcceptor->close(ec);
+            this->mAcceptor.reset();
+        }
+        this->mMaintenanceTimer.reset();
 
-        if (this->mAcceptThread.joinable())
-            this->mAcceptThread.join();
-        for (auto& thread : this->mDialThreads)
-            if (thread.joinable())
-                thread.join();
-        this->mDialThreads.clear();
+        this->mCore.io = makeShared<asio::io_context>();
+        this->mCore.floodSeen.clear();
+        this->mCore.nextMessageId.store(0);
+    }
 
+    std::vector<std::shared_ptr<Connection>> SyncLink::connectionSnapshot() {
+        std::vector<std::shared_ptr<Connection>> out;
+        std::lock_guard lock(this->mConnMutex);
+        out.reserve(this->mConnections.size());
+        for (auto const& [id, conn] : this->mConnections) {
+            (void)id;
+            if (conn && conn->alive.load() && conn->ready.load())
+                out.push_back(conn);
+        }
+        return out;
+    }
+
+    std::shared_ptr<Connection> SyncLink::connectionFor(NodeId node) {
+        std::lock_guard lock(this->mConnMutex);
+        auto it = this->mConnections.find(node);
+        if (it == this->mConnections.end() || !it->second || !it->second->alive.load())
+            return {};
+        return it->second;
+    }
+
+    std::vector<std::shared_ptr<Connection>> SyncLink::neighborsExcept(NodeId node) {
+        std::vector<std::shared_ptr<Connection>> out;
+        std::lock_guard lock(this->mConnMutex);
+        for (auto const& [id, conn] : this->mConnections) {
+            if (id == node || !conn || !conn->alive.load() || !conn->ready.load())
+                continue;
+            out.push_back(conn);
+        }
+        return out;
+    }
+
+    bool SyncLink::isControlMessage(MessageType type) const noexcept {
+        return priorityOf(type) == FramePriority::Control;
+    }
+
+    void SyncLink::startAccept() {
+        if (!this->mCore.running.load() || this->mCore.stopping.load() || !this->mAcceptor)
+            return;
+        this->mAcceptor->async_accept(
+            [this](asio::error_code ec, asio::ip::tcp::socket socket) -> void {
+                this->handleAccept(ec, std::move(socket));
+            }
+        );
+    }
+
+    void SyncLink::handleAccept(asio::error_code ec, asio::ip::tcp::socket socket) {
+        if (ec) {
+            if (!this->mCore.stopping.load() && this->mCore.running.load()) {
+                auto timer = makeShared<asio::steady_timer>(*this->mCore.io);
+                timer->expires_after(std::chrono::milliseconds(100));
+                timer->async_wait([this, timer](asio::error_code) -> void {
+                    this->startAccept();
+                });
+            }
+            return;
+        }
+        asio::error_code ignored;
+        socket.non_blocking(true, ignored);
+        auto remoteIp = socketRemoteAddress(socket);
+        if (!this->checkIngressRateLimit(remoteIp) || !this->tryBeginHandshake(remoteIp)) {
+            this->mCore.runtime.recordRateLimited();
+            asio::error_code closeEc;
+            socket.close(closeEc);
+            this->startAccept();
+            return;
+        }
+        auto conn = makeShared<Connection>(this->mCore.io, std::move(socket));
+        this->mCore.postWorker([this, conn, remoteIp]() -> void {
+            this->handshakeResponder(conn, remoteIp);
+        });
+        this->startAccept();
+    }
+
+    bool SyncLink::tryBeginHandshake(std::string const& ip) {
+        std::lock_guard lock(this->mHandshakeMutex);
+        if (this->mActiveHandshakes >= this->mCore.config.maxConcurrentHandshakes)
+            return false;
+        auto it = this->mHandshakeByIp.find(ip);
+        auto active = it == this->mHandshakeByIp.end() ? 0 : it->second;
+        if (active >= kMaxHandshakesPerIp)
+            return false;
+        ++this->mActiveHandshakes;
+        this->mHandshakeByIp[ip] = active + 1;
+        return true;
+    }
+
+    void SyncLink::endHandshake(std::string const& ip) {
+        std::lock_guard lock(this->mHandshakeMutex);
+        if (this->mActiveHandshakes > 0)
+            --this->mActiveHandshakes;
+        auto it = this->mHandshakeByIp.find(ip);
+        if (it != this->mHandshakeByIp.end() && --it->second <= 0)
+            this->mHandshakeByIp.erase(it);
+    }
+
+    void SyncLink::handshakeResponder(std::shared_ptr<Connection> conn, std::string remoteIp) {
+        conn->handshaking.store(true);
+        NodeId remote = 0;
+        bool ok = false;
+        try {
+            ok = this->responderHandshake(conn->socket, remote, conn->session);
+        } catch (...) {
+            ok = false;
+        }
+        conn->handshaking.store(false);
+        this->endHandshake(remoteIp);
+        if (!ok || this->mCore.stopping.load() || !this->mCore.running.load()) {
+            this->recordAuthFailure(remoteIp);
+            asio::error_code ec;
+            conn->socket.close(ec);
+            return;
+        }
+        this->recordAuthSuccess(remoteIp);
+        conn->nodeId = remote;
+        asio::error_code ec;
+        conn->socket.non_blocking(true, ec);
+        asio::post(*this->mCore.io, [this, conn]() -> void {
+            if (this->mCore.stopping.load() || !this->mCore.running.load()) {
+                asio::error_code closeEc;
+                conn->socket.close(closeEc);
+                return;
+            }
+            this->attachConnection(conn);
+        });
+    }
+
+    void SyncLink::startMaintenance() {
+        if (!this->mCore.running.load() || this->mCore.stopping.load())
+            return;
+        if (!this->mMaintenanceTimer)
+            this->mMaintenanceTimer = makeShared<asio::steady_timer>(*this->mCore.io);
+        this->mMaintenanceTimer->expires_after(std::chrono::milliseconds(10));
+        this->mMaintenanceTimer->async_wait([this](asio::error_code ec) -> void {
+            if (ec || this->mCore.stopping.load() || !this->mCore.running.load())
+                return;
+            this->maintenance();
+        });
+    }
+
+    void SyncLink::maintenance() {
+        auto selfId = this->mCore.config.nodeId;
+        auto now = steadyMs();
+        auto parent = this->mCore.topology.parentOf(selfId);
+        for (auto child : this->mCore.topology.childrenOf(selfId)) {
+            if (!this->connectionFor(child))
+                this->dialNode(child);
+        }
+        if (parent.has_value() && !this->connectionFor(*parent)) {
+            auto candidates = this->mCore.topology.backupCandidates(selfId);
+            if (!candidates.empty()) {
+                auto slot = static_cast<std::size_t>(now / 700) % candidates.size();
+                auto candidate = candidates[slot];
+                bool connected = static_cast<bool>(this->connectionFor(candidate));
+                bool dialing = false;
+                {
+                    std::lock_guard lock(this->mConnMutex);
+                    dialing = this->mDialing.contains(candidate);
+                }
+                if (!connected && !dialing)
+                    this->dialNode(candidate);
+            }
+        }
+        if (this->mControl) {
+            auto tasks = this->mControl->tick(now);
+            for (auto const& task : tasks) {
+                if (task.target)
+                    this->sendMessage(task.target, task.type, task.message);
+                else if (task.targetNode != 0)
+                    this->sendRouted(task.targetNode, task.type, task.message);
+                else
+                    this->broadcast(task.type, task.message);
+            }
+        }
+        if (this->mData)
+            this->mData->tick(now);
+        if (this->mCore.running.load() && !this->mCore.stopping.load())
+            this->startMaintenance();
+    }
+
+    void SyncLink::dialNode(NodeId target) {
         {
-            std::unique_lock lock(this->mWorkersMutex);
-            this->mWorkersCv.wait_for(lock, std::chrono::seconds(15), [&]() -> bool {
-                return this->mActiveHandshakes <= 0;
+            std::lock_guard lock(this->mConnMutex);
+            if (this->mDialing.contains(target) || this->mConnections.contains(target))
+                return;
+            this->mDialing.insert(target);
+        }
+        auto node = this->mCore.config.findNode(target);
+        if (!node) {
+            std::lock_guard lock(this->mConnMutex);
+            this->mDialing.erase(target);
+            return;
+        }
+        auto socket = makeShared<asio::ip::tcp::socket>(*this->mCore.io);
+        auto timer = makeShared<asio::steady_timer>(*this->mCore.io);
+        asio::error_code ec;
+        auto address = asio::ip::make_address(node->address, ec);
+        if (!ec) {
+            this->beginConnect(target, socket, timer);
+            return;
+        }
+        auto resolver = makeShared<asio::ip::tcp::resolver>(*this->mCore.io);
+        auto addressText = node->address;
+        auto portText = std::to_string(node->port);
+        resolver->async_resolve(
+            addressText, portText,
+            [this, target, socket, timer, resolver, addressText, portText](
+                asio::error_code resolveEc, asio::ip::tcp::resolver::results_type results
+            ) -> void {
+                (void)resolver;
+                (void)addressText;
+                (void)portText;
+                if (resolveEc || results.empty() || this->mCore.stopping.load()) {
+                    std::lock_guard lock(this->mConnMutex);
+                    this->mDialing.erase(target);
+                    return;
+                }
+                asio::error_code openEc;
+                auto endpoint = results.begin()->endpoint();
+                socket->open(endpoint.protocol(), openEc);
+                if (openEc) {
+                    std::lock_guard lock(this->mConnMutex);
+                    this->mDialing.erase(target);
+                    return;
+                }
+                this->beginConnect(target, socket, timer);
+            }
+        );
+    }
+
+    void SyncLink::beginConnect(
+        NodeId target, std::shared_ptr<asio::ip::tcp::socket> socket,
+        std::shared_ptr<asio::steady_timer> timer
+    ) {
+        auto node = this->mCore.config.findNode(target);
+        if (!node) {
+            std::lock_guard lock(this->mConnMutex);
+            this->mDialing.erase(target);
+            return;
+        }
+        auto endpoint = asio::ip::tcp::endpoint(asio::ip::make_address(node->address), node->port);
+        asio::error_code openEc;
+        if (!socket->is_open()) {
+            socket->open(endpoint.protocol(), openEc);
+            if (openEc) {
+                std::lock_guard lock(this->mConnMutex);
+                this->mDialing.erase(target);
+                return;
+            }
+        }
+        timer->expires_after(std::chrono::milliseconds(kConnectTimeoutMs));
+        timer->async_wait([socket, target, this](asio::error_code waitEc) -> void {
+            (void)target;
+            if (!waitEc) {
+                asio::error_code closeEc;
+                socket->close(closeEc);
+            }
+        });
+        socket->async_connect(endpoint, [this, target, socket, timer](
+            asio::error_code connectEc
+        ) -> void {
+            timer->cancel();
+            if (connectEc || this->mCore.stopping.load() || !this->mCore.running.load()) {
+                asio::error_code closeEc;
+                socket->close(closeEc);
+                std::lock_guard lock(this->mConnMutex);
+                this->mDialing.erase(target);
+                return;
+            }
+            asio::error_code ec;
+            socket->non_blocking(true, ec);
+            auto conn = makeShared<Connection>(this->mCore.io, std::move(*socket));
+            conn->nodeId = target;
+            conn->initiator = true;
+            this->mCore.postWorker([this, conn, timer]() -> void {
+                this->handshakeInitiator(conn, timer);
             });
-        }
-        this->reapHandshakeWorkers();
-        std::vector<HandshakeWorker> workers;
-        {
-            std::lock_guard lock(this->mWorkersMutex);
-            workers.swap(this->mHandshakeWorkers);
-        }
-        for (auto& worker : workers)
-            if (worker.thread.joinable())
-                worker.thread.join();
+        });
+    }
 
-        for (auto& conn : conns)
-            if (conn)
-                conn->joinThreads();
-        this->mAcceptor.reset();
+    void SyncLink::handshakeInitiator(
+        std::shared_ptr<Connection> conn, std::shared_ptr<asio::steady_timer> timer
+    ) {
+        (void)timer;
+        conn->handshaking.store(true);
+        bool ok = false;
+        try {
+            ok = this->initiatorHandshake(conn->socket, conn->nodeId, conn->session);
+        } catch (...) {
+            ok = false;
+        }
+        conn->handshaking.store(false);
+        if (!ok || this->mCore.stopping.load() || !this->mCore.running.load()) {
+            asio::error_code ec;
+            conn->socket.close(ec);
+            std::lock_guard lock(this->mConnMutex);
+            this->mDialing.erase(conn->nodeId);
+            return;
+        }
+        asio::post(*this->mCore.io, [this, conn]() -> void {
+            {
+                std::lock_guard lock(this->mConnMutex);
+                this->mDialing.erase(conn->nodeId);
+            }
+            if (this->mCore.stopping.load() || !this->mCore.running.load()) {
+                asio::error_code ec;
+                conn->socket.close(ec);
+                return;
+            }
+            this->attachConnection(conn);
+        });
+    }
+
+    void SyncLink::attachConnection(std::shared_ptr<Connection> conn) {
+        if (this->mCore.stopping.load() || !this->mCore.running.load()) {
+            asio::error_code ec;
+            conn->socket.close(ec);
+            return;
+        }
+        conn->ready.store(true);
+        conn->lastSeen.store(steadyMs());
+        std::shared_ptr<Connection> old;
+        bool keepNew = true;
+        {
+            std::lock_guard lock(this->mConnMutex);
+            auto found = this->mConnections.find(conn->nodeId);
+            bool selfSmaller = this->mCore.config.nodeId < conn->nodeId;
+            if (found != this->mConnections.end() && found->second && found->second != conn) {
+                auto existing = found->second;
+                bool existingCanonical = existing->initiator == selfSmaller;
+                bool newCanonical = conn->initiator == selfSmaller;
+                if (existingCanonical && !newCanonical) {
+                    keepNew = false;
+                } else {
+                    old = existing;
+                    found->second = conn;
+                }
+            } else if (found == this->mConnections.end()) {
+                this->mConnections.emplace(conn->nodeId, conn);
+            } else {
+                found->second = conn;
+            }
+        }
+        if (!keepNew) {
+            conn->close();
+            return;
+        }
+        if (old)
+            old->close();
+        this->mCore.runtime.logInfo(
+            "DatabaseSync connected to node " + std::to_string(conn->nodeId)
+            + " via spine, " + (this->mControl ? this->mControl->onlineText() : std::string("?"))
+        );
+        this->startRead(conn);
+        this->onConnectionReady(conn);
+        if (this->mData)
+            this->mData->markDirtyConnection(conn->nodeId);
+        this->mCore.notify();
+    }
+
+    void SyncLink::onConnectionReady(std::shared_ptr<Connection> const& conn) {
+        if (!this->mControl || !this->mData)
+            return;
+        SyncMessage ready = this->mControl->readyMessage();
+        ready.nodeId = this->mCore.config.nodeId;
+        this->sendMessage(conn, MessageType::Ready, ready);
+        this->mData->sendSchemas(conn);
+        this->mData->sendAllVectors(conn);
+        auto tasks = this->mControl->connectionReadyTasks();
+        for (auto const& task : tasks)
+            this->sendMessage(conn, task.type, task.message);
+    }
+
+    void SyncLink::onConnectionClosed(std::shared_ptr<Connection> const& conn) {
+        bool removed = false;
+        {
+            std::lock_guard lock(this->mConnMutex);
+            auto it = this->mConnections.find(conn->nodeId);
+            if (it != this->mConnections.end() && it->second == conn) {
+                this->mConnections.erase(it);
+                removed = true;
+            }
+        }
+        if (!removed)
+            return;
+        if (this->mData)
+            this->mData->markDirtyConnection(conn->nodeId);
+        this->mCore.notify();
+        if (this->mCore.running.load() && !this->mCore.stopping.load())
+            this->mCore.runtime.logInfo(
+                "DatabaseSync disconnected from node " + std::to_string(conn->nodeId)
+            );
+    }
+
+    void SyncLink::sendEncoded(
+        std::shared_ptr<Connection> const& conn, MessageType type, std::string_view payload
+    ) {
+        if (!conn || !conn->alive.load() || !conn->ready.load())
+            return;
+        bool start = false;
+        auto priority = priorityOf(type);
+        auto result = conn->sealAndQueue(type, payload, priority, start);
+        if (result == Connection::QueueResult::Failed) {
+            conn->close();
+            this->onConnectionClosed(conn);
+            return;
+        }
+        if (result == Connection::QueueResult::Full) {
+            if (priority == FramePriority::Control) {
+                conn->close();
+                this->onConnectionClosed(conn);
+            }
+            return;
+        }
+        if (start)
+            this->startWrite(conn);
+    }
+
+    void SyncLink::sendMessage(
+        std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage const& message
+    ) {
+        if (!conn || !conn->alive.load() || !conn->ready.load())
+            return;
+        SyncMessage out = message;
+        out.sourceNode = this->mCore.config.nodeId;
+        out.targetNode = conn->nodeId;
+        out.msgId = 0;
+        out.ttl = 1;
+        if (out.nodeId == 0)
+            out.nodeId = this->mCore.config.nodeId;
+        auto encoded = encodeMessage(out);
+        if (!encoded.has_value()) {
+            this->mCore.runtime.logWarn("DatabaseSync message encode failed: " + encoded.error().message());
+            return;
+        }
+        this->sendEncoded(conn, type, *encoded);
+    }
+
+    void SyncLink::sendMessage(
+        std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage&& message
+    ) {
+        this->sendMessage(conn, type, static_cast<SyncMessage const&>(message));
+    }
+
+    void SyncLink::broadcast(MessageType type, SyncMessage const& message) {
+        SyncMessage out = message;
+        out.sourceNode = this->mCore.config.nodeId;
+        out.targetNode = 0;
+        out.msgId = this->mCore.nextMsgId();
+        out.ttl = static_cast<std::uint32_t>(std::max(1, this->mCore.topology.maxHops()));
+        if (out.nodeId == 0)
+            out.nodeId = this->mCore.config.nodeId;
+        (void)this->mCore.floodSeen.seen(out.sourceNode, out.msgId);
+        auto encoded = encodeMessage(out);
+        if (!encoded.has_value()) {
+            this->mCore.runtime.logWarn("DatabaseSync broadcast encode failed: " + encoded.error().message());
+            return;
+        }
+        for (auto const& conn : this->connectionSnapshot())
+            this->sendEncoded(conn, type, *encoded);
+    }
+
+    void SyncLink::sendRouted(NodeId target, MessageType type, SyncMessage const& message) {
+        if (target == 0 || target == this->mCore.config.nodeId)
+            return;
+        SyncMessage out = message;
+        out.sourceNode = this->mCore.config.nodeId;
+        out.targetNode = target;
+        out.msgId = this->mCore.nextMsgId();
+        out.ttl = static_cast<std::uint32_t>(std::max(1, this->mCore.topology.maxHops()));
+        if (out.nodeId == 0)
+            out.nodeId = this->mCore.config.nodeId;
+        (void)this->mCore.floodSeen.seen(out.sourceNode, out.msgId);
+        auto encoded = encodeMessage(out);
+        if (!encoded.has_value())
+            return;
+        auto next = this->mCore.topology.nextHop(this->mCore.config.nodeId, target);
+        auto conn = next.has_value() ? this->connectionFor(*next) : std::shared_ptr<Connection>();
+        if (!conn && next == this->mCore.topology.parentOf(this->mCore.config.nodeId)) {
+            auto tempParent = this->mControl ? this->mControl->temporaryParent() : NodeId{ 0 };
+            if (tempParent != 0 && tempParent != target)
+                conn = this->connectionFor(tempParent);
+            if (!conn && !this->mCore.topology.childrenOf(this->mCore.config.nodeId).empty())
+                for (auto child : this->mCore.topology.childrenOf(this->mCore.config.nodeId))
+                    if (auto childConn = this->connectionFor(child)) {
+                        conn = childConn;
+                        break;
+                    }
+        }
+        if (!conn) {
+            this->mCore.warnThrottled(
+                "route:" + std::to_string(target),
+                "DatabaseSync no route to node " + std::to_string(target)
+            );
+            return;
+        }
+        this->sendEncoded(conn, type, *encoded);
+    }
+
+    void SyncLink::sendReply(
+        std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage const& message,
+        SyncMessage const& request
+    ) {
+        auto target = request.sourceNode != 0 ? request.sourceNode : (conn ? conn->nodeId : 0);
+        if (target == 0 || target == this->mCore.config.nodeId)
+            return;
+        if (conn && conn->nodeId == target) {
+            this->sendMessage(conn, type, message);
+            return;
+        }
+        auto direct = this->connectionFor(target);
+        if (direct) {
+            this->sendMessage(direct, type, message);
+            return;
+        }
+        this->sendRouted(target, type, message);
+    }
+
+    void SyncLink::sendPackTo(std::shared_ptr<Connection> const& conn, std::string_view pack) {
+        if (!conn || !conn->alive.load() || !conn->ready.load())
+            return;
+        bool start = false;
+        auto result = conn->sealAndQueue(MessageType::Pack, pack, FramePriority::Data, start);
+        if (result == Connection::QueueResult::Failed) {
+            conn->close();
+            this->onConnectionClosed(conn);
+            return;
+        }
+        if (result == Connection::QueueResult::Full)
+            return;
+        if (start)
+            this->startWrite(conn);
+    }
+
+    void SyncLink::broadcastPack(std::string const& pack) {
+        for (auto const& conn : this->connectionSnapshot())
+            this->sendPackTo(conn, pack);
+    }
+
+    void SyncLink::forwardPack(std::string const& pack, NodeId excludeNode) {
+        for (auto const& conn : this->connectionSnapshot()) {
+            if (conn->nodeId == excludeNode)
+                continue;
+            this->sendPackTo(conn, pack);
+        }
+    }
+
+    void SyncLink::forwardMessage(
+        std::shared_ptr<Connection> const& ingress, MessageType type, SyncMessage const& message
+    ) {
+        auto encoded = encodeMessage(message);
+        if (!encoded.has_value())
+            return;
+        if (message.targetNode != 0) {
+            auto next = this->mCore.topology.nextHop(this->mCore.config.nodeId, message.targetNode);
+            if (!next.has_value() || *next == ingress->nodeId)
+                return;
+            if (auto conn = this->connectionFor(*next))
+                this->sendEncoded(conn, type, *encoded);
+            return;
+        }
+        for (auto const& conn : this->neighborsExcept(ingress->nodeId))
+            this->sendEncoded(conn, type, *encoded);
+    }
+
+    void SyncLink::startRead(std::shared_ptr<Connection> conn) {
+        asio::post(conn->strand, [this, conn]() -> void {
+            if (!conn->alive.load() || this->mCore.stopping.load())
+                return;
+            this->readHeader(conn);
+        });
+    }
+
+    void SyncLink::readHeader(std::shared_ptr<Connection> conn) {
+        if (!conn->readTimer)
+            conn->readTimer = makeShared<asio::steady_timer>(*this->mCore.io);
+        conn->readTimer->expires_after(
+            std::chrono::milliseconds(this->mCore.config.transport.frameDeadlineMs)
+        );
+        conn->readTimer->async_wait(asio::bind_executor(
+            conn->strand, [this, conn](asio::error_code ec) -> void {
+                if (!ec) {
+                    conn->close();
+                    this->onConnectionClosed(conn);
+                }
+            }
+        ));
+        auto header = makeShared<std::array<char, 4>>();
+        asio::async_read(
+            conn->socket, asio::buffer(header->data(), 4), asio::bind_executor(
+                conn->strand,
+                [this, conn, header](asio::error_code ec, std::size_t) -> void {
+                    if (conn->readTimer)
+                        conn->readTimer->cancel();
+                    if (ec || !conn->alive.load()) {
+                        conn->close();
+                        this->onConnectionClosed(conn);
+                        return;
+                    }
+                    auto length = readU32(header->data());
+                    if (length == 0 || length > this->mCore.config.transport.maxFrameBytes) {
+                        conn->close();
+                        this->onConnectionClosed(conn);
+                        return;
+                    }
+                    this->readBody(conn, length);
+                }
+            )
+        );
+    }
+
+    void SyncLink::readBody(std::shared_ptr<Connection> conn, std::uint32_t size) {
+        auto body = makeShared<std::string>(size, '\0');
+        conn->readTimer->expires_after(
+            std::chrono::milliseconds(this->mCore.config.transport.frameDeadlineMs)
+        );
+        conn->readTimer->async_wait(asio::bind_executor(
+            conn->strand, [this, conn](asio::error_code ec) -> void {
+                if (!ec) {
+                    conn->close();
+                    this->onConnectionClosed(conn);
+                }
+            }
+        ));
+        asio::async_read(
+            conn->socket, asio::buffer(*body), asio::bind_executor(
+                conn->strand,
+                [this, conn, body](asio::error_code ec, std::size_t) -> void {
+                    if (conn->readTimer)
+                        conn->readTimer->cancel();
+                    if (ec || !conn->alive.load()) {
+                        conn->close();
+                        this->onConnectionClosed(conn);
+                        return;
+                    }
+                    conn->lastSeen.store(steadyMs());
+                    this->handleFrame(conn, FrameData{ MessageType::Error, std::move(*body) });
+                }
+            )
+        );
+    }
+
+    void SyncLink::handleFrame(std::shared_ptr<Connection> conn, FrameData frame) {
+        FrameData opened;
+        if (!conn->openFrom(frame.payload, opened)) {
+            this->mCore.runtime.logWarn(
+                "DatabaseSync rejected frame from node " + std::to_string(conn->nodeId)
+            );
+            conn->close();
+            this->onConnectionClosed(conn);
+            return;
+        }
+        frame = std::move(opened);
+        if (frame.type == MessageType::Pack) {
+            auto payload = makeShared<std::string>(std::move(frame.payload));
+            this->mCore.postWorker([this, conn, payload]() -> void {
+                if (this->mData && !this->mCore.stopping.load()) {
+                    try {
+                        this->mData->handlePack(conn, *payload);
+                    } catch (...) {
+                    }
+                }
+                this->startRead(conn);
+            });
+            return;
+        }
+        auto decoded = decodeMessage(frame.type, frame.payload);
+        if (!decoded.has_value()) {
+            this->mCore.runtime.logWarn(
+                "DatabaseSync invalid message from node " + std::to_string(conn->nodeId)
+                + ": " + decoded.error().message()
+            );
+            this->startRead(conn);
+            return;
+        }
+        SyncMessage message = std::move(*decoded);
+        if (message.sourceNode == 0)
+            message.sourceNode = conn->nodeId;
+        if (message.nodeId == 0)
+            message.nodeId = message.sourceNode;
+        if (!this->mCore.isAllowedNode(message.sourceNode)) {
+            this->startRead(conn);
+            return;
+        }
+        if (message.msgId != 0 && this->mCore.floodSeen.seen(message.sourceNode, message.msgId)) {
+            this->startRead(conn);
+            return;
+        }
+        if (message.targetNode != 0 && message.targetNode != this->mCore.config.nodeId) {
+            if (message.ttl > 1) {
+                SyncMessage forwarded = message;
+                forwarded.ttl = message.ttl - 1;
+                this->forwardMessage(conn, frame.type, forwarded);
+            }
+            this->startRead(conn);
+            return;
+        }
+        if (message.targetNode == 0 && message.ttl > 1) {
+            SyncMessage forwarded = message;
+            forwarded.ttl = message.ttl - 1;
+            this->forwardMessage(conn, frame.type, forwarded);
+        }
+        if (this->isControlMessage(frame.type)) {
+            try {
+                this->dispatchMessage(conn, frame.type, message);
+            } catch (...) {
+            }
+            this->startRead(conn);
+            return;
+        }
+        this->dispatchOffload(conn, frame.type, std::move(message));
+    }
+
+    void SyncLink::dispatchOffload(
+        std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage message
+    ) {
+        this->mCore.postWorker([this, conn, type, message = std::move(message)]() -> void {
+            if (!this->mCore.stopping.load()) {
+                try {
+                    this->dispatchMessage(conn, type, message);
+                } catch (...) {
+                }
+            }
+            this->startRead(conn);
+        });
+    }
+
+    void SyncLink::dispatchMessage(
+        std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage const& message
+    ) {
+        switch (type) {
+            case MessageType::Ready: {
+                if (this->mControl)
+                    this->mControl->handleReady(conn, message);
+                break;
+            }
+            case MessageType::VoteRequest:
+                if (this->mControl) this->mControl->handleVoteRequest(conn, message);
+                break;
+            case MessageType::VoteResponse:
+                if (this->mControl) this->mControl->handleVoteResponse(conn, message);
+                break;
+            case MessageType::Heartbeat:
+                if (this->mControl) this->mControl->handleHeartbeat(conn, message);
+                break;
+            case MessageType::HeartbeatAck:
+                if (this->mControl) this->mControl->handleHeartbeatAck(conn, message);
+                break;
+            case MessageType::SpineAttach:
+                if (this->mControl) this->mControl->handleSpineAttach(conn, message);
+                break;
+            case MessageType::SpineAck:
+                if (this->mControl) this->mControl->handleSpineAck(conn, message);
+                break;
+            case MessageType::FencePrepare:
+                if (this->mControl) this->mControl->handleFencePrepare(conn, message);
+                break;
+            case MessageType::FencePromise:
+                if (this->mControl) this->mControl->handleFencePromise(conn, message);
+                break;
+            case MessageType::FenceGrant:
+                if (this->mControl) this->mControl->handleFenceGrant(conn, message);
+                break;
+            case MessageType::Vectors:
+                if (this->mData) this->mData->handleVectors(conn, message);
+                break;
+            case MessageType::ChangeBatch:
+                if (this->mData) this->mData->handleChangeBatch(conn, message);
+                break;
+            case MessageType::RequestRange:
+                if (this->mData) this->mData->handleRequestRange(conn, message);
+                break;
+            case MessageType::Ack:
+                if (this->mData) this->mData->handleAck(conn, message);
+                break;
+            case MessageType::SchemaList:
+                if (this->mData) this->mData->handleSchemaList(conn, message);
+                break;
+            case MessageType::SnapshotManifestRequest:
+                if (this->mData) this->mData->handleSnapshotManifestRequest(conn, message);
+                break;
+            case MessageType::SnapshotManifest:
+                if (this->mData) this->mData->handleSnapshotManifest(conn, message);
+                break;
+            case MessageType::SnapshotPageRequest:
+                if (this->mData) this->mData->handleSnapshotPageRequest(conn, message);
+                break;
+            case MessageType::SnapshotPage:
+                if (this->mData) this->mData->handleSnapshotPage(conn, message);
+                break;
+            case MessageType::DigestSummary:
+                if (this->mData) this->mData->handleDigestSummary(conn, message);
+                break;
+            case MessageType::DigestMismatch:
+                break;
+            case MessageType::Error:
+                this->mCore.runtime.logWarn(
+                    "DatabaseSync peer " + std::to_string(conn->nodeId) + " error: " + message.text
+                );
+                break;
+            default:
+                break;
+        }
+    }
+
+    void SyncLink::startWrite(std::shared_ptr<Connection> conn) {
+        asio::post(conn->strand, [this, conn]() -> void {
+            if (!conn->alive.load() || this->mCore.stopping.load())
+                return;
+            std::string frame;
+            if (!conn->dequeueSealed(frame))
+                return;
+            auto buffer = makeShared<std::string>(std::move(frame));
+            if (!conn->writeTimer)
+                conn->writeTimer = makeShared<asio::steady_timer>(*this->mCore.io);
+            conn->writeTimer->expires_after(
+                std::chrono::milliseconds(this->mCore.config.transport.writeStallMs)
+            );
+            conn->writeTimer->async_wait(asio::bind_executor(
+                conn->strand, [this, conn](asio::error_code ec) -> void {
+                    if (!ec) {
+                        conn->close();
+                        this->onConnectionClosed(conn);
+                    }
+                }
+            ));
+            asio::async_write(
+                conn->socket, asio::buffer(*buffer), asio::bind_executor(
+                    conn->strand,
+                    [this, conn, buffer](asio::error_code ec, std::size_t) -> void {
+                        if (conn->writeTimer)
+                            conn->writeTimer->cancel();
+                        if (ec || !conn->alive.load()) {
+                            conn->close();
+                            this->onConnectionClosed(conn);
+                            return;
+                        }
+                        this->startWrite(conn);
+                    }
+                )
+            );
+        });
+    }
+
+    void SyncLink::checkIdle(std::int64_t now) {
+        for (auto const& conn : this->connectionSnapshot()) {
+            if (conn && conn->alive.load() && now - conn->lastSeen.load() > kIdleTimeoutMs) {
+                conn->close();
+                this->onConnectionClosed(conn);
+            }
+        }
     }
 
     bool SyncLink::transientError(asio::error_code const& ec) const noexcept {
@@ -173,13 +1064,6 @@ namespace LOICollection::data::sync::service_detail {
         return this->readFrameImpl(socket, limit, 0, false, maxBytes, out);
     }
 
-    bool SyncLink::readFrameStall(asio::ip::tcp::socket& socket, std::string& out) {
-        return this->readFrameImpl(
-            socket, steadyMs() + kIdleTimeoutMs, kFrameStallMs, true,
-            this->mCore.config.transport.maxFrameBytes, out
-        );
-    }
-
     bool SyncLink::writeAll(asio::ip::tcp::socket& socket, std::string_view data) {
         std::size_t sent = 0;
         auto deadline = steadyMs() + kWriteStallMs;
@@ -205,34 +1089,6 @@ namespace LOICollection::data::sync::service_detail {
         header.reserve(4);
         putU32(header, static_cast<std::uint32_t>(body.size()));
         return this->writeAll(socket, header) && this->writeAll(socket, body);
-    }
-
-    std::shared_ptr<Connection> SyncLink::connectPeer(asio::ip::tcp::endpoint const& endpoint) {
-        auto context = makeShared<asio::io_context>();
-        auto conn = makeShared<Connection>(context);
-        asio::error_code result = asio::error::operation_aborted;
-        asio::steady_timer timer(*context);
-        timer.expires_after(std::chrono::milliseconds(kConnectTimeoutMs));
-        timer.async_wait([&](asio::error_code ec) {
-            if (ec)
-                return;
-            asio::error_code ignored;
-            conn->socket.close(ignored);
-        });
-        conn->socket.open(endpoint.protocol(), result);
-        if (result)
-            return {};
-        conn->socket.async_connect(endpoint, [&](asio::error_code ec) {
-            result = ec;
-            timer.cancel();
-        });
-        context->run();
-        if (result)
-            return {};
-        conn->socket.non_blocking(true, result);
-        if (result)
-            return {};
-        return conn;
     }
 
     bool SyncLink::sendPlain(asio::ip::tcp::socket& socket, MessageType type, std::string_view payload) {
@@ -589,431 +1445,5 @@ namespace LOICollection::data::sync::service_detail {
             return false;
         }
         return true;
-    }
-
-    void SyncLink::sendMessage(
-        std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage const& message
-    ) {
-        if (!conn || !conn->alive || !conn->ready)
-            return;
-        auto encoded = encodeMessage(message);
-        if (!encoded.has_value()) {
-            this->mCore.runtime.logWarn("DatabaseSync message encode failed: " + encoded.error().message());
-            return;
-        }
-        if (!conn->sendSecure(type, *encoded)) {
-            conn->close();
-            this->mCore.notify();
-        }
-    }
-
-    void SyncLink::sendMessage(
-        std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage&& message
-    ) {
-        this->sendMessage(conn, type, static_cast<SyncMessage const&>(message));
-    }
-
-    std::vector<std::shared_ptr<Connection>> SyncLink::connectionSnapshot() {
-        std::vector<std::shared_ptr<Connection>> out;
-        std::lock_guard lock(this->mConnMutex);
-        out.reserve(this->mConnections.size());
-        for (auto const& [node, conn] : this->mConnections)
-            if (conn && conn->alive)
-                out.push_back(conn);
-        return out;
-    }
-
-    std::shared_ptr<Connection> SyncLink::connectionFor(NodeId node) {
-        std::lock_guard lock(this->mConnMutex);
-        auto it = this->mConnections.find(node);
-        if (it == this->mConnections.end() || !it->second || !it->second->alive)
-            return {};
-        return it->second;
-    }
-
-    void SyncLink::broadcast(MessageType type, SyncMessage const& message) {
-        auto conns = this->connectionSnapshot();
-        for (auto const& conn : conns)
-            this->sendMessage(conn, type, message);
-    }
-
-    void SyncLink::checkIdle(std::int64_t now) {
-        auto conns = this->connectionSnapshot();
-        for (auto const& conn : conns) {
-            if (conn && conn->alive && now - conn->lastSeen > kIdleTimeoutMs)
-                conn->close();
-        }
-        this->reapConnections();
-    }
-
-    void SyncLink::reapConnections() {
-        std::vector<std::shared_ptr<Connection>> dead;
-        std::vector<NodeId> lost;
-        {
-            std::lock_guard lock(this->mConnMutex);
-            for (auto it = this->mConnections.begin(); it != this->mConnections.end();) {
-                if (!it->second || !it->second->alive) {
-                    if (it->second) {
-                        it->second->close();
-                        lost.push_back(it->first);
-                    }
-                    dead.push_back(std::move(it->second));
-                    it = this->mConnections.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            for (auto& conn : this->mRetired)
-                if (conn)
-                    dead.push_back(std::move(conn));
-            this->mRetired.clear();
-        }
-        for (auto& conn : dead)
-            if (conn)
-                conn->joinThreads();
-        for (auto id : lost) {
-            if (this->mData)
-                this->mData->markDirtyConnection(id);
-            this->mCore.runtime.logInfo(
-                "DatabaseSync disconnected from node " + std::to_string(id)
-                + ", " + this->mControl->onlineText() + " nodes online"
-            );
-        }
-    }
-
-    void SyncLink::writerLoop(std::shared_ptr<Connection> conn) {
-        while (conn->alive) {
-            std::string body;
-            {
-                std::unique_lock lock(conn->queueMutex);
-                conn->queueCv.wait(lock, [&]() -> bool {
-                    return !conn->queue.empty() || conn->queueClosed || !conn->alive;
-                });
-                if (!conn->alive || conn->queueClosed)
-                    break;
-                body = std::move(conn->queue.front());
-                conn->queue.pop_front();
-                conn->queuedBytes = conn->queuedBytes >= body.size()
-                    ? conn->queuedBytes - body.size()
-                    : 0;
-                conn->queueCv.notify_all();
-            }
-            std::string frame;
-            frame.reserve(body.size() + 4);
-            putU32(frame, static_cast<std::uint32_t>(body.size()));
-            frame.append(body);
-            if (!this->writeAll(conn->socket, frame)) {
-                conn->close();
-                break;
-            }
-        }
-        conn->close();
-        this->mCore.notify();
-    }
-
-    void SyncLink::readerLoop(std::shared_ptr<Connection> conn) {
-        while (conn->alive) {
-            std::string body;
-            if (!this->readFrameStall(conn->socket, body))
-                break;
-            conn->lastSeen = steadyMs();
-            auto frame = conn->session.open(body);
-            if (!frame.has_value()) {
-                this->mCore.runtime.logWarn(
-                    "DatabaseSync rejected frame from node " + std::to_string(conn->nodeId)
-                    + ": " + frame.error().message()
-                );
-                break;
-            }
-            try {
-                this->dispatch(conn, *frame);
-            } catch (...) {
-                break;
-            }
-            this->mCore.notify();
-        }
-        conn->close();
-        this->mCore.notify();
-    }
-
-    void SyncLink::attachConnection(std::shared_ptr<Connection> conn) {
-        if (this->mCore.stopping.load() || !this->mCore.running.load()) {
-            conn->close();
-            return;
-        }
-        conn->ready = true;
-        conn->lastSeen = steadyMs();
-        {
-            std::lock_guard lock(this->mConnMutex);
-            if (auto existing = this->mConnections.find(conn->nodeId);
-                existing != this->mConnections.end()) {
-                if (existing->second) {
-                    existing->second->close();
-                    this->mRetired.push_back(existing->second);
-                }
-                existing->second = conn;
-            } else {
-                this->mConnections.emplace(conn->nodeId, conn);
-            }
-        }
-        this->mCore.runtime.logInfo(
-            "DatabaseSync connected to node " + std::to_string(conn->nodeId)
-            + ", " + this->mControl->onlineText() + " nodes online"
-        );
-
-        conn->readerThread = std::thread([this, conn]() -> void { this->readerLoop(conn); });
-        conn->writerThread = std::thread([this, conn]() -> void { this->writerLoop(conn); });
-        this->onConnectionReady(conn);
-        if (this->mData)
-            this->mData->markDirtyConnection(conn->nodeId);
-        this->mCore.notify();
-    }
-
-    void SyncLink::onConnectionReady(std::shared_ptr<Connection> const& conn) {
-        SyncMessage ready = this->mControl->readyMessage();
-        ready.nodeId = this->mCore.config.nodeId;
-        this->sendMessage(conn, MessageType::Ready, ready);
-        this->mData->sendSchemas(conn);
-        this->mData->sendAllVectors(conn);
-        auto tasks = this->mControl->connectionReadyTasks();
-        for (auto const& task : tasks)
-            this->sendMessage(conn, task.type, task.message);
-    }
-
-    void SyncLink::dialLoop(SyncNodeConfig node) {
-        while (this->mCore.running.load() && !this->mCore.stopping.load()) {
-            auto existing = this->connectionFor(node.id);
-            if (existing) {
-                this->mCore.waitDelay(200);
-                continue;
-            }
-
-            asio::error_code ec;
-            auto address = asio::ip::make_address(node.address, ec);
-            std::vector<asio::ip::tcp::endpoint> endpoints;
-            if (ec) {
-                asio::ip::tcp::resolver resolver(*this->mCore.io);
-                auto resolved = resolver.resolve(node.address, std::to_string(node.port), ec);
-                if (ec) {
-                    this->mCore.waitDelay(1000);
-                    continue;
-                }
-                for (auto const& entry : resolved)
-                    endpoints.push_back(entry.endpoint());
-            } else {
-                endpoints.emplace_back(address, node.port);
-            }
-
-            std::shared_ptr<Connection> conn;
-            for (auto const& endpoint : endpoints) {
-                if (!this->mCore.running.load() || this->mCore.stopping.load())
-                    break;
-                auto candidate = this->connectPeer(endpoint);
-                if (!candidate)
-                    continue;
-                conn = std::move(candidate);
-                break;
-            }
-            if (!conn) {
-                this->mCore.waitDelay(500);
-                continue;
-            }
-
-            if (!this->initiatorHandshake(conn->socket, node.id, conn->session)) {
-                asio::error_code ignored;
-                conn->socket.close(ignored);
-                this->mCore.waitDelay(500);
-                continue;
-            }
-
-            conn->nodeId = node.id;
-            this->attachConnection(conn);
-        }
-    }
-
-    void SyncLink::handleAccepted(std::string const& remoteIp, asio::ip::tcp::socket socket) {
-        auto conn = makeShared<Connection>(this->mCore.io);
-        conn->socket = std::move(socket);
-        NodeId remote = 0;
-        bool ok = false;
-        try {
-            ok = this->responderHandshake(conn->socket, remote, conn->session);
-        } catch (...) {
-            ok = false;
-        }
-        if (!ok) {
-            this->recordAuthFailure(remoteIp);
-            asio::error_code ignored;
-            conn->socket.close(ignored);
-            return;
-        }
-
-        this->recordAuthSuccess(remoteIp);
-        conn->nodeId = remote;
-        this->attachConnection(conn);
-    }
-
-    void SyncLink::handleAcceptedGuarded(std::string remoteIp, asio::ip::tcp::socket socket) {
-        try {
-            this->handleAccepted(remoteIp, std::move(socket));
-        } catch (...) {
-        }
-        {
-            std::lock_guard lock(this->mWorkersMutex);
-            if (this->mActiveHandshakes > 0)
-                this->mActiveHandshakes -= 1;
-            auto it = this->mHandshakeByIp.find(remoteIp);
-            if (it != this->mHandshakeByIp.end() && --it->second <= 0)
-                this->mHandshakeByIp.erase(it);
-        }
-        this->mWorkersCv.notify_all();
-    }
-
-    bool SyncLink::spawnHandshakeWorker(std::string const& ip, asio::ip::tcp::socket socket) {
-        std::lock_guard lock(this->mWorkersMutex);
-        int limit = this->isIpBanned(ip) ? 1 : kMaxHandshakesPerIp;
-        auto it = this->mHandshakeByIp.find(ip);
-        int activeIp = it == this->mHandshakeByIp.end() ? 0 : it->second;
-        if (this->mActiveHandshakes >= this->mCore.config.maxConcurrentHandshakes
-            || activeIp >= limit)
-            return false;
-
-        auto done = makeShared<std::atomic<bool>>(false);
-        this->mHandshakeWorkers.push_back(HandshakeWorker{ std::thread{}, done });
-        try {
-            this->mHandshakeWorkers.back().thread = std::thread(
-                [this, ip, socket = std::move(socket), done]() mutable -> void {
-                    this->handleAcceptedGuarded(ip, std::move(socket));
-                    done->store(true);
-                }
-            );
-        } catch (...) {
-            this->mHandshakeWorkers.pop_back();
-            this->mWorkersCv.notify_all();
-            return false;
-        }
-        this->mActiveHandshakes += 1;
-        this->mHandshakeByIp[ip] = activeIp + 1;
-        return true;
-    }
-
-    void SyncLink::reapHandshakeWorkers() {
-        std::vector<HandshakeWorker> finished;
-        {
-            std::lock_guard lock(this->mWorkersMutex);
-            for (auto it = this->mHandshakeWorkers.begin(); it != this->mHandshakeWorkers.end();) {
-                if (it->done && it->done->load()) {
-                    finished.push_back(std::move(*it));
-                    it = this->mHandshakeWorkers.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
-        for (auto& worker : finished)
-            if (worker.thread.joinable())
-                worker.thread.join();
-    }
-
-    void SyncLink::acceptLoop() {
-        asio::error_code ec;
-        this->mAcceptor->non_blocking(true, ec);
-
-        while (this->mCore.running.load() && !this->mCore.stopping.load()) {
-            this->reapHandshakeWorkers();
-            asio::ip::tcp::socket socket(*this->mCore.io);
-            this->mAcceptor->accept(socket, ec);
-            if (ec) {
-                if (this->mCore.stopping.load() || !this->mCore.running.load())
-                    break;
-                if (ec != asio::error::would_block && ec != asio::error::try_again) {
-                    this->mCore.waitDelay(100);
-                    continue;
-                }
-                this->mCore.waitDelay(10);
-                continue;
-            }
-
-            asio::error_code ignored;
-            socket.non_blocking(true, ignored);
-            std::string remoteIp = socketRemoteAddress(socket);
-            if (!this->checkIngressRateLimit(remoteIp)) {
-                this->mCore.runtime.recordRateLimited();
-                continue;
-            }
-            if (!this->spawnHandshakeWorker(remoteIp, std::move(socket))) {
-                this->mCore.runtime.recordRateLimited();
-                continue;
-            }
-        }
-    }
-
-    void SyncLink::dispatch(std::shared_ptr<Connection> const& conn, FrameData const& frame) {
-        if (frame.type == MessageType::Ping) {
-            SyncMessage pong;
-            pong.nodeId = this->mCore.config.nodeId;
-            this->sendMessage(conn, MessageType::Pong, pong);
-            return;
-        }
-        if (frame.type == MessageType::Pong)
-            return;
-
-        auto decoded = decodeMessage(frame.type, frame.payload);
-        if (!decoded.has_value()) {
-            this->mCore.runtime.logWarn(
-                "DatabaseSync invalid message from node " + std::to_string(conn->nodeId)
-                + ": " + decoded.error().message()
-            );
-            return;
-        }
-
-        if (decoded->nodeId != conn->nodeId) {
-            this->mCore.warnThrottled(
-                "sender:" + std::to_string(conn->nodeId),
-                "DatabaseSync rejected message with mismatched sender identity from node "
-                + std::to_string(decoded->nodeId)
-            );
-            return;
-        }
-
-        switch (frame.type) {
-            case MessageType::Ready: {
-                bool match = false;
-                {
-                    std::lock_guard lock(this->mConnMutex);
-                    auto it = this->mConnections.find(conn->nodeId);
-                    match = it != this->mConnections.end() && it->second == conn;
-                }
-                if (!match)
-                    conn->close();
-                break;
-            }
-            case MessageType::VoteRequest: this->mControl->handleVoteRequest(conn, *decoded); break;
-            case MessageType::VoteResponse: this->mControl->handleVoteResponse(conn, *decoded); break;
-            case MessageType::Heartbeat: this->mControl->handleHeartbeat(conn, *decoded); break;
-            case MessageType::HeartbeatAck: break;
-            case MessageType::TreeUpdate: this->mControl->handleTreeUpdate(conn, *decoded); break;
-            case MessageType::LeaseRequest: this->mControl->handleLeaseRequest(conn, *decoded); break;
-            case MessageType::LeaseGrant: this->mControl->handleLeaseGrant(*decoded); break;
-            case MessageType::Redirect: break;
-            case MessageType::Vectors: this->mData->handleVectors(conn, *decoded); break;
-            case MessageType::ChangeBatch: this->mData->handleChangeBatch(conn, *decoded); break;
-            case MessageType::RequestRange: this->mData->handleRequestRange(conn, *decoded); break;
-            case MessageType::Ack: this->mData->handleAck(conn, *decoded); break;
-            case MessageType::SchemaList: this->mData->handleSchemaList(conn, *decoded); break;
-            case MessageType::SnapshotRequest: this->mData->handleSnapshotRequest(conn, *decoded); break;
-            case MessageType::SnapshotBegin: this->mData->handleSnapshotBegin(conn, *decoded); break;
-            case MessageType::SnapshotChunk: this->mData->handleSnapshotChunk(conn, *decoded); break;
-            case MessageType::SnapshotEnd: this->mData->handleSnapshotEnd(conn, *decoded); break;
-            case MessageType::Error:
-                this->mCore.runtime.logWarn(
-                    "DatabaseSync peer " + std::to_string(conn->nodeId) + " error: " + decoded->text
-                );
-                break;
-            case MessageType::Ping:
-            case MessageType::Pong:
-                break;
-            default: break;
-        }
     }
 }

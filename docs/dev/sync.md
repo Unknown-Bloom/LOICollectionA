@@ -49,15 +49,14 @@
 - 非主服收到需要主服处理的控制请求时，返回 `Redirect(leaderId)` 指向当前主服；连接建立后双方交换 `Ready`、表结构与已应用向量。
 - 建议把 `Nodes` 配置为奇数个投票节点，避免偶数节点在分区时无法形成多数派；运行时遇到偶数节点会打印警告。
 
-### 2.2 数据面：树形分层分发
+### 2.2 数据面：静态脊树与泛洪批分发
 
-主服成为树根后，按当前**活跃连接**构建分发树并广播 `TreeUpdate{term, treeEpoch, parent, children, backupParent}`：
+数据面不再依赖主服动态下发 `TreeUpdate`，而是按 `Nodes` 中 `NodeId` 的排序构造固定 B 叉脊树（`Spine.Fanout`，默认扇出 5，30 节点树高 2）：
 
-- 按节点 ID 顺序把成员填入可用父节点的空位，直到达到 `Tree.MaxDepth` 与 `Tree.MaxChildren`；
-- 每个节点只与父节点、子节点及备父保持数据连接，不需要全互联；
-- 本地提交的变更先写入本节点日志，再推送给树上的相邻节点；节点应用后继续向其子节点转发，从而把根部的出口带宽分摊到整棵树；
-- 周期性与邻居交换已应用向量 `Vectors`，通过缺口请求 `RequestRange` 补齐丢失的区间；
-- 父节点失联时，子节点在同一 `treeEpoch` 内改挂 `backupParent`；换主后新主递增 `treeEpoch` 并重建整棵树。
+- 每个节点在 `SyncTopology` 中确定唯一父节点、子节点与备父候选；稳态只维持到父与子节点的连接，单节点连接数 ≤ `Fanout + 1`；
+- 本地提交的变更由 worker 封成 `OriginBatch`（最多 128 叶/256 KiB，Merkle 根 + 批头 Ed25519 签名），再装入 `Pack`（整包 XChaCha20-Poly1305 AEAD）沿树边泛洪转发；
+- 控制面消息（选主、心跳、Fence、摘要）与逐跳单播（`RequestRange`、`SpineAttach`、快照分页请求）按静态树计算下一跳；泛洪按 `(source, msgId)` 做 TTL 与 LRU 去重，父节点不可用时通过备父或临时父恢复连通；
+- 周期性与邻居交换 `Vectors`，发现缺口后用 `RequestRange` 或按 origin 的签名快照（`SnapshotManifest` + 分页 `SnapshotPage`）补齐；摘要不一致时触发差异修复。
 
 ### 2.3 冲突与收敛
 
@@ -65,30 +64,23 @@
 - 应用端只接受 `seq == applied + 1` 的变更，重复或过期的 `seq` 直接幂等忽略；超前到达的变更暂存，并向对端请求缺失区间。
 - 整个 `ChangeSet` 在一个本地 SQLite 事务中原子应用，不会出现“应用了一半”的中间态。
 
-### 2.4 内部模块、锁层级与事件驱动调度
+### 2.4 内部模块、锁层级与 asio 事件驱动
 
-`SyncService.cpp` 仅保留 `SyncService` 门面、`Impl` 组合根、`start`/`stop` 与 tick 调度，内部实现拆分在 `src/LOICollectionA/data/sync/internal/`（私有头，不进入公共 include）：
+`SyncService.cpp` 仅保留 `SyncService` 门面、`Impl` 组合根与 `start`/`stop`，内部实现拆分在 `src/LOICollectionA/data/sync/internal/`（私有头，不进入公共 include）：
 
 | 文件 | 职责 |
 | --- | --- |
-| `SyncService.cpp` | 门面、组合根、`start`/`stop`、tickLoop 与周期任务调度 |
-| `SyncFrame.{h,cpp}` | 帧结构、编解码工具、`Connection` 定义及其 `dataMutex` 保护的数据面状态 |
-| `SyncLink.{h,cpp}` | socket、accept/dial、握手、reader/writer 线程、IP 限频与身份 TOFU 校验、连接表 |
-| `SyncControl.{h,cpp}` | 选举、任期、心跳、树构建与租约（独立 `controlMutex`，不触碰连接数据结构） |
-| `SyncData.{h,cpp}` | 变更应用、pending 顺序队列、ChangeBatch、vectors/acks、range、快照会话、日志裁剪与 GC（独立 `applyMutex`/脏集合锁） |
+| `SyncService.cpp` | 门面、组合根、身份/信任库加载与启动停止 |
+| `SyncCore.{h,cpp}` | 运行时上下文、配置、`SpineTopology`、`FloodDedup`、worker 线程池与 I/O 线程 |
+| `SyncTopology.{h,cpp}` | 静态 B 叉脊树：父/子/邻居/备父/下一跳与最大跳数计算 |
+| `SyncFrame.{h,cpp}` | 帧封装、`Connection`（`asio::strand`、三档优先级发送队列、写定时器、会话加解密） |
+| `SyncLink.{h,cpp}` | 异步 accept/connect、握手、连接表、泛洪/逐跳路由/回复、发送队列与读截止定时器 |
+| `SyncControl.{h,cpp}` | Raft-lite 选举、任期、心跳聚合、裁剪建议、玩家 Fence 的 prepare/promise/grant 协调与持久化 |
+| `SyncData.{h,cpp}` | `Pack` 验签、按 `(dataset, origin)` 顺序批应用、Merkle 批缓存、向量/缺口请求、快照物化与分页安装、摘要修复、日志裁剪 |
 
-**锁层级**（固定从外到内，任何路径不得反向获取）：
+**并发模型**：`io_context` 上运行固定数量的 I/O 线程（`Transport.IoThreads`），每个连接拥有独立 `asio::strand` 串行化读写与回调；验签、批应用、快照落盘等阻塞工作提交到 `asio::thread_pool`（`Transport.WorkerThreads`）。控制面消息在 I/O 线程直接分发，数据面 `Pack` 与快照页在 worker 上处理。每个数据集有独立的串行应用锁（`SyncData::stripeFor`），同一数据集的批应用串行提交。
 
-1. 连接/IO 锁：`SyncLink::mConnMutex`、`Connection::sendMutex`、`Connection::queueMutex`、`Connection::dataMutex`、`SyncLink::mRateMutex`；
-2. `SyncControl::mControlMutex`；
-3. `SyncData::mApplyMutex`；
-4. `DatasetState::mutex`；
-5. SQLite 连接/事务锁（`BlockStore` 内部连接池与语句锁）。
-
-约束：`applyMutex` 持有期间**不得**获取任何连接锁，也不发送网络消息；发送 `ChangeBatch`、`RequestRange`、`Ack`、标记 dirty 与 `notify()` 均在释放 `applyMutex` 后执行；`SyncControl` 在持有 `controlMutex` 时不调用 `SyncLink` 获取连接快照（先解锁 / 锁外收集 live 集合）；`SyncLink` 不持有 `mConnMutex` 时回调控制面或数据面；`SyncCore::runtime` 的日志/唤醒互斥锁位于最外层且不回调其他组件。
-
-**事件驱动调度**：`SyncCore` 持有 `wakeMutex`、`std::condition_variable wake` 与 `wakeFlag`；以下时机调用 `notify()` 唤醒调度线程：本地事务提交产生 ChangeSet、reader 收到帧、握手完成/连接 ready、连接关闭/握手失败、控制面任期或定时任务状态变化。`tickLoop` 先计算最近到期时间（选举超时、心跳、树广播、向量 1 秒节流、快照检查、30 秒裁剪/GC、探针日志），用 `wake.wait_until(deadline, 谓词)` 等待，被唤醒或到期才执行一次 `tick()`；空闲时不再有 `sleep_for(20ms)` 或每 20 毫秒遍历全部连接/数据集。`dataTick` 仅处理 `mDirtyDatasets` / `mDirtyConnections` 标记的数据集与连接（本地提交标记 dataset、收到快照或掉线重连标记 connection，并用 `node + dataset` 去重避免同一周期重复推送）；周期性 tick 仅保留矢量 1 秒节流广播、快照缺口检查和裁剪/GC 定时语义。IO 重试等待也使用带停止谓词的 `waitDelay`，保证 `stop()` 后线程立即退出并可被 `join`。
-
+**锁与 IO 约束**：连接发送队列在 `Connection::sendMutex` 下维护控制档（保留 256 KiB）、数据档与快照档，数据档与快照档共享 `Transport.QueueBytes` 上限；写操作由 `Connection::writeTimer` 按 `Transport.WriteStallMs` 监控停滞，读操作由绝对截止定时器按 `Transport.FrameDeadlineMs` 控制。持有数据集串行锁期间不获取连接锁，不发网络消息；发送、标记 dirty 均在释放锁后执行。
 
 ## 3. 一致性模型
 
@@ -225,7 +217,29 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
         "LeaseTtlMs": 3000
     },
     "Journal": { "RetentionHours": 72, "MaxEntries": 200000, "OfflineGraceMinutes": 30 },
-    "Transport": { "BatchBytes": 262144, "MaxFrameBytes": 8388608 },
+    "Transport": {
+        "BatchBytes": 262144,
+        "MaxFrameBytes": 8388608,
+        "BatchWindowMs": 2,
+        "MaxBatchLeaves": 128,
+        "PackBytes": 1048576,
+        "IoThreads": 2,
+        "WorkerThreads": 4,
+        "QueueBytes": 4194304,
+        "FrameDeadlineMs": 5000,
+        "WriteStallMs": 5000,
+        "DurableWrites": true
+    },
+    "Spine": { "Fanout": 5, "MaxHops": 12, "FloodDedupEntries": 4096 },
+    "Repair": {
+        "DigestIntervalSeconds": 300,
+        "SnapshotPageBytes": 262144,
+        "SnapshotStageBytes": 67108864,
+        "SnapshotResumeWindowMs": 600000,
+        "MaxInboundSnapshots": 2,
+        "InstallSnapshot": true
+    },
+    "PlayerFence": { "Mode": "Off", "TimeoutMs": 1500, "BatchWindowMs": 10 },
     "Diagnostics": { "IntervalSeconds": 60, "AlertThrottleSeconds": 300, "LagWarnMs": 5000 },
     "Policies": []
 }
@@ -244,13 +258,26 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | `MaxHlcSkewMs` | `60000` | 远端变更批次 HLC 墙钟相对本地时间的最大允许偏移（毫秒），超出视为时钟投毒拒绝入队（0 关闭） |
 | `Nodes` | `[]` | 集群静态成员列表，每项含 `NodeId`、`Address`、`Port` 及可选 `PublicKey`（对端 64 位十六进制 Ed25519 公钥）；必须包含本节点 |
 | `Datasets` | 七个内置库 | 参与同步的数据集名称：内置 SQLite 数据集为 `data:<数据库文件名去掉 .db>`（如 `data:settings`，旧配置裸名 `settings` 会自动规范化），JSON 数据集填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`（需显式添加，不在默认列表中）；全量复制、不做分片 |
-| `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | 分发树的最大深度与单节点最大子节点数 |
+| `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | 保留字段，仅做正数校验；数据面分发拓扑由 `Spine.Fanout` 决定 |
 | `Election.HeartbeatMs` | `500` | 主服心跳间隔（毫秒） |
 | `Election.ElectionTimeoutMinMs` / `MaxMs` | `1200` / `2400` | 选举超时下限与上限（毫秒） |
 | `Election.LeaseTtlMs` | `3000` | 主服租约与树广播周期（毫秒） |
 | `Journal.RetentionHours` / `MaxEntries` / `OfflineGraceMinutes` | `72` / `200000` / `30` | 变更日志保留小时数、单数据集最大条数（超出时强制裁剪保留最新条数），以及离线节点不阻塞裁剪的宽限分钟数（0 表示离线节点始终阻塞裁剪） |
 | `Transport.BatchBytes` | `262144` | 单个变更批次的字节预算 |
 | `Transport.MaxFrameBytes` | `8388608` | 单个加密帧的最大字节数，超过即拒收 |
+| `Transport.BatchWindowMs` | `2` | 本地封批最长等待（毫秒）；满批立即封口 |
+| `Transport.MaxBatchLeaves` | `128` | 单个 `OriginBatch` 最大条数（上限 128） |
+| `Transport.PackBytes` | `1048576` | 单个 `Pack` 明文最大字节数，必须不超过 `MaxFrameBytes - 256` |
+| `Transport.IoThreads` / `WorkerThreads` | `2` / `4` | asio I/O 线程数与验签/应用 worker 数 |
+| `Transport.QueueBytes` | `4194304` | 单连接发送队列上限（数据档与快照档共享，控制档保留 256 KiB） |
+| `Transport.FrameDeadlineMs` / `WriteStallMs` | `5000` / `5000` | 单帧绝对读取截止时间与写停滞断开阈值（毫秒） |
+| `Transport.DurableWrites` | `true` | 是否要求持久化写入 |
+| `Spine.Fanout` / `MaxHops` / `FloodDedupEntries` | `5` / `12` / `4096` | 静态脊树扇出、逐跳/泛洪 TTL 上限与泛洪去重 LRU 容量 |
+| `Repair.DigestIntervalSeconds` | `300` | 摘要交换周期（秒），0 关闭 |
+| `Repair.SnapshotPageBytes` / `SnapshotStageBytes` | `262144` / `67108864` | 快照分页目标大小与单个快照暂存上限 |
+| `Repair.SnapshotResumeWindowMs` / `MaxInboundSnapshots` | `600000` / `2` | 断点后暂存保留时间（毫秒）与并发接收快照上限 |
+| `Repair.InstallSnapshot` | `true` | 是否允许按 origin 原子安装签名快照 |
+| `PlayerFence.Mode` / `TimeoutMs` / `BatchWindowMs` | `"Off"` / `1500` / `10` | 玩家写栅栏模式（`Off` / `BestEffort` / `Quorum`）、超时与 leader 合批窗口；启用后需业务写入通过捕获层校验 |
 | `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | 周期诊断日志间隔（秒）、失败/滞后告警最小节流间隔（秒，0 表示不节流）、应用滞后告警阈值（毫秒） |
 | `Policies` | `[]` | 表同步策略声明，每项 `{ "Dataset": "...", "Table": "...", "Policy": "Lww" | "SingleWriter" | "LocalOnly" }`；与代码 `setTablePolicy` 等价，见 3.7 节 |
 

@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <utility>
@@ -6,14 +8,56 @@
 
 #include "LOICollectionA/data/sync/SyncCodec.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
+#include "LOICollectionA/data/sync/SyncSource.h"
 #include "LOICollectionA/data/sync/internal/SyncControl.h"
 #include "LOICollectionA/data/sync/internal/SyncLink.h"
 
 namespace LOICollection::data::sync::service_detail {
+    namespace {
+        std::map<OriginId, Seq> minApplied(std::map<OriginId, Seq> const& base, std::map<OriginId, Seq> const& other) {
+            std::map<OriginId, Seq> out = base;
+            for (auto const& [origin, seq] : other) {
+                auto it = out.find(origin);
+                if (it == out.end())
+                    out.emplace(origin, 0);
+                else
+                    it->second = std::min(it->second, seq);
+            }
+            for (auto const& [origin, seq] : base) {
+                if (other.find(origin) == other.end()) {
+                    (void)seq;
+                    out[origin] = 0;
+                }
+            }
+            return out;
+        }
+
+        std::map<OriginId, Seq> pairsToMap(std::vector<std::pair<OriginId, Seq>> const& pairs) {
+            std::map<OriginId, Seq> out;
+            for (auto const& [origin, seq] : pairs)
+                if (origin != 0)
+                    out[origin] = seq;
+            return out;
+        }
+
+        std::vector<std::pair<OriginId, Seq>> mapToPairs(std::map<OriginId, Seq> const& map) {
+            std::vector<std::pair<OriginId, Seq>> out;
+            out.reserve(map.size());
+            for (auto const& [origin, seq] : map)
+                out.emplace_back(origin, seq);
+            return out;
+        }
+    }
+
     SyncControl::SyncControl(SyncCore& core) : mCore(core) {}
 
     void SyncControl::bind(SyncLink& link) {
         this->mLink = &link;
+    }
+
+    bool SyncControl::fenceEnabled() const noexcept {
+        auto const& mode = this->mCore.config.playerFence.mode;
+        return mode == "Quorum" || mode == "BestEffort";
     }
 
     void SyncControl::reset() {
@@ -23,18 +67,25 @@ namespace LOICollection::data::sync::service_detail {
         this->mLeaderId = 0;
         this->mEpoch = 0;
         this->mIsLeader = false;
-        this->mParent = 0;
-        this->mBackupParent = 0;
-        this->mChildren.clear();
-        this->mTree.clear();
+        this->mTempParent = 0;
+        this->mTempChildren.clear();
         this->mLastLeaderContact = 0;
         this->mLastHeartbeat = 0;
-        this->mLastTreeBroadcast = 0;
+        this->mHeartbeatSeq = 0;
+        this->mTrimAdvice.clear();
+        this->mNextTrimAdvice.clear();
+        this->mHeartbeatAggs.clear();
+        this->mHeartbeatAcks.clear();
         this->mVotes.clear();
         this->mVoteProofs.clear();
         this->mLeaderProofs.clear();
         this->mLastOnlineAt.clear();
-        this->mLeaseEpoch.clear();
+        this->mFenceCounter = 0;
+        this->mFenceRequests.clear();
+        this->mFenceWaits.clear();
+        this->mFenceReady.clear();
+        this->mFences.clear();
+        this->loadFencesLocked();
         this->mStartedAt = steadyMs();
         this->mElectionDeadline = this->nextElectionDeadline();
     }
@@ -52,105 +103,50 @@ namespace LOICollection::data::sync::service_detail {
     std::uint64_t SyncControl::localMaxSeq() {
         std::uint64_t maxSeq = 0;
         for (auto* dataset : this->mCore.runtime.datasets()) {
+            if (!dataset)
+                continue;
             std::lock_guard lock(dataset->mutex);
             maxSeq = std::max(maxSeq, dataset->lastSeq);
         }
         return maxSeq;
     }
 
-    NodeId SyncControl::computeBackup(
-        std::unordered_map<NodeId, NodeId> const& parents, NodeId node, NodeId root
-    ) const {
-        if (node == root)
-            return 0;
-        auto it = parents.find(node);
-        if (it == parents.end())
-            return 0;
-        NodeId direct = it->second;
-        auto grand = parents.find(direct);
-        if (grand != parents.end() && grand->second != 0)
-            return grand->second;
-
-        NodeId best = 0;
-        for (auto const& [candidate, parent] : parents) {
-            if (parent != direct || candidate == node || candidate == root)
-                continue;
-            if (best == 0 || candidate < best)
-                best = candidate;
-        }
-        return best;
-    }
-
     std::unordered_set<NodeId> SyncControl::liveNodes() {
         std::unordered_set<NodeId> live;
         if (this->mLink) {
             for (auto const& conn : this->mLink->connectionSnapshot())
-                if (conn && conn->alive && conn->ready)
+                if (conn && conn->alive.load() && conn->ready.load())
                     live.insert(conn->nodeId);
         }
         live.insert(this->mCore.config.nodeId);
         return live;
     }
 
-    void SyncControl::buildTreeLocked(std::unordered_set<NodeId> const& live) {
-        this->mTree.clear();
-        this->mParent = 0;
-        this->mBackupParent = 0;
-        this->mChildren.clear();
-
-        std::vector<NodeId> others;
-        for (auto const& node : this->mCore.config.nodes)
-            if (node.id != this->mCore.config.nodeId && live.contains(node.id))
-                others.push_back(node.id);
-        std::sort(others.begin(), others.end());
-
-        struct Slot {
-            NodeId node = 0;
-            int depth = 0;
-            int used = 0;
-        };
-
-        std::vector<Slot> slots;
-        slots.push_back(Slot{ this->mCore.config.nodeId, 0, 0 });
-        std::unordered_map<NodeId, NodeId> parents;
-
-        for (NodeId id : others) {
-            int pick = -1;
-            for (std::size_t i = 0; i < slots.size(); ++i) {
-                if (slots[i].depth < this->mCore.config.tree.maxDepth
-                    && slots[i].used < this->mCore.config.tree.maxChildren) {
-                    pick = static_cast<int>(i);
-                    break;
-                }
+    std::map<OriginId, Seq> SyncControl::localAppliedMinLocked() {
+        std::map<OriginId, Seq> out;
+        for (auto dataset : this->mCore.runtime.datasets()) {
+            if (!dataset)
+                continue;
+            auto source = this->mCore.sourceFor(*dataset);
+            if (!source)
+                continue;
+            auto applied = source->listApplied(*dataset);
+            if (!applied.has_value())
+                continue;
+            for (auto const& [origin, seq] : *applied) {
+                if (origin == 0)
+                    continue;
+                auto it = out.find(origin);
+                if (it == out.end())
+                    out.emplace(origin, seq);
+                else
+                    it->second = std::min(it->second, seq);
             }
-            if (pick < 0) {
-                for (std::size_t i = 0; i < slots.size(); ++i) {
-                    if (slots[i].used < this->mCore.config.tree.maxChildren) {
-                        pick = static_cast<int>(i);
-                        break;
-                    }
-                }
-            }
-            if (pick < 0)
-                pick = 0;
-
-            NodeId parentId = slots[static_cast<std::size_t>(pick)].node;
-            int depth = slots[static_cast<std::size_t>(pick)].depth + 1;
-            slots[static_cast<std::size_t>(pick)].used++;
-            parents[id] = parentId;
-            this->mTree.emplace_back(id, parentId);
-            slots.push_back(Slot{ id, depth, 0 });
         }
-
-        auto selfParent = parents.find(this->mCore.config.nodeId);
-        this->mParent = selfParent == parents.end() ? 0 : selfParent->second;
-        for (auto const& [node, p] : parents)
-            if (p == this->mCore.config.nodeId)
-                this->mChildren.insert(node);
-        this->mBackupParent = this->computeBackup(parents, this->mCore.config.nodeId, this->mCore.config.nodeId);
+        return out;
     }
 
-    void SyncControl::becomeLeaderLocked(std::unordered_set<NodeId> const& live) {
+    void SyncControl::becomeLeaderLocked() {
         this->mIsLeader = true;
         this->mLeaderId = this->mCore.config.nodeId;
         this->mEpoch = std::max<std::uint64_t>(this->mEpoch + 1, this->mTerm);
@@ -162,9 +158,7 @@ namespace LOICollection::data::sync::service_detail {
         for (auto const& [voter, signature] : this->mVoteProofs)
             if (this->mVotes.contains(voter))
                 this->mLeaderProofs.push_back(VoteProof{ voter, signature });
-        this->buildTreeLocked(live);
         this->mLastHeartbeat = steadyMs();
-        this->mLastTreeBroadcast = this->mLastHeartbeat;
         this->mLastLeaderContact = this->mLastHeartbeat;
         this->mCore.runtime.logInfo(
             "DatabaseSync node " + std::to_string(this->mCore.config.nodeId)
@@ -185,20 +179,118 @@ namespace LOICollection::data::sync::service_detail {
         this->mElectionDeadline = this->nextElectionDeadline();
     }
 
+    SyncMessage SyncControl::heartbeatMessageLocked() const {
+        SyncMessage message;
+        message.term = this->mTerm;
+        message.epoch = this->mEpoch;
+        message.nodeId = this->mCore.config.nodeId;
+        message.leaderId = this->mCore.config.nodeId;
+        message.valueA = this->mHeartbeatSeq;
+        message.proofs = this->mLeaderProofs;
+        message.applied = mapToPairs(this->mTrimAdvice);
+        return message;
+    }
+
     std::vector<Task> SyncControl::tick(std::int64_t now) {
-        auto live = this->liveNodes();
         std::vector<Task> tasks;
         std::lock_guard lock(this->mControlMutex);
+
+        if (this->mLink) {
+            auto parent = this->mCore.topology.parentOf(this->mCore.config.nodeId);
+            if (parent.has_value() && this->mLink->connectionFor(*parent))
+                this->mTempParent = 0;
+        }
+
+        for (auto it = this->mHeartbeatAggs.begin(); it != this->mHeartbeatAggs.end();) {
+            auto& agg = it->second;
+            if (!agg.replied && now >= agg.deadline) {
+                agg.replied = true;
+                if (agg.upstream != 0 && agg.upstream != this->mCore.config.nodeId) {
+                    SyncMessage ack;
+                    ack.term = this->mTerm;
+                    ack.epoch = this->mEpoch;
+                    ack.leaderId = this->mLeaderId;
+                    ack.nodeId = this->mCore.config.nodeId;
+                    ack.valueA = it->first;
+                    ack.applied = mapToPairs(agg.merged);
+                    tasks.push_back(Task{ {}, agg.upstream, MessageType::HeartbeatAck, std::move(ack) });
+                }
+            }
+            if (now >= agg.deadline + 5000)
+                it = this->mHeartbeatAggs.erase(it);
+            else
+                ++it;
+        }
+
+        for (auto it = this->mFenceRequests.begin(); it != this->mFenceRequests.end();) {
+            if (now >= it->second.deadline)
+                it = this->mFenceRequests.erase(it);
+            else
+                ++it;
+        }
+
+        for (auto it = this->mFenceWaits.begin(); it != this->mFenceWaits.end();) {
+            auto& wait = it->second;
+            if (wait.fence == 0) {
+                if (now >= wait.deadline) {
+                    if (this->mLeaderId != 0 && this->mLeaderId != this->mCore.config.nodeId && this->mLink) {
+                        SyncMessage request;
+                        request.term = this->mTerm;
+                        request.nodeId = this->mCore.config.nodeId;
+                        request.text = it->first;
+                        request.flag = true;
+                        this->mLink->sendRouted(this->mLeaderId, MessageType::FencePrepare, request);
+                        wait.deadline = now + 300;
+                    }
+                }
+                ++it;
+                continue;
+            }
+            if (now >= wait.deadline) {
+                this->mCore.runtime.recordFenceTimeout();
+                it = this->mFenceWaits.erase(it);
+                continue;
+            }
+            auto applied = this->localAppliedMinLocked();
+            bool ready = true;
+            for (auto const& [origin, seq] : wait.watermark) {
+                auto found = applied.find(origin);
+                if (found == applied.end() || found->second < seq) {
+                    ready = false;
+                    break;
+                }
+            }
+            if (ready) {
+                this->mFenceReady.insert(it->first);
+                this->mCore.runtime.recordFenceAcquired();
+                it = this->mFenceWaits.erase(it);
+                continue;
+            }
+            ++it;
+        }
+
+        for (auto it = this->mHeartbeatAcks.begin(); it != this->mHeartbeatAcks.end();) {
+            if (it->first + 4 < this->mHeartbeatSeq)
+                it = this->mHeartbeatAcks.erase(it);
+            else
+                ++it;
+        }
+
         if (this->mIsLeader) {
             if (now - this->mLastHeartbeat >= this->mCore.config.election.heartbeatMs) {
+                auto previous = this->mHeartbeatAcks.find(this->mHeartbeatSeq);
+                if (previous != this->mHeartbeatAcks.end() && !previous->second.empty()) {
+                    auto merged = this->localAppliedMinLocked();
+                    for (auto const& [node, applied] : previous->second) {
+                        (void)node;
+                        merged = minApplied(merged, applied);
+                    }
+                    this->mTrimAdvice = std::move(merged);
+                }
+                this->mHeartbeatSeq += 1;
                 this->mLastHeartbeat = now;
                 this->mLastLeaderContact = now;
-                tasks.push_back(Task{ {}, MessageType::Heartbeat, this->heartbeatMessageLocked() });
-            }
-            if (now - this->mLastTreeBroadcast >= this->mCore.config.election.leaseTtlMs) {
-                this->mLastTreeBroadcast = now;
-                this->buildTreeLocked(live);
-                tasks.push_back(Task{ {}, MessageType::TreeUpdate, this->treeMessageLocked() });
+                tasks.push_back(Task{ {}, 0, MessageType::Heartbeat, this->heartbeatMessageLocked() });
             }
         } else if (now >= this->mElectionDeadline) {
             this->mTerm += 1;
@@ -210,18 +302,16 @@ namespace LOICollection::data::sync::service_detail {
             this->mVoteProofs.clear();
             this->mLeaderProofs.clear();
             this->mElectionDeadline = this->nextElectionDeadline();
-
             if (this->mCore.config.quorum(this->mVotes.size())) {
-                this->becomeLeaderLocked(live);
-                tasks.push_back(Task{ {}, MessageType::TreeUpdate, this->treeMessageLocked() });
-                tasks.push_back(Task{ {}, MessageType::Heartbeat, this->heartbeatMessageLocked() });
+                this->becomeLeaderLocked();
+                tasks.push_back(Task{ {}, 0, MessageType::Heartbeat, this->heartbeatMessageLocked() });
             } else {
                 SyncMessage request;
                 request.term = this->mTerm;
                 request.nodeId = this->mCore.config.nodeId;
                 request.leaderId = 0;
                 request.valueA = this->localMaxSeq();
-                tasks.push_back(Task{ {}, MessageType::VoteRequest, request });
+                tasks.push_back(Task{ {}, 0, MessageType::VoteRequest, request });
             }
         }
         return tasks;
@@ -229,11 +319,8 @@ namespace LOICollection::data::sync::service_detail {
 
     std::int64_t SyncControl::nextDeadline(std::int64_t) {
         std::lock_guard lock(this->mControlMutex);
-        if (this->mIsLeader) {
-            auto heartbeat = this->mLastHeartbeat + this->mCore.config.election.heartbeatMs;
-            auto tree = this->mLastTreeBroadcast + this->mCore.config.election.leaseTtlMs;
-            return std::min(heartbeat, tree);
-        }
+        if (this->mIsLeader)
+            return this->mLastHeartbeat + this->mCore.config.election.heartbeatMs;
         return this->mElectionDeadline;
     }
 
@@ -256,6 +343,16 @@ namespace LOICollection::data::sync::service_detail {
         return this->mStartedAt;
     }
 
+    NodeId SyncControl::temporaryParent() {
+        std::lock_guard lock(this->mControlMutex);
+        return this->mTempParent;
+    }
+
+    std::unordered_map<OriginId, Seq> SyncControl::trimAdvice() {
+        std::lock_guard lock(this->mControlMutex);
+        return {this->mTrimAdvice.begin(), this->mTrimAdvice.end()};
+    }
+
     void SyncControl::stamp(SyncMessage& message) {
         std::lock_guard lock(this->mControlMutex);
         message.term = this->mTerm;
@@ -273,60 +370,11 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     std::vector<Task> SyncControl::connectionReadyTasks() {
-        std::vector<Task> tasks;
         std::lock_guard lock(this->mControlMutex);
-        if (this->mIsLeader) {
-            tasks.push_back(Task{ {}, MessageType::Heartbeat, this->heartbeatMessageLocked() });
-            if (!this->mTree.empty())
-                tasks.push_back(Task{ {}, MessageType::TreeUpdate, this->treeMessageLocked() });
-        }
+        std::vector<Task> tasks;
+        if (this->mIsLeader)
+            tasks.push_back(Task{ {}, 0, MessageType::Heartbeat, this->heartbeatMessageLocked() });
         return tasks;
-    }
-
-    SyncMessage SyncControl::heartbeatMessageLocked() const {
-        SyncMessage message;
-        message.term = this->mTerm;
-        message.epoch = this->mEpoch;
-        message.nodeId = this->mCore.config.nodeId;
-        message.leaderId = this->mCore.config.nodeId;
-        message.proofs = this->mLeaderProofs;
-        return message;
-    }
-
-    SyncMessage SyncControl::treeMessageLocked() const {
-        SyncMessage message;
-        message.term = this->mTerm;
-        message.epoch = this->mEpoch;
-        message.nodeId = this->mCore.config.nodeId;
-        message.leaderId = this->mCore.config.nodeId;
-        message.tree = this->mTree;
-        message.proofs = this->mLeaderProofs;
-        return message;
-    }
-
-    bool SyncControl::validTreeEdgesLocked(
-        std::vector<std::pair<NodeId, NodeId>> const& edges, NodeId leader
-    ) const {
-        std::unordered_map<NodeId, NodeId> parents;
-        for (auto const& [node, parent] : edges) {
-            if (!this->mCore.isAllowedNode(node) || !this->mCore.isAllowedNode(parent))
-                return false;
-            if (node == parent || node == leader)
-                return false;
-            if (!parents.emplace(node, parent).second)
-                return false;
-        }
-        for (auto const& [node, parent] : edges) {
-            NodeId current = parent;
-            std::size_t steps = 0;
-            while (current != leader) {
-                auto it = parents.find(current);
-                if (it == parents.end() || ++steps > parents.size())
-                    return false;
-                current = it->second;
-            }
-        }
-        return true;
     }
 
     bool SyncControl::validLeaderProofsLocked(SyncMessage const& message) const {
@@ -349,8 +397,44 @@ namespace LOICollection::data::sync::service_detail {
         return false;
     }
 
+    void SyncControl::handleReady(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        if (message.sourceNode == 0 || message.sourceNode != message.nodeId || !this->mCore.isAllowedNode(message.nodeId)) {
+            this->mCore.warnThrottled(
+                "ready-ident:" + std::to_string(conn->nodeId),
+                "DatabaseSync rejected ready without matching identity from node "
+                + std::to_string(conn->nodeId)
+            );
+            return;
+        }
+        NodeId previousLeader = 0;
+        std::uint64_t seenTerm = 0;
+        {
+            std::lock_guard lock(this->mControlMutex);
+            if (message.term > this->mTerm) {
+                this->mTerm = message.term;
+                this->mVotedFor = 0;
+                this->mIsLeader = false;
+                this->mVotes.clear();
+                this->mVoteProofs.clear();
+                this->mLeaderProofs.clear();
+                this->mElectionDeadline = this->nextElectionDeadline();
+            }
+            if (!this->mIsLeader && message.leaderId != 0 && message.leaderId != this->mCore.config.nodeId
+                && message.term >= this->mTerm && message.leaderId != this->mLeaderId) {
+                previousLeader = this->mLeaderId;
+                this->mLeaderId = message.leaderId;
+                this->mEpoch = message.epoch;
+                this->mLastLeaderContact = steadyMs();
+                seenTerm = this->mTerm;
+            }
+        }
+        if (previousLeader != 0 && previousLeader != message.leaderId)
+            this->logLeaderChange(previousLeader, message.leaderId, seenTerm, false);
+    }
+
     void SyncControl::handleVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-        if (message.nodeId != conn->nodeId) {
+        if (message.sourceNode == 0 || message.sourceNode != message.nodeId
+            || !this->mCore.isAllowedNode(message.nodeId)) {
             this->mCore.warnThrottled(
                 "vote-ident:" + std::to_string(conn->nodeId),
                 "DatabaseSync rejected vote request with mismatched candidate from node "
@@ -384,13 +468,7 @@ namespace LOICollection::data::sync::service_detail {
                 return;
             }
             if (message.term > this->mTerm) {
-                this->mTerm = message.term;
-                this->mIsLeader = false;
-                this->mLeaderId = 0;
-                this->mVotedFor = 0;
-                this->mVotes.clear();
-                this->mVoteProofs.clear();
-                this->mLeaderProofs.clear();
+                this->stepDownLocked(message.term);
                 this->mElectionDeadline = this->nextElectionDeadline();
             }
             response.term = this->mTerm;
@@ -410,11 +488,13 @@ namespace LOICollection::data::sync::service_detail {
             response.proofs.push_back(VoteProof{
                 this->mCore.config.nodeId, signVote(response.term, message.nodeId, this->mCore.identity)
             });
-        this->mLink->sendMessage(conn, MessageType::VoteResponse, response);
+        if (this->mLink)
+            this->mLink->sendRouted(message.nodeId, MessageType::VoteResponse, response);
     }
 
     void SyncControl::handleVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-        if (message.nodeId != conn->nodeId) {
+        if (message.sourceNode == 0 || message.sourceNode != message.nodeId
+            || !this->mCore.isAllowedNode(message.nodeId)) {
             this->mCore.warnThrottled(
                 "vote-resp-ident:" + std::to_string(conn->nodeId),
                 "DatabaseSync rejected vote response with mismatched identity from node "
@@ -425,7 +505,7 @@ namespace LOICollection::data::sync::service_detail {
         std::array<std::uint8_t, 64> voteSignature{};
         bool hasProof = false;
         for (auto const& proof : message.proofs) {
-            if (proof.voter != conn->nodeId)
+            if (proof.voter != message.sourceNode)
                 continue;
             auto publicKey = this->mCore.publicKeyFor(proof.voter);
             if (!publicKey.has_value())
@@ -438,42 +518,40 @@ namespace LOICollection::data::sync::service_detail {
         }
         if (message.flag && !hasProof) {
             this->mCore.warnThrottled(
-                "vote-resp-proof:" + std::to_string(conn->nodeId),
+                "vote-resp-proof:" + std::to_string(message.sourceNode),
                 "DatabaseSync rejected vote response without valid signed proof from node "
-                + std::to_string(conn->nodeId)
+                + std::to_string(message.sourceNode)
             );
             return;
         }
-        auto live = this->liveNodes();
         std::vector<Task> tasks;
         {
             std::lock_guard lock(this->mControlMutex);
             if (message.term != this->mTerm) {
                 this->mCore.warnThrottled(
-                    "vote-resp-term:" + std::to_string(conn->nodeId),
+                    "vote-resp-term:" + std::to_string(message.sourceNode),
                     "DatabaseSync ignored vote response with mismatched term from node "
-                    + std::to_string(conn->nodeId)
+                    + std::to_string(message.sourceNode)
                 );
                 return;
             }
-            if (!this->mIsLeader && message.flag
-                && this->mCore.config.findNode(conn->nodeId)
-                && conn->nodeId != this->mCore.config.nodeId) {
-                this->mVotes.insert(conn->nodeId);
-                this->mVoteProofs[conn->nodeId] = voteSignature;
+            if (!this->mIsLeader && message.flag && this->mCore.isAllowedNode(message.sourceNode)) {
+                this->mVotes.insert(message.sourceNode);
+                this->mVoteProofs[message.sourceNode] = voteSignature;
                 if (this->mCore.config.quorum(this->mVotes.size())) {
-                    this->becomeLeaderLocked(live);
-                    tasks.push_back(Task{ {}, MessageType::TreeUpdate, this->treeMessageLocked() });
-                    tasks.push_back(Task{ {}, MessageType::Heartbeat, this->heartbeatMessageLocked() });
+                    this->becomeLeaderLocked();
+                    tasks.push_back(Task{ {}, 0, MessageType::Heartbeat, this->heartbeatMessageLocked() });
                 }
             }
         }
         for (auto const& task : tasks)
-            this->mLink->broadcast(task.type, task.message);
+            if (this->mLink)
+                this->mLink->broadcast(task.type, task.message);
     }
 
     void SyncControl::handleHeartbeat(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-        if (message.leaderId != message.nodeId || message.nodeId != conn->nodeId) {
+        if (message.sourceNode == 0 || message.nodeId != message.sourceNode
+            || message.leaderId != message.sourceNode || !this->mCore.isAllowedNode(message.sourceNode)) {
             this->mCore.warnThrottled(
                 "heartbeat-leader:" + std::to_string(conn->nodeId),
                 "DatabaseSync rejected heartbeat with mismatched leader identity from node "
@@ -481,9 +559,9 @@ namespace LOICollection::data::sync::service_detail {
             );
             return;
         }
-        SyncMessage ack;
         NodeId previousLeader = 0;
         std::uint64_t seenTerm = 0;
+        bool self = false;
         {
             std::lock_guard lock(this->mControlMutex);
             if (message.term < this->mTerm)
@@ -516,158 +594,443 @@ namespace LOICollection::data::sync::service_detail {
             this->mEpoch = message.epoch;
             this->mLastLeaderContact = steadyMs();
             this->mElectionDeadline = this->nextElectionDeadline();
+            this->mTrimAdvice.clear();
+            for (auto const& [origin, seq] : message.applied)
+                if (this->mCore.isAllowedNode(origin))
+                    this->mTrimAdvice[origin] = seq;
             seenTerm = this->mTerm;
-            ack.term = this->mTerm;
-            ack.epoch = this->mEpoch;
-            ack.leaderId = this->mLeaderId;
+            self = false;
+            auto seq = message.valueA;
+            if (!this->mHeartbeatAggs.contains(seq)) {
+                HeartbeatAgg agg;
+                agg.upstream = conn->nodeId;
+                agg.deadline = steadyMs() + std::max(1, std::min(100, this->mCore.config.election.heartbeatMs / 4));
+                agg.merged = this->localAppliedMinLocked();
+                this->mHeartbeatAggs.emplace(seq, std::move(agg));
+            }
         }
-        ack.nodeId = this->mCore.config.nodeId;
-        if (previousLeader != message.leaderId)
-            this->logLeaderChange(previousLeader, message.leaderId, seenTerm, false);
-        this->mLink->sendMessage(conn, MessageType::HeartbeatAck, ack);
-    }
-
-    void SyncControl::handleTreeUpdate(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-        if (message.leaderId != message.nodeId || message.leaderId != conn->nodeId) {
-            this->mCore.warnThrottled(
-                "tree-leader:" + std::to_string(conn->nodeId),
-                "DatabaseSync rejected tree update with mismatched leader identity from node "
-                + std::to_string(conn->nodeId)
-            );
-            return;
-        }
-        std::unique_lock lock(this->mControlMutex);
-        if (message.term < this->mTerm)
-            return;
-        if (message.term > this->mTerm && message.term - this->mTerm > kMaxTermJump) {
-            this->mCore.warnThrottled(
-                "tree-term:" + std::to_string(conn->nodeId),
-                "DatabaseSync rejected tree update with excessive term jump from node "
-                + std::to_string(conn->nodeId)
-            );
-            return;
-        }
-        if (!this->validTreeEdgesLocked(message.tree, message.leaderId)) {
-            this->mCore.warnThrottled(
-                "tree-edges:" + std::to_string(conn->nodeId),
-                "DatabaseSync rejected tree update with invalid edges from node "
-                + std::to_string(conn->nodeId)
-            );
-            return;
-        }
-        if (!this->validLeaderProofsLocked(message)) {
-            this->mCore.warnThrottled(
-                "tree-proof:" + std::to_string(conn->nodeId),
-                "DatabaseSync rejected tree update without valid quorum proof from node "
-                + std::to_string(conn->nodeId)
-            );
-            return;
-        }
-        NodeId previousLeader = this->mLeaderId;
-        if (message.term > this->mTerm) {
-            this->mTerm = message.term;
-            this->mVotedFor = 0;
-        }
-        this->mLeaderId = message.leaderId;
-        this->mEpoch = message.epoch;
-        this->mIsLeader = message.leaderId == this->mCore.config.nodeId;
-        this->mLastLeaderContact = steadyMs();
-        this->mTree = message.tree;
-
-        std::unordered_map<NodeId, NodeId> parents;
-        for (auto const& [node, parent] : message.tree)
-            parents[node] = parent;
-
-        if (this->mIsLeader) {
-            this->mParent = 0;
-        } else {
-            auto it = parents.find(this->mCore.config.nodeId);
-            this->mParent = it == parents.end() ? 0 : it->second;
-        }
-        this->mChildren.clear();
-        for (auto const& [node, parent] : parents)
-            if (parent == this->mCore.config.nodeId)
-                this->mChildren.insert(node);
-        this->mBackupParent = this->computeBackup(parents, this->mCore.config.nodeId, message.leaderId);
-        this->mElectionDeadline = this->nextElectionDeadline();
-        std::uint64_t seenTerm = this->mTerm;
-        bool self = this->mIsLeader;
-        lock.unlock();
         if (previousLeader != message.leaderId)
             this->logLeaderChange(previousLeader, message.leaderId, seenTerm, self);
     }
 
-    void SyncControl::handleLeaseRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-        if (message.origin != conn->nodeId) {
+    void SyncControl::handleHeartbeatAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        if (message.sourceNode == 0 || message.nodeId != message.sourceNode
+            || !this->mCore.isAllowedNode(message.sourceNode)) {
             this->mCore.warnThrottled(
-                "lease-origin:" + std::to_string(conn->nodeId),
-                "DatabaseSync rejected lease request for foreign origin from node "
+                "heartbeat-ack-ident:" + std::to_string(conn->nodeId),
+                "DatabaseSync rejected heartbeat ack with mismatched identity from node "
                 + std::to_string(conn->nodeId)
             );
             return;
         }
-        std::uint64_t grantedEpoch = 0;
-        bool leader = false;
+        std::lock_guard lock(this->mControlMutex);
+        if (!this->mIsLeader || message.term != this->mTerm)
+            return;
+        this->mLastOnlineAt[message.sourceNode] = steadyMs();
+        auto seq = message.valueA;
+        if (seq == 0 || seq > this->mHeartbeatSeq)
+            return;
+        std::map<OriginId, Seq> applied;
+        for (auto const& [origin, value] : message.applied)
+            if (this->mCore.isAllowedNode(origin))
+                applied[origin] = value;
+        this->mHeartbeatAcks[seq][message.sourceNode] = std::move(applied);
+    }
+
+    void SyncControl::handleSpineAttach(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        if (message.sourceNode == 0 || message.sourceNode != message.nodeId
+            || !this->mCore.isAllowedNode(message.nodeId)) {
+            this->mCore.warnThrottled(
+                "spine-attach:" + std::to_string(conn->nodeId),
+                "DatabaseSync rejected spine attach with invalid identity from node "
+                + std::to_string(conn->nodeId)
+            );
+            return;
+        }
+        bool accepted = false;
         {
             std::lock_guard lock(this->mControlMutex);
-            leader = this->mIsLeader;
-            if (leader) {
-                auto& current = this->mLeaseEpoch[message.origin];
-                current = std::max(current + 1, this->mTerm);
-                grantedEpoch = current;
+            if (message.term < this->mTerm)
+                return;
+            this->mTempChildren.insert(message.nodeId);
+            accepted = true;
+        }
+        if (!accepted || !this->mLink)
+            return;
+        SyncMessage ack;
+        ack.term = message.term;
+        ack.nodeId = this->mCore.config.nodeId;
+        ack.leaderId = this->mLeaderId;
+        ack.valueA = message.valueA;
+        ack.flag = true;
+        this->mLink->sendRouted(message.nodeId, MessageType::SpineAck, ack);
+    }
+
+    void SyncControl::handleSpineAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        if (message.sourceNode == 0 || message.nodeId != message.sourceNode
+            || !this->mCore.isAllowedNode(message.nodeId)) {
+            this->mCore.warnThrottled(
+                "spine-ack:" + std::to_string(conn->nodeId),
+                "DatabaseSync rejected spine ack with invalid identity from node "
+                + std::to_string(conn->nodeId)
+            );
+            return;
+        }
+        if (!message.flag)
+            return;
+        std::lock_guard lock(this->mControlMutex);
+        if (message.term < this->mTerm)
+            return;
+        this->mTempParent = message.nodeId;
+    }
+
+    void SyncControl::requestFence(std::string const& xuid) {
+        if (!this->fenceEnabled() || xuid.empty() || !this->mLink)
+            return;
+        auto now = steadyMs();
+        std::lock_guard lock(this->mControlMutex);
+        if (this->mFences.contains(xuid)) {
+            auto const& [fence, holder] = this->mFences[xuid];
+            if (holder == this->mCore.config.nodeId && fence != 0) {
+                this->mFenceReady.insert(xuid);
+                return;
             }
         }
-        if (!leader) {
-            SyncMessage redirect;
+        if (this->mFenceWaits.contains(xuid))
+            return;
+        if (!this->mIsLeader) {
+            FenceWait wait;
+            wait.deadline = now;
+            this->mFenceWaits.emplace(xuid, wait);
+            if (this->mLeaderId != 0 && this->mLeaderId != this->mCore.config.nodeId) {
+                SyncMessage request;
+                request.term = this->mTerm;
+                request.nodeId = this->mCore.config.nodeId;
+                request.text = xuid;
+                request.flag = true;
+                this->mLink->sendRouted(this->mLeaderId, MessageType::FencePrepare, request);
+            }
+            return;
+        }
+        std::uint32_t counter = this->mFenceCounter + 1;
+        if (counter == 0) {
+            this->mCore.runtime.logWarn("DatabaseSync fence counter exhausted in current term");
+            this->mCore.runtime.recordFenceRejected();
+            return;
+        }
+        this->mFenceCounter = counter;
+        std::uint64_t fence = (this->mTerm << 32) | static_cast<std::uint64_t>(counter);
+        NodeId holder = this->mCore.config.nodeId;
+        this->persistFenceLocked(xuid, fence, holder);
+        if (this->mCore.config.playerFence.mode == "BestEffort") {
+            SyncMessage grant;
+            grant.term = this->mTerm;
+            grant.leaderId = this->mCore.config.nodeId;
+            grant.nodeId = this->mCore.config.nodeId;
+            grant.origin = holder;
+            grant.text = xuid;
+            grant.valueA = fence;
+            grant.valueB = this->mTerm;
+            grant.flag = false;
+            grant.applied = mapToPairs(this->localAppliedMinLocked());
+            this->mLink->broadcast(MessageType::FenceGrant, grant);
+            FenceWait wait;
+            wait.fence = fence;
+            wait.watermark = pairsToMap(grant.applied);
+            wait.deadline = now + std::max(1, this->mCore.config.playerFence.timeoutMs);
+            this->mFenceWaits.emplace(xuid, std::move(wait));
+            return;
+        }
+        FenceRequest request;
+        request.holder = holder;
+        request.fence = fence;
+        request.term = this->mTerm;
+        request.deadline = now + std::max(1, this->mCore.config.playerFence.timeoutMs);
+        request.promises.insert(this->mCore.config.nodeId);
+        request.watermark = this->localAppliedMinLocked();
+        this->mFenceRequests.emplace(xuid, std::move(request));
+        SyncMessage prepare;
+        prepare.term = this->mTerm;
+        prepare.nodeId = this->mCore.config.nodeId;
+        prepare.origin = holder;
+        prepare.text = xuid;
+        prepare.valueA = fence;
+        prepare.valueB = this->mTerm;
+        prepare.flag = false;
+        this->mLink->broadcast(MessageType::FencePrepare, prepare);
+    }
+
+    void SyncControl::replyFenceLocked(
+        std::shared_ptr<Connection> const& conn, SyncMessage const& request,
+        std::vector<Task>& tasks, bool granted, std::uint64_t fence,
+        std::map<OriginId, Seq> watermark
+    ) {
+        (void)conn;
+        SyncMessage response;
+        response.term = this->mTerm;
+        response.leaderId = this->mLeaderId;
+        response.nodeId = this->mCore.config.nodeId;
+        response.origin = request.origin;
+        response.text = request.text;
+        response.valueA = fence;
+        response.valueB = request.valueB;
+        response.flag = granted;
+        response.applied = mapToPairs(watermark);
+        tasks.push_back(Task{ {}, request.sourceNode, MessageType::FencePromise, std::move(response) });
+    }
+
+    void SyncControl::handleFencePrepare(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        if (!this->fenceEnabled())
+            return;
+        if (message.sourceNode == 0 || message.sourceNode != message.nodeId
+            || !this->mCore.isAllowedNode(message.nodeId)) {
+            this->mCore.warnThrottled(
+                "fence-prepare:" + std::to_string(conn->nodeId),
+                "DatabaseSync rejected fence prepare with invalid identity from node "
+                + std::to_string(conn->nodeId)
+            );
+            return;
+        }
+        if (message.text.empty() || message.text.size() > 128)
+            return;
+        if (message.flag) {
+            if (!this->mLink)
+                return;
+            if (this->mCore.config.playerFence.mode != "Quorum")
+                return;
+            std::uint64_t fence = 0;
+            NodeId holder = message.nodeId;
+            bool start = false;
             {
                 std::lock_guard lock(this->mControlMutex);
-                redirect.term = this->mTerm;
-                redirect.leaderId = this->mLeaderId;
+                if (!this->mIsLeader) {
+                    SyncMessage reject;
+                    reject.term = this->mTerm;
+                    reject.leaderId = this->mLeaderId;
+                    reject.nodeId = this->mCore.config.nodeId;
+                    reject.text = message.text;
+                    reject.flag = false;
+                    this->mLink->sendRouted(message.nodeId, MessageType::FenceGrant, reject);
+                    return;
+                }
+                auto now = steadyMs();
+                std::uint32_t counter = this->mFenceCounter + 1;
+                if (counter == 0)
+                    return;
+                this->mFenceCounter = counter;
+                fence = (this->mTerm << 32) | static_cast<std::uint64_t>(counter);
+                FenceRequest request;
+                request.holder = holder;
+                request.fence = fence;
+                request.term = this->mTerm;
+                request.deadline = now + std::max(1, this->mCore.config.playerFence.timeoutMs);
+                request.promises.insert(this->mCore.config.nodeId);
+                request.watermark = this->localAppliedMinLocked();
+                this->mFenceRequests[message.text] = std::move(request);
+                this->persistFenceLocked(message.text, fence, holder);
+                start = true;
+                if (this->mCore.config.playerFence.mode == "BestEffort") {
+                    SyncMessage grant;
+                    grant.term = this->mTerm;
+                    grant.leaderId = this->mCore.config.nodeId;
+                    grant.nodeId = this->mCore.config.nodeId;
+                    grant.origin = holder;
+                    grant.text = message.text;
+                    grant.valueA = fence;
+                    grant.valueB = this->mTerm;
+                    grant.flag = false;
+                    grant.applied = mapToPairs(this->localAppliedMinLocked());
+                    this->mFenceRequests.erase(message.text);
+                    this->mLink->broadcast(MessageType::FenceGrant, grant);
+                    start = false;
+                }
             }
-            redirect.nodeId = this->mCore.config.nodeId;
-            this->mLink->sendMessage(conn, MessageType::Redirect, redirect);
+            if (start) {
+                SyncMessage prepare;
+                prepare.term = this->mTerm;
+                prepare.nodeId = this->mCore.config.nodeId;
+                prepare.origin = holder;
+                prepare.text = message.text;
+                prepare.valueA = fence;
+                prepare.valueB = this->mTerm;
+                prepare.flag = false;
+                this->mLink->broadcast(MessageType::FencePrepare, prepare);
+            }
             return;
         }
-
-        SyncMessage grant;
-        grant.term = message.term;
-        grant.origin = message.origin;
-        grant.valueA = message.valueA;
-        grant.valueB = grantedEpoch;
-        grant.nodeId = this->mCore.config.nodeId;
-        grant.leaderId = this->mCore.config.nodeId;
-        this->mLink->sendMessage(conn, MessageType::LeaseGrant, grant);
-    }
-
-    void SyncControl::handleLeaseGrant(SyncMessage const& message) {
-        (void)message;
-    }
-
-    void SyncControl::requestLease() {
-        NodeId leader = 0;
-        SyncMessage request;
-        request.nodeId = this->mCore.config.nodeId;
-        request.origin = this->mCore.config.nodeId;
-        request.valueA = 0;
-        bool selfLeader = false;
+        if (message.valueA == 0 || !this->mCore.isAllowedNode(message.origin))
+            return;
+        SyncMessage promise;
+        promise.term = this->mTerm;
+        promise.nodeId = this->mCore.config.nodeId;
+        promise.origin = message.origin;
+        promise.text = message.text;
+        promise.valueA = message.valueA;
+        promise.valueB = message.valueB;
+        promise.flag = true;
         {
             std::lock_guard lock(this->mControlMutex);
-            selfLeader = this->mIsLeader;
-            if (selfLeader) {
-                auto& current = this->mLeaseEpoch[this->mCore.config.nodeId];
-                current = std::max(current + 1, this->mTerm);
-            }
-            request.term = this->mTerm;
-            request.leaderId = this->mLeaderId;
-            leader = this->mLeaderId;
+            if (message.term != this->mTerm || message.nodeId != this->mLeaderId)
+                return;
+            auto it = this->mFences.find(message.text);
+            if (it != this->mFences.end() && it->second.first > message.valueA)
+                return;
+            this->persistFenceLocked(message.text, message.valueA, message.origin);
+            promise.applied = mapToPairs(this->localAppliedMinLocked());
         }
-        if (selfLeader || leader == 0)
+        if (this->mLink)
+            this->mLink->sendRouted(message.nodeId, MessageType::FencePromise, promise);
+    }
+
+    void SyncControl::handleFencePromise(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        if (!this->fenceEnabled())
             return;
-        auto conn = this->mLink->connectionFor(leader);
-        if (conn)
-            this->mLink->sendMessage(conn, MessageType::LeaseRequest, request);
-        else
-            this->mLink->broadcast(MessageType::LeaseRequest, request);
+        if (message.sourceNode == 0 || message.sourceNode != message.nodeId
+            || !this->mCore.isAllowedNode(message.nodeId)) {
+            this->mCore.warnThrottled(
+                "fence-promise:" + std::to_string(conn->nodeId),
+                "DatabaseSync rejected fence promise with invalid identity from node "
+                + std::to_string(conn->nodeId)
+            );
+            return;
+        }
+        if (!message.flag)
+            return;
+        SyncMessage grant;
+        SyncMessage commit;
+        bool sendGrant = false;
+        {
+            std::lock_guard lock(this->mControlMutex);
+            if (!this->mIsLeader || message.term != this->mTerm)
+                return;
+            auto it = this->mFenceRequests.find(message.text);
+            if (it == this->mFenceRequests.end() || it->second.fence != message.valueA
+                || it->second.term != message.term)
+                return;
+            auto& request = it->second;
+            if (!request.promises.insert(message.nodeId).second)
+                return;
+            std::map<OriginId, Seq> reported;
+            for (auto const& [origin, seq] : message.applied)
+                if (origin != 0)
+                    reported[origin] = seq;
+            request.watermark = minApplied(request.watermark, reported);
+            if (!this->mCore.config.quorum(request.promises.size()))
+                return;
+            this->persistFenceLocked(message.text, request.fence, request.holder);
+            grant.term = this->mTerm;
+            grant.leaderId = this->mCore.config.nodeId;
+            grant.nodeId = this->mCore.config.nodeId;
+            grant.origin = request.holder;
+            grant.text = message.text;
+            grant.valueA = request.fence;
+            grant.valueB = request.term;
+            grant.flag = true;
+            grant.applied = mapToPairs(request.watermark);
+            commit = grant;
+            commit.flag = false;
+            if (request.holder == this->mCore.config.nodeId) {
+                FenceWait wait;
+                wait.fence = request.fence;
+                wait.watermark = request.watermark;
+                wait.deadline = steadyMs() + std::max(1, this->mCore.config.playerFence.timeoutMs);
+                this->mFenceWaits[message.text] = std::move(wait);
+            } else {
+                sendGrant = true;
+            }
+            this->mFenceRequests.erase(it);
+        }
+        if (!this->mLink)
+            return;
+        if (sendGrant)
+            this->mLink->sendRouted(grant.origin, MessageType::FenceGrant, grant);
+        this->mLink->broadcast(MessageType::FenceGrant, commit);
+    }
+
+    void SyncControl::handleFenceGrant(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        if (!this->fenceEnabled())
+            return;
+        if (message.sourceNode == 0 || message.sourceNode != message.nodeId
+            || !this->mCore.isAllowedNode(message.nodeId)) {
+            this->mCore.warnThrottled(
+                "fence-grant:" + std::to_string(conn->nodeId),
+                "DatabaseSync rejected fence grant with invalid identity from node "
+                + std::to_string(conn->nodeId)
+            );
+            return;
+        }
+        if (message.text.empty() || message.valueA == 0)
+            return;
+        std::lock_guard lock(this->mControlMutex);
+        if (message.term < this->mTerm)
+            return;
+        if (message.flag) {
+            if (message.origin != this->mCore.config.nodeId)
+                return;
+            if (message.nodeId != this->mLeaderId && !this->mIsLeader)
+                return;
+            this->persistFenceLocked(message.text, message.valueA, message.origin);
+            FenceWait wait;
+            wait.fence = message.valueA;
+            for (auto const& [origin, seq] : message.applied)
+                if (origin != 0)
+                    wait.watermark[origin] = seq;
+            wait.deadline = steadyMs() + std::max(1, this->mCore.config.playerFence.timeoutMs);
+            this->mFenceWaits[message.text] = std::move(wait);
+            return;
+        }
+        this->persistFenceLocked(message.text, message.valueA, message.origin);
+    }
+
+    SyncControl::FenceState SyncControl::fenceState(std::string const& xuid) {
+        std::lock_guard lock(this->mControlMutex);
+        FenceState state;
+        auto it = this->mFences.find(xuid);
+        if (it == this->mFences.end())
+            return state;
+        state.present = true;
+        state.fence = it->second.first;
+        state.holder = it->second.second;
+        state.ready = this->mFenceReady.contains(xuid);
+        return state;
+    }
+
+    void SyncControl::loadFencesLocked() {
+        auto path = this->mCore.runtime.dataDir() / "fences.txt";
+        std::ifstream input(path);
+        if (!input)
+            return;
+        std::string xuid;
+        std::uint64_t fence = 0;
+        NodeId holder = 0;
+        while (input >> xuid >> fence >> holder)
+            if (!xuid.empty() && fence != 0 && this->mCore.isAllowedNode(holder))
+                this->mFences[xuid] = { fence, holder };
+    }
+
+    void SyncControl::saveFencesLocked() {
+        auto path = this->mCore.runtime.dataDir() / "fences.txt";
+        std::ofstream output(path, std::ios::trunc);
+        if (!output)
+            return;
+        for (auto const& [xuid, entry] : this->mFences)
+            output << xuid << ' ' << entry.first << ' ' << entry.second << '\n';
+    }
+
+    void SyncControl::persistFenceLocked(std::string const& xuid, std::uint64_t fence, NodeId holder) {
+        auto it = this->mFences.find(xuid);
+        if (it != this->mFences.end()) {
+            if (it->second.first > fence)
+                return;
+            if (it->second.first == fence && it->second.second == holder)
+                return;
+            it->second = { fence, holder };
+        } else {
+            this->mFences.emplace(xuid, std::make_pair(fence, holder));
+        }
+        if (holder == this->mCore.config.nodeId)
+            this->mFenceReady.erase(xuid);
+        this->saveFencesLocked();
     }
 
     void SyncControl::recordOnlineConnections(
@@ -675,7 +1038,7 @@ namespace LOICollection::data::sync::service_detail {
     ) {
         std::lock_guard lock(this->mControlMutex);
         for (auto const& conn : conns)
-            if (conn && conn->alive && conn->ready)
+            if (conn && conn->alive.load() && conn->ready.load())
                 this->mLastOnlineAt[conn->nodeId] = now;
     }
 
@@ -693,7 +1056,7 @@ namespace LOICollection::data::sync::service_detail {
                 continue;
             bool online = false;
             for (auto const& conn : conns)
-                if (conn && conn->nodeId == node.id && conn->alive)
+                if (conn && conn->nodeId == node.id && conn->alive.load())
                     online = true;
             if (online)
                 presence.online += 1;
@@ -731,17 +1094,19 @@ namespace LOICollection::data::sync::service_detail {
     void SyncControl::logClusterProbe() {
         NodeId leader = 0;
         NodeId parent = 0;
+        NodeId tempParent = 0;
         std::uint64_t term = 0;
         std::uint64_t epoch = 0;
         bool leaderSelf = false;
         {
             std::lock_guard lock(this->mControlMutex);
             leader = this->mLeaderId;
-            parent = this->mParent;
+            tempParent = this->mTempParent;
             term = this->mTerm;
             epoch = this->mEpoch;
             leaderSelf = this->mIsLeader;
         }
+        parent = this->mCore.topology.parentOf(this->mCore.config.nodeId).value_or(0);
         auto presence = this->clusterPresence();
         auto total = this->mCore.config.nodes.empty() ? std::size_t{ 1 } : this->mCore.config.nodes.size();
         std::string message = "DatabaseSync cluster probe: "
@@ -751,6 +1116,8 @@ namespace LOICollection::data::sync::service_detail {
             + ", term=" + std::to_string(term) + ", epoch=" + std::to_string(epoch);
         if (parent != 0)
             message += ", parent=node " + std::to_string(parent);
+        if (tempParent != 0)
+            message += ", tempParent=node " + std::to_string(tempParent);
         if (!presence.offline.empty()) {
             message += ", offline=[";
             for (std::size_t i = 0; i < presence.offline.size(); ++i) {
@@ -764,14 +1131,23 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     std::vector<std::pair<NodeId, NodeId>> SyncControl::treeSnapshot() {
-        std::lock_guard lock(this->mControlMutex);
-        return this->mTree;
+        std::vector<std::pair<NodeId, NodeId>> edges;
+        for (auto const& node : this->mCore.config.nodes) {
+            auto parent = this->mCore.topology.parentOf(node.id);
+            if (parent.has_value())
+                edges.emplace_back(node.id, *parent);
+        }
+        return edges;
     }
 
     void SyncControl::neighborNodes(NodeId& parent, NodeId& backup, std::unordered_set<NodeId>& children) {
         std::lock_guard lock(this->mControlMutex);
-        parent = this->mParent;
-        backup = this->mBackupParent;
-        children = this->mChildren;
+        auto parentId = this->mCore.topology.parentOf(this->mCore.config.nodeId);
+        parent = this->mTempParent != 0 ? this->mTempParent : parentId.value_or(0);
+        auto candidates = this->mCore.topology.backupCandidates(this->mCore.config.nodeId);
+        backup = candidates.empty() ? 0 : candidates.front();
+        children.clear();
+        for (auto child : this->mCore.topology.childrenOf(this->mCore.config.nodeId))
+            children.insert(child);
     }
 }

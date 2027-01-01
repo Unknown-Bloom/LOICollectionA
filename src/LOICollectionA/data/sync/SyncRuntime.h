@@ -63,6 +63,10 @@ namespace LOICollection::data::sync {
         std::uint64_t snapshotRowsReceived = 0;
         std::uint64_t verifyFailures = 0;
         std::uint64_t rateLimited = 0;
+        std::uint64_t digestMismatches = 0;
+        std::uint64_t fenceAcquired = 0;
+        std::uint64_t fenceRejected = 0;
+        std::uint64_t fenceTimeouts = 0;
         std::int64_t lastApplyLagMs = 0;
         std::vector<DatasetMetrics> datasets;
     };
@@ -86,6 +90,8 @@ namespace LOICollection::data::sync {
         );
         LOICOLLECTION_A_API void registerTimeFold(BlockStore& store, std::string_view name);
         LOICOLLECTION_A_API void claimPlayer(std::string const& xuid, std::string const& localUuid);
+        LOICOLLECTION_A_NDAPI bool authorizePlayerWrite(std::string const& xuid, std::uint64_t& fence);
+        LOICOLLECTION_A_NDAPI bool acceptRemoteFence(std::string const& xuid, std::uint64_t fence);
 
         LOICOLLECTION_A_NDAPI observer<DatasetState> dataset(std::string_view name) noexcept;
         LOICOLLECTION_A_NDAPI std::vector<observer<DatasetState>> datasets();
@@ -129,6 +135,10 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_API void recordSnapshotRowsReceived(std::uint64_t count = 1);
         LOICOLLECTION_A_API void recordVerifyFailure(std::uint64_t count = 1);
         LOICOLLECTION_A_API void recordRateLimited(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordDigestMismatch(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordFenceAcquired(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordFenceRejected(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordFenceTimeout(std::uint64_t count = 1);
         LOICOLLECTION_A_API void recordApplyLagMs(std::int64_t lagMs);
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> start();
@@ -165,6 +175,10 @@ namespace LOICollection::data::sync {
         std::atomic<std::uint64_t> mSnapshotRowsReceived{ 0 };
         std::atomic<std::uint64_t> mVerifyFailures{ 0 };
         std::atomic<std::uint64_t> mRateLimited{ 0 };
+        std::atomic<std::uint64_t> mDigestMismatches{ 0 };
+        std::atomic<std::uint64_t> mFenceAcquired{ 0 };
+        std::atomic<std::uint64_t> mFenceRejected{ 0 };
+        std::atomic<std::uint64_t> mFenceTimeouts{ 0 };
         std::atomic<std::int64_t> mLastApplyLagMs{ 0 };
 
         mutable std::mutex mPolicyMutex;

@@ -309,7 +309,34 @@
             },
             "Transport": { // 传输配置
                 "BatchBytes": 262144, // 单个变更批次的字节预算
-                "MaxFrameBytes": 8388608 // 单个加密帧的最大字节数
+                "MaxFrameBytes": 8388608, // 单个加密帧的最大字节数
+                "BatchWindowMs": 2, // 本地封批最长等待（毫秒）
+                "MaxBatchLeaves": 128, // 单个 OriginBatch 最大条数
+                "PackBytes": 1048576, // 单个 Pack 明文最大字节数
+                "IoThreads": 2, // asio I/O 线程数
+                "WorkerThreads": 4, // 验签/应用 worker 线程数
+                "QueueBytes": 4194304, // 单连接发送队列上限
+                "FrameDeadlineMs": 5000, // 单帧绝对读取截止时间（毫秒）
+                "WriteStallMs": 5000, // 写停滞断开阈值（毫秒）
+                "DurableWrites": true // 是否要求持久化写入
+            },
+            "Spine": { // 静态脊树配置
+                "Fanout": 5, // 静态树扇出
+                "MaxHops": 12, // 逐跳/泛洪 TTL 上限
+                "FloodDedupEntries": 4096 // 泛洪去重 LRU 容量
+            },
+            "Repair": { // 快照与摘要修复配置
+                "DigestIntervalSeconds": 300, // 摘要交换周期（秒，0 关闭）
+                "SnapshotPageBytes": 262144, // 快照页目标大小
+                "SnapshotStageBytes": 67108864, // 单个快照暂存上限
+                "SnapshotResumeWindowMs": 600000, // 暂存保留时间（毫秒）
+                "MaxInboundSnapshots": 2, // 并发接收快照上限
+                "InstallSnapshot": true // 是否允许按 origin 原子安装快照
+            },
+            "PlayerFence": { // 玩家写栅栏配置
+                "Mode": "Off", // Off / BestEffort / Quorum
+                "TimeoutMs": 1500, // 获取与追平总超时（毫秒）
+                "BatchWindowMs": 10 // leader 合并窗口（毫秒）
             },
             "Diagnostics": { // 诊断日志配置
                 "IntervalSeconds": 60, // 周期输出诊断日志的间隔（单位为秒）
