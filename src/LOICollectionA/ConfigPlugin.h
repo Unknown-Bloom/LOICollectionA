@@ -340,7 +340,7 @@ namespace Config {
         std::string Secret;
         std::vector<C_DatabaseSyncNode> Nodes{};
         std::vector<std::string> Datasets{
-            "settings", "blacklist", "mute", "chat", "market", "statistics", "tpa"
+            "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"
         };
         int PlayerShards = 64;
         C_DatabaseSyncTree Tree;

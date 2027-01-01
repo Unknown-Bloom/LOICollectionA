@@ -27,9 +27,12 @@ ll::Expected<std::shared_ptr<BlockRepository>> BlockRepository::open(
 
     auto& runtime = LOICollection::data::sync::SyncRuntime::getInstance();
     if (runtime.enabled()) {
-        auto dataset = std::filesystem::path(dbPath).stem().string();
+        auto stem = std::filesystem::path(dbPath).stem().string();
+        auto dataset = "data:" + stem;
         if (runtime.config().hasDataset(dataset))
             runtime.mountDataset(dataset, **store);
+        else if (runtime.config().hasDataset(stem))
+            runtime.mountDataset(stem, **store);
     }
 
     return std::shared_ptr<BlockRepository>(new BlockRepository(std::move(*store)));

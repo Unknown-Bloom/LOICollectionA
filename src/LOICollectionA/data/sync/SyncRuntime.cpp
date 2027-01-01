@@ -89,12 +89,16 @@ namespace LOICollection::data::sync {
                 }
                 continue;
             }
-            if (item == "behaviorevent") {
+            if (item == "behaviorevent" || item == "data:behaviorevent") {
                 detail::syncLogger()->warn("DatabaseSync dataset '{}' is excluded from synchronization", item);
                 continue;
             }
-            if (std::find(datasets.begin(), datasets.end(), item) == datasets.end())
-                datasets.push_back(item);
+            std::string name = item;
+            if (item == "settings" || item == "blacklist" || item == "mute" || item == "chat"
+                || item == "market" || item == "statistics" || item == "tpa")
+                name = "data:" + item;
+            if (std::find(datasets.begin(), datasets.end(), name) == datasets.end())
+                datasets.push_back(std::move(name));
         }
 
         std::shared_ptr<JsonSyncSource> jsonSource;

@@ -277,14 +277,14 @@
                     "Port": 24457 // 节点端口
                 }
             ],
-            "Datasets": [ // 参与同步的数据集（SQLite 填 data 下数据库文件名不含 .db；也可显式加入 json:cdk 等 JSON 数据集）
-                "settings",
-                "blacklist",
-                "mute",
-                "chat",
-                "market",
-                "statistics",
-                "tpa"
+            "Datasets": [ // 参与同步的数据集（内置 SQLite 为 data:<数据库名>；也可显式加入 json:cdk 等 JSON 数据集）
+                "data:settings",
+                "data:blacklist",
+                "data:mute",
+                "data:chat",
+                "data:market",
+                "data:statistics",
+                "data:tpa"
             ],
             "PlayerShards": 64, // 玩家租约分片数量
             "Tree": { // 分层树形分发配置
@@ -401,7 +401,7 @@
 | `BindAddress` / `Port` | `127.0.0.1` / `24457` | 本节点监听地址与端口，节点间需能互相访问 |
 | `Secret` | 空 | 预共享密钥，启用时至少 32 字节，所有节点必须一致 |
 | `Nodes` | `[]` | 集群静态成员列表（`NodeId`、`Address`、`Port`），必须包含本节点 |
-| `Datasets` | 七个内置库 | 参与同步的数据集名：SQLite 填数据库名（不带 `.db`），JSON 填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`，各节点应保持一致 |
+| `Datasets` | 七个内置库 | 参与同步的数据集名：内置 SQLite 填 `data:<数据库名>`（如 `data:settings`，旧配置裸名会自动规范化），JSON 填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`，各节点应保持一致 |
 | `PlayerShards` | `64` | 按 `xuid` 哈希的玩家分片数量 |
 | `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | 分层树形分发的最大深度与单节点最大子节点数 |
 | `Election.*` | 见示例 | 心跳间隔、选举超时上下限、主服租约与树广播周期 |

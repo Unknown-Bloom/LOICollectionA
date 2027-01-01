@@ -152,7 +152,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
         { "NodeId": 1, "Address": "127.0.0.1", "Port": 24457 }
     ],
     "Datasets": [
-        "settings", "blacklist", "mute", "chat", "market", "statistics", "tpa"
+        "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"
     ],
     "PlayerShards": 64,
     "Tree": { "MaxDepth": 3, "MaxChildren": 8 },
@@ -174,7 +174,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | `BindAddress` / `Port` | `127.0.0.1` / `24457` | 本节点监听地址与端口 |
 | `Secret` | 空 | 预共享密钥（PSK），启用时至少 32 字节；所有节点必须一致 |
 | `Nodes` | `[]` | 集群静态成员列表，每项含 `NodeId`、`Address`、`Port`；必须包含本节点 |
-| `Datasets` | 七个内置库 | 参与同步的数据集名称：SQLite 数据集填数据库文件名去掉 `.db`（如 `settings`），JSON 数据集填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`（需显式添加，不在默认列表中） |
+| `Datasets` | 七个内置库 | 参与同步的数据集名称：内置 SQLite 数据集为 `data:<数据库文件名去掉 .db>`（如 `data:settings`，旧配置裸名 `settings` 会自动规范化），JSON 数据集填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`（需显式添加，不在默认列表中） |
 | `PlayerShards` | `64` | 玩家租约的分片数量，按 `xuid` 哈希到分片 |
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | 分发树的最大深度与单节点最大子节点数 |
 | `Election.HeartbeatMs` | `500` | 主服心跳间隔（毫秒） |
@@ -199,7 +199,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | 数据集名 | 逻辑文件 | 业务来源 | 玩家身份规则 |
 | --- | --- | --- | --- |
 | `json:cdk` | `cdk.json` | CDK 插件（`ConfigPath/cdk.json`） | 新增平行数组 `player_xuid`；判重同时检查 `player`（uuid）与 `player_xuid`（xuid），旧数据无 `player_xuid` 也可正常读写 |
-| `json:notice` | `notice.json` | Notice 插件公告内容（`ConfigPath/notice.json`） | 公告内容不含玩家身份；玩家“不再显示”状态存于 `settings` 数据集的 `NoticeTable`（已含 `xuid` 列，随 `settings` 同步） |
+| `json:notice` | `notice.json` | Notice 插件公告内容（`ConfigPath/notice.json`） | 公告内容不含玩家身份；玩家“不再显示”状态存于 `data:settings` 数据集的 `NoticeTable`（已含 `xuid` 列，随 `data:settings` 同步） |
 | `json:script` | `storage/script-<脚本 id>.json` | 脚本 `storage` 命名空间（`data/script/storage/`） | 按脚本隔离，不涉及玩家身份 |
 | `json:playerdata` | `playerdata/<owner>/script-<脚本 id>.json` | 脚本 `playerdata` 命名空间（`data/script/playerdata/`） | `<owner>` 为 `x-<xuid>`（已记录 xuid）或 `l-<nodeId>-<uuid>`（未记录 xuid 的本机回退键）；本地目录名 `player-<uuid>` 保持不变 |
 
@@ -220,7 +220,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 同步层位于 `src/LOICollectionA/data/sync/`，模块侧无需修改业务代码：
 
 - `SyncRuntime::getInstance().configure(config, dataDir)`：校验配置、打开 `data/sync/identity.db`、注册 `sqlite` 数据源；
-- `BlockRepository::open`：数据库文件名的 stem 命中 `Datasets` 时自动调用 `mountDataset`，在库内建立 `_sync_*` 系统表并打开捕获开关；
+- `BlockRepository::open`：优先以 `data:<stem>`（否则回退 `<stem>`）匹配 `Datasets` 并自动调用 `mountDataset`，在库内建立 `_sync_*` 系统表并打开捕获开关；
 - `TypedTable::open`：向运行时登记表结构与 `TypedTableCore`，供日志捕获、快照与远端应用使用；
 - `TimeFold::open`：登记 `@timefold:<名称>` 表；
 - 写路径：`TypedTable` 的单行写与 `TypedTableBatch`、`TimeFold`、`clearTypedTable` 统一经 `WriteBatch` 捕获并生成 `_sync_journal`；

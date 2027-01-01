@@ -153,7 +153,7 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
         { "NodeId": 1, "Address": "127.0.0.1", "Port": 24457 }
     ],
     "Datasets": [
-        "settings", "blacklist", "mute", "chat", "market", "statistics", "tpa"
+        "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"
     ],
     "PlayerShards": 64,
     "Tree": { "MaxDepth": 3, "MaxChildren": 8 },
@@ -175,7 +175,7 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 | `BindAddress` / `Port` | `127.0.0.1` / `24457` | Listen address and port of this node |
 | `Secret` | empty | Pre-shared key (PSK); at least 32 bytes when enabled and identical on all nodes |
 | `Nodes` | `[]` | Static cluster membership; each entry has `NodeId`, `Address`, `Port`; must include this node |
-| `Datasets` | seven built-in databases | Dataset names to synchronize: SQLite datasets by file name without `.db` (e.g. `settings`), JSON datasets as `json:cdk` / `json:notice` / `json:script` / `json:playerdata` (must be added explicitly; not in defaults) |
+| `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite datasets as `data:<file stem>` (e.g. `data:settings`; legacy bare names like `settings` are normalized automatically), JSON datasets as `json:cdk` / `json:notice` / `json:script` / `json:playerdata` (must be added explicitly; not in defaults) |
 | `PlayerShards` | `64` | Number of player lease shards; `xuid` is hashed into a shard |
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | Maximum depth of the distribution tree and maximum children per node |
 | `Election.HeartbeatMs` | `500` | Leader heartbeat interval (milliseconds) |
@@ -200,7 +200,7 @@ The four JSON datasets reuse the same election, tree distribution, anti-echo, sn
 | Dataset | Logical file | Source | Player identity rules |
 | --- | --- | --- | --- |
 | `json:cdk` | `cdk.json` | CDK plugin (`ConfigPath/cdk.json`) | New parallel array `player_xuid`; redemption deduplication checks both `player` (uuid) and `player_xuid` (xuid); legacy entries without `player_xuid` keep working |
-| `json:notice` | `notice.json` | Notice plugin content (`ConfigPath/notice.json`) | Content has no player identity; per-player "close" flags live in `NoticeTable` in the `settings` dataset (already has `xuid` and syncs with `settings`) |
+| `json:notice` | `notice.json` | Notice plugin content (`ConfigPath/notice.json`) | Content has no player identity; per-player "close" flags live in `NoticeTable` in the `data:settings` dataset (already has `xuid` and syncs with `data:settings`) |
 | `json:script` | `storage/script-<script id>.json` | Script `storage` namespace (`data/script/storage/`) | Isolated per script; no player identity |
 | `json:playerdata` | `playerdata/<owner>/script-<script id>.json` | Script `playerdata` namespace (`data/script/playerdata/`) | `<owner>` is `x-<xuid>` (when xuid is known) or `l-<nodeId>-<uuid>` (local fallback); local folder name `player-<uuid>` is unchanged |
 
@@ -221,7 +221,7 @@ Merge and conflict rules:
 The sync layer lives in `src/LOICollectionA/data/sync/`; modules need no business-code changes:
 
 - `SyncRuntime::getInstance().configure(config, dataDir)`: validates configuration, opens `data/sync/identity.db`, and registers the `sqlite` source;
-- `BlockRepository::open`: when the database file stem matches `Datasets`, it calls `mountDataset` automatically, creates the `_sync_*` system tables in the database, and enables capture;
+- `BlockRepository::open`: when `data:<stem>` (or fallback `<stem>`) matches `Datasets`, it calls `mountDataset` automatically, creates the `_sync_*` system tables in the database, and enables capture;
 - `TypedTable::open`: registers the table schema and `TypedTableCore` with the runtime for journal capture, snapshots, and remote application;
 - `TimeFold::open`: registers the `@timefold:<name>` table;
 - Write paths: single-row writes in `TypedTable`, `TypedTableBatch`, `TimeFold`, and `clearTypedTable` all go through `WriteBatch` capture and produce `_sync_journal` entries;

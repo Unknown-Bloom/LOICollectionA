@@ -277,14 +277,14 @@ When you upgrade the plugin version, newly added configuration items are automat
                     "Port": 24457 // Node port
                 }
             ],
-            "Datasets": [ // Datasets to synchronize (SQLite db file names under data without .db; json:cdk etc. may also be added explicitly)
-                "settings",
-                "blacklist",
-                "mute",
-                "chat",
-                "market",
-                "statistics",
-                "tpa"
+            "Datasets": [ // Datasets to synchronize (built-in SQLite as data:<db name>; json:cdk etc. may also be added explicitly)
+                "data:settings",
+                "data:blacklist",
+                "data:mute",
+                "data:chat",
+                "data:market",
+                "data:statistics",
+                "data:tpa"
             ],
             "PlayerShards": 64, // Number of player lease shards
             "Tree": { // Hierarchical tree distribution configuration
@@ -400,7 +400,7 @@ Since 1.19.0, multiple server instances can form a cluster through `ServerConfig
 | `BindAddress` / `Port` | `127.0.0.1` / `24457` | Listen address and port of this node; nodes must be able to reach each other |
 | `Secret` | empty | Pre-shared key; at least 32 bytes when enabled and identical on all nodes |
 | `Nodes` | `[]` | Static cluster member list (`NodeId`, `Address`, `Port`); must include this node |
-| `Datasets` | seven built-in databases | Dataset names to synchronize: SQLite database names (without `.db`) or `json:cdk` / `json:notice` / `json:script` / `json:playerdata`; keep them consistent across nodes |
+| `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite as `data:<db name>` (e.g. `data:settings`, legacy bare names normalized automatically) or `json:cdk` / `json:notice` / `json:script` / `json:playerdata`; keep them consistent across nodes |
 | `PlayerShards` | `64` | Number of player shards hashed by `xuid` |
 | `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | Maximum depth of the hierarchical distribution tree and maximum children per node |
 | `Election.*` | see example | Heartbeat interval, election timeout bounds, leader lease and tree broadcast period |

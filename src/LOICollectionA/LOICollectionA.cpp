@@ -12,9 +12,7 @@
 #include <ll/api/Mod/RegisterHelper.h>
 #include <ll/api/event/EventBus.h>
 #include <ll/api/event/player/PlayerDisconnectEvent.h>
-#include <ll/api/event/player/PlayerJoinEvent.h>
 
-#include <mc/world/actor/player/Player.h>
 #include <mc/locale/I18n.h>
 #include <mc/locale/Localization.h>
 
@@ -22,9 +20,7 @@
 
 #include "LOICollectionA/data/sqlite/block/BlockRepository.h"
 
-#include "LOICollectionA/data/sync/IdentityStore.h"
-#include "LOICollectionA/data/sync/SyncRuntime.h"
-
+#include "LOICollectionA/include/DatabaseSyncDriver.h"
 #include "LOICollectionA/include/ModuleBase.h"
 #include "LOICollectionA/include/ModManager.h"
 #include "LOICollectionA/include/CallbackUtils.h"
@@ -42,44 +38,6 @@
 #include "LOICollectionA/ConfigPlugin.h"
 
 #include "LOICollectionA/LOICollectionA.h"
-
-
-namespace LOICollection {
-    namespace detail {
-        data::sync::SyncConfig buildSyncConfig(Config::C_DatabaseSync const& source) {
-            data::sync::SyncConfig config;
-            config.enabled = source.Enabled;
-            config.nodeId = source.NodeId;
-            config.bindAddress = source.BindAddress;
-            config.port = source.Port;
-            config.secret = source.Secret;
-            config.datasets = source.Datasets;
-            config.playerShards = source.PlayerShards;
-            config.tree.maxDepth = source.Tree.MaxDepth;
-            config.tree.maxChildren = source.Tree.MaxChildren;
-            config.election.heartbeatMs = source.Election.HeartbeatMs;
-            config.election.electionTimeoutMinMs = source.Election.ElectionTimeoutMinMs;
-            config.election.electionTimeoutMaxMs = source.Election.ElectionTimeoutMaxMs;
-            config.election.leaseTtlMs = source.Election.LeaseTtlMs;
-            config.journal.retentionHours = source.Journal.RetentionHours;
-            config.journal.maxEntries = source.Journal.MaxEntries;
-            config.transport.flushIntervalMs = source.Transport.FlushIntervalMs;
-            config.transport.batchBytes = source.Transport.BatchBytes;
-            config.transport.maxFrameBytes = static_cast<std::size_t>(source.Transport.MaxFrameBytes);
-
-            config.nodes.reserve(source.Nodes.size());
-            for (auto const& node : source.Nodes) {
-                data::sync::SyncNodeConfig entry;
-                entry.id = node.NodeId;
-                entry.address = node.Address;
-                entry.port = node.Port;
-                config.nodes.push_back(std::move(entry));
-            }
-
-            return config;
-        }
-    }
-}
 
 namespace LOICollection {
     A::A() : mSelf(*ll::mod::NativeMod::current()) {}
@@ -139,16 +97,7 @@ namespace LOICollection {
         ServiceProvider::getInstance().registerInstance<std::string>(std::make_shared<std::string>(guiFilePath.string()), "GuiPath");
         ServiceProvider::getInstance().registerInstance<std::string>(std::make_shared<std::string>(configDataPath.string()), "ConfigPath");
 
-        if (this->config.ServerConfig.DatabaseSync.Enabled) {
-            auto syncConfig = detail::buildSyncConfig(this->config.ServerConfig.DatabaseSync);
-            auto configured = LOICollection::data::sync::SyncRuntime::getInstance().configure(syncConfig, dataFilePath);
-            if (!configured.has_value()) {
-                configured.error().log(logger);
-                logger.error("DatabaseSync configuration is invalid, synchronization is disabled.");
-            } else {
-                logger.info("Initialization of database synchronization completed.");
-            }
-        }
+        DatabaseSyncDriver::getInstance().configure(this->config.ServerConfig.DatabaseSync, dataFilePath);
 
         if (auto settingsDb = BlockRepository::open((dataFilePath / "settings.db").string(), 4); !settingsDb.has_value()) {
             settingsDb.error().log(logger);
@@ -223,7 +172,7 @@ namespace LOICollection {
             });
         });
 
-        LOICollection::data::sync::SyncRuntime::getInstance().shutdown();
+        DatabaseSyncDriver::getInstance().shutdown();
 
         return true;
     }
@@ -234,27 +183,6 @@ namespace LOICollection {
         this->mPlayerLeaveListener = ll::event::EventBus::getInstance()
             .emplaceListener<ll::event::PlayerDisconnectEvent>([](ll::event::PlayerDisconnectEvent& event) -> void {
                 form::GUIManager::getInstance().releasePlayerUI(event.self());
-            });
-
-        this->mPlayerJoinListener = ll::event::EventBus::getInstance()
-            .emplaceListener<ll::event::PlayerJoinEvent>([](ll::event::PlayerJoinEvent& event) -> void {
-                auto& runtime = LOICollection::data::sync::SyncRuntime::getInstance();
-                if (!runtime.enabled())
-                    return;
-
-                Player& player = event.self();
-                if (player.isSimulatedPlayer())
-                    return;
-
-                std::string xuid(player.getXuid());
-                if (xuid.empty())
-                    return;
-
-                std::string uuid = player.getUuid().asString();
-                LOICollection::data::sync::IdentityStore::getInstance().record(
-                    uuid, xuid, std::string(player.getRealName()), true
-                );
-                runtime.claimPlayer(xuid, uuid);
             });
 
         I18nUtils::getInstance()->defaultLocale = this->config.ConsoleLanguage == "system" ?
@@ -292,8 +220,7 @@ namespace LOICollection {
             });
         });
 
-        if (auto started = LOICollection::data::sync::SyncRuntime::getInstance().start(); !started.has_value())
-            started.error().log(logger);
+        DatabaseSyncDriver::getInstance().start();
 
         return true;
     }
@@ -306,12 +233,7 @@ namespace LOICollection {
             this->mPlayerLeaveListener.reset();
         }
 
-        if (this->mPlayerJoinListener) {
-            ll::event::EventBus::getInstance().removeListener(this->mPlayerJoinListener);
-            this->mPlayerJoinListener.reset();
-        }
-
-        LOICollection::data::sync::SyncRuntime::getInstance().stop();
+        DatabaseSyncDriver::getInstance().stop();
         LOICollectionAPI::ProcSchedulerDriver::getInstance().stop();
 
         if (this->lspServer_) {

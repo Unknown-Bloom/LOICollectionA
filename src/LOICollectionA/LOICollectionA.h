@@ -35,7 +35,6 @@ namespace LOICollection {
         ::Config::C_Config config;
         
         ll::event::ListenerPtr mPlayerLeaveListener;
-        ll::event::ListenerPtr mPlayerJoinListener;
         frontend::lsp::LanguageServer lspEngine_;
         std::unique_ptr<frontend::lsp::LspServer> lspServer_;
     };
