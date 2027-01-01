@@ -8,7 +8,7 @@
 #include "LOICollectionA/data/sync/SyncCodec.h"
 
 namespace LOICollection::data::sync {
-    namespace {
+    namespace batch_detail {
         constexpr std::string_view kLeafDomain = "LOI-SYNC-BATCH-LEAF-V2";
         constexpr std::string_view kNodeDomain = "LOI-SYNC-BATCH-NODE-V2";
         constexpr std::string_view kHeaderDomain = "LOI-SYNC-BATCH-HEADER-V2";
@@ -16,7 +16,7 @@ namespace LOICollection::data::sync {
         constexpr std::size_t kMaxFieldBytes = 16u << 20;
         constexpr std::uint32_t kMaxWireItems = 1u << 16;
 
-        class Writer {
+        class BatchWriter {
         public:
             void u8(std::uint8_t value) { this->mData.push_back(static_cast<char>(value)); }
 
@@ -50,9 +50,9 @@ namespace LOICollection::data::sync {
             std::string mData;
         };
 
-        class Reader {
+        class BatchReader {
         public:
-            explicit Reader(std::string_view data) : mData(data) {}
+            explicit BatchReader(std::string_view data) : mData(data) {}
 
             bool u8(std::uint8_t& out) {
                 if (this->mData.size() < 1)
@@ -139,7 +139,7 @@ namespace LOICollection::data::sync {
             return SyncCrypto::hash(nodeHashMaterial(left, right));
         }
 
-        void writeHeader(Writer& writer, BatchHeader const& header) {
+        void writeHeader(BatchWriter& writer, BatchHeader const& header) {
             writer.bytes(header.dataset);
             writer.u64(header.origin);
             writer.u64(header.firstSeq);
@@ -150,7 +150,7 @@ namespace LOICollection::data::sync {
             writer.raw(header.signature.data(), header.signature.size());
         }
 
-        bool readHeader(Reader& reader, BatchHeader& header) {
+        bool readHeader(BatchReader& reader, BatchHeader& header) {
             if (!reader.bytes(header.dataset) || !reader.u64(header.origin) || !reader.u64(header.firstSeq)
                 || !reader.u64(header.lastSeq) || !reader.u16(header.leafCount)
                 || !reader.u64(header.payloadBytes) || !reader.raw(header.root.data(), header.root.size())
@@ -211,6 +211,8 @@ namespace LOICollection::data::sync {
         }
     }
 
+    using namespace batch_detail;
+
     std::array<std::uint8_t, 32> batchLeafHash(std::string_view payload) {
         return SyncCrypto::hash(leafHashMaterial(payload));
     }
@@ -218,7 +220,7 @@ namespace LOICollection::data::sync {
     std::array<std::uint8_t, 32> cellDigestLeaf(
         std::string_view table, std::string_view key, std::int32_t col, CellVersion const& version
     ) {
-        Writer writer;
+        BatchWriter writer;
         writer.bytes(table);
         writer.bytes(key);
         writer.u32(static_cast<std::uint32_t>(col));
@@ -313,7 +315,7 @@ namespace LOICollection::data::sync {
     }
 
     std::string batchSigningPayload(BatchHeader const& header) {
-        Writer writer;
+        BatchWriter writer;
         writer.bytes(kHeaderDomain);
         writer.bytes(header.dataset);
         writer.u64(header.origin);
@@ -476,7 +478,7 @@ namespace LOICollection::data::sync {
     }
 
     ll::Expected<std::string> encodeBatchEnvelope(BatchEnvelope const& envelope) {
-        Writer writer;
+        BatchWriter writer;
         writer.u8(1);
         writer.u8(envelope.partial ? 1 : 0);
         writeHeader(writer, envelope.header);
@@ -494,7 +496,7 @@ namespace LOICollection::data::sync {
     }
 
     ll::Expected<BatchEnvelope> decodeBatchEnvelope(std::string_view data) {
-        Reader reader(data);
+        BatchReader reader(data);
         std::uint8_t kind = 0;
         std::uint8_t flags = 0;
         BatchEnvelope envelope;
@@ -533,7 +535,7 @@ namespace LOICollection::data::sync {
     ll::Expected<std::string> encodePack(std::vector<BatchEnvelope> const& envelopes) {
         if (envelopes.empty() || envelopes.size() > kMaxPackEnvelopes)
             return ll::makeStringError("invalid pack envelope count");
-        Writer writer;
+        BatchWriter writer;
         writer.u16(static_cast<std::uint16_t>(kPackVersion));
         writer.u16(static_cast<std::uint16_t>(envelopes.size()));
         for (auto const& envelope : envelopes) {
@@ -546,7 +548,7 @@ namespace LOICollection::data::sync {
     }
 
     ll::Expected<std::vector<BatchEnvelope>> decodePack(std::string_view data) {
-        Reader reader(data);
+        BatchReader reader(data);
         std::uint16_t version = 0;
         std::uint16_t count = 0;
         if (!reader.u16(version) || version != kPackVersion || !reader.u16(count)
