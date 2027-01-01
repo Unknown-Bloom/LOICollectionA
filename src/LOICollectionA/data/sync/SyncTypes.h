@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -38,22 +39,6 @@ namespace LOICollection::data::sync {
         Clear = 2
     };
 
-    struct RowChange {
-        std::string table;
-        std::string key;
-        ChangeKind kind = ChangeKind::Upsert;
-        std::vector<BlockProp> cells;
-    };
-
-    struct ChangeSet {
-        OriginId origin = 0;
-        Seq seq = 0;
-        Hlc hlc;
-        std::vector<RowChange> rows;
-
-        [[nodiscard]] bool empty() const noexcept { return this->rows.empty(); }
-    };
-
     struct CellVersion {
         std::int64_t wall = 0;
         std::uint32_t logic = 0;
@@ -68,6 +53,26 @@ namespace LOICollection::data::sync {
                 return left.logic <=> right.logic;
             return left.node <=> right.node;
         }
+    };
+
+    struct RowChange {
+        std::string table;
+        std::string key;
+        ChangeKind kind = ChangeKind::Upsert;
+        std::vector<BlockProp> cells;
+        OriginId origin = 0;
+        Hlc hlc{};
+        std::vector<CellVersion> versions;
+    };
+
+    struct ChangeSet {
+        OriginId origin = 0;
+        Seq seq = 0;
+        Hlc hlc;
+        std::vector<RowChange> rows;
+        std::array<std::uint8_t, 64> signature{};
+
+        [[nodiscard]] bool empty() const noexcept { return this->rows.empty(); }
     };
 
     enum class ColumnAffinity : std::uint8_t {

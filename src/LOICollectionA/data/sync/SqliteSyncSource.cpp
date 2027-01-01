@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -456,8 +457,12 @@ namespace LOICollection::data::sync::source {
             if (!wins(incomingVersion, *tombstone))
                 return false;
 
-            std::vector<std::pair<std::size_t, BlockProp>> winning;
-            for (auto const& raw : row.cells) {
+            std::vector<std::tuple<std::size_t, BlockProp, CellVersion>> winning;
+            for (std::size_t ci = 0; ci < row.cells.size(); ++ci) {
+                auto const& raw = row.cells[ci];
+                CellVersion cellVersion = incomingVersion;
+                if (ci < row.versions.size())
+                    cellVersion = row.versions[ci];
                 auto slot = static_cast<std::size_t>(raw.key);
                 if (slot >= schema.columns.size())
                     continue;
@@ -465,10 +470,10 @@ namespace LOICollection::data::sync::source {
                 auto existing = readVersion(conn, row.table, row.key, static_cast<std::int32_t>(slot));
                 if (!existing.has_value())
                     return ll::forwardError(existing.error());
-                if (!wins(incomingVersion, *existing))
+                if (!wins(cellVersion, *existing))
                     continue;
 
-                winning.emplace_back(slot, normalizeCell(raw, schema.columns[slot].affinity));
+                winning.emplace_back(slot, normalizeCell(raw, schema.columns[slot].affinity), cellVersion);
             }
 
             if (winning.empty())
@@ -480,13 +485,13 @@ namespace LOICollection::data::sync::source {
                 return ll::forwardError(id.error());
 
             std::string side = sideTableOf(root);
-            for (auto const& [slot, cell] : winning) {
+            for (auto const& [slot, cell, version] : winning) {
                 auto written = writeSideCell(batch, side, *id, slot, schema.columns[slot].name, cell);
                 if (!written.has_value())
                     return ll::forwardError(written.error());
 
                 auto versioned = journal::writeCellVersion(
-                    conn, row.table, row.key, static_cast<std::int32_t>(slot), incomingVersion
+                    conn, row.table, row.key, static_cast<std::int32_t>(slot), version
                 );
                 if (!versioned.has_value())
                     return ll::forwardError(versioned.error());
@@ -812,7 +817,7 @@ namespace LOICollection::data::sync {
                     return ll::forwardError(journalled.error());
             }
 
-            CellVersion incoming{ changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin };
+            CellVersion baseIncoming{ changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin };
             bool changed = false;
             for (auto const& row : changeSet.rows) {
                 TableEntry const* entry = nullptr;
@@ -823,6 +828,14 @@ namespace LOICollection::data::sync {
                     }
                 if (entry == nullptr)
                     continue;
+
+                CellVersion incoming = baseIncoming;
+                if (row.hlc.wall != 0) {
+                    incoming.wall = row.hlc.wall;
+                    incoming.logic = row.hlc.logic;
+                }
+                if (row.origin != 0)
+                    incoming.node = row.origin;
 
                 ll::Expected<bool> applied = entry->timeFold
                     ? applyTimeFoldRow(**batch, conn, *dataset.store, *entry, row, incoming)
@@ -1086,6 +1099,24 @@ namespace LOICollection::data::sync {
                         );
                 } else {
                     change.key = rowKey;
+                }
+
+                change.origin = 0;
+                for (auto const& cell : change.cells) {
+                    CellVersion cv;
+                    auto v = journal::cellVersion(
+                        *dataset.store, table, change.key, static_cast<std::int32_t>(cell.key)
+                    );
+                    if (v.has_value() && v->has_value()) {
+                        cv = **v;
+                        if (cv.wall > change.hlc.wall
+                            || (cv.wall == change.hlc.wall && cv.logic > change.hlc.logic)) {
+                            change.hlc.wall = cv.wall;
+                            change.hlc.logic = cv.logic;
+                            change.origin = cv.node;
+                        }
+                    }
+                    change.versions.push_back(cv);
                 }
 
                 out.push_back(std::move(change));

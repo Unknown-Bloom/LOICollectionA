@@ -199,7 +199,8 @@ namespace LOICollection::data::sync {
                 return ll::makeStringError("cannot read database sync identity file: " + path.string());
             std::ostringstream ss;
             ss << in.rdbuf();
-            auto text = trimText(ss.str());
+            std::string content = ss.str();
+            auto text = trimText(content);
             if (text.size() != 64)
                 return ll::makeStringError("invalid database sync identity seed length in " + path.string());
             auto seed = fromHex32(text);

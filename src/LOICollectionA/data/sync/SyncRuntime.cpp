@@ -163,7 +163,43 @@ namespace LOICollection::data::sync {
                 this->mConfig.nodes.size(), this->mConfig.nodes.size() / 2 + 1
             );
 
+        auto ensured = this->ensureNodeIdentity();
+        if (!ensured.has_value()) {
+            std::lock_guard lock(this->mMutex);
+            this->mConfigured = false;
+            return ll::forwardError(ensured.error());
+        }
+
         return {};
+    }
+
+    std::optional<NodeIdentity> SyncRuntime::nodeIdentity() const {
+        std::lock_guard lock(this->mIdentityMutex);
+        return this->mIdentity;
+    }
+
+    ll::Expected<NodeIdentity> SyncRuntime::ensureNodeIdentity() {
+        {
+            std::lock_guard lock(this->mIdentityMutex);
+            if (this->mIdentity.has_value())
+                return *this->mIdentity;
+        }
+        std::string path;
+        {
+            std::lock_guard lock(this->mMutex);
+            path = this->mConfig.identityFile;
+        }
+        if (path.empty())
+            path = "data/sync/node_identity.key";
+        auto loaded = SyncCrypto::loadOrCreateIdentity(path);
+        if (!loaded.has_value())
+            return ll::forwardError(loaded.error());
+        {
+            std::lock_guard lock(this->mIdentityMutex);
+            if (!this->mIdentity.has_value())
+                this->mIdentity = *loaded;
+            return *this->mIdentity;
+        }
     }
 
     void SyncRuntime::shutdown() {
@@ -185,6 +221,10 @@ namespace LOICollection::data::sync {
             std::lock_guard lock(this->mMutex);
             datasets = std::move(this->mDatasets);
             this->mConfigured = false;
+        }
+        {
+            std::lock_guard lock(this->mIdentityMutex);
+            this->mIdentity.reset();
         }
         for (auto& [name, dataset] : datasets) {
             if (dataset && dataset->store)

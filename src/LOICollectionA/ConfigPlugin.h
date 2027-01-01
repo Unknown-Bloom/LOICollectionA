@@ -343,7 +343,7 @@ namespace Config {
         int HandshakeTimeoutMs = 8000;
         int MaxConcurrentHandshakes = 64;
         int HandshakeClockSkewMs = 60000;
-        int MaxHlcSkewMs = 300000;
+        int MaxHlcSkewMs = 60000;
         std::vector<C_DatabaseSyncNode> Nodes{};
         std::vector<std::string> Datasets{
             "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"

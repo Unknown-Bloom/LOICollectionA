@@ -1,16 +1,24 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <string>
 #include <string_view>
 
 #include <ll/api/Expected.h>
 
 #include "LOICollectionA/base/Macro.h"
+#include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncTypes.h"
 
 namespace LOICollection::data::sync {
     LOICOLLECTION_A_NDAPI ll::Expected<std::string> encodeChangeSet(ChangeSet const& changeSet);
     LOICOLLECTION_A_NDAPI ll::Expected<ChangeSet> decodeChangeSet(std::string_view data);
+    LOICOLLECTION_A_NDAPI std::string encodeChangeSetSigningPayload(ChangeSet const& changeSet);
+    LOICOLLECTION_A_API void signChangeSet(ChangeSet& changeSet, NodeIdentity const& identity);
+    LOICOLLECTION_A_NDAPI bool verifyChangeSetSignature(
+        ChangeSet const& changeSet, std::array<std::uint8_t, 32> const& publicKey
+    );
 
     LOICOLLECTION_A_NDAPI ll::Expected<std::string> encodeTableSchema(TableSchema const& schema);
     LOICOLLECTION_A_NDAPI ll::Expected<TableSchema> decodeTableSchema(std::string_view data);

@@ -128,6 +128,11 @@ namespace LOICollection::data::sync {
                 changeSet.hlc = runtime.nextHlc(dataset.name);
                 changeSet.rows = this->mContext->rows;
 
+                auto identity = runtime.ensureNodeIdentity();
+                if (!identity.has_value())
+                    return ll::forwardError(identity.error());
+                signChangeSet(changeSet, *identity);
+
                 auto encoded = encodeChangeSet(changeSet);
                 if (!encoded.has_value())
                     return ll::forwardError(encoded.error());

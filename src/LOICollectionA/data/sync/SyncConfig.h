@@ -53,7 +53,7 @@ namespace LOICollection::data::sync {
         int handshakeTimeoutMs = 8000;
         int maxConcurrentHandshakes = 64;
         int handshakeClockSkewMs = 60000;
-        int maxHlcSkewMs = 300000;
+        int maxHlcSkewMs = 60000;
         std::vector<SyncNodeConfig> nodes;
         std::vector<std::string> datasets;
         int playerShards = 64;

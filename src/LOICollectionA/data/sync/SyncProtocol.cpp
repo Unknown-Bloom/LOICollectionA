@@ -130,13 +130,17 @@ namespace LOICollection::data::sync {
         return acc == 0;
     }
 
-    static std::string encodePeerBytes(HandshakePeer const& peer) {
-        detail::ProtocolWriter writer;
+    static void writePeerFields(detail::ProtocolWriter& writer, HandshakePeer const& peer) {
         writer.u64(peer.nodeId);
         writer.i64(peer.timestampMs);
         writer.bytes(bytesView(peer.nonce.data(), peer.nonce.size()));
         writer.bytes(bytesView(peer.identityKey.data(), peer.identityKey.size()));
         writer.bytes(bytesView(peer.ephemeralKey.data(), peer.ephemeralKey.size()));
+    }
+
+    static std::string encodePeerBytes(HandshakePeer const& peer) {
+        detail::ProtocolWriter writer;
+        writePeerFields(writer, peer);
         return writer.take();
     }
 
@@ -195,7 +199,7 @@ namespace LOICollection::data::sync {
             return ll::makeStringError("unsupported handshake version");
         detail::ProtocolWriter writer;
         writer.u32(hello.version);
-        writer.bytes(encodePeerBytes(hello.peer));
+        writePeerFields(writer, hello.peer);
         return writer.take();
     }
 
@@ -215,7 +219,7 @@ namespace LOICollection::data::sync {
 
     ll::Expected<std::string> encodeHandshakeProof(HandshakeProof const& proof) {
         detail::ProtocolWriter writer;
-        writer.bytes(encodePeerBytes(proof.peer));
+        writePeerFields(writer, proof.peer);
         writer.bytes(bytesView(proof.pskProof.data(), proof.pskProof.size()));
         writer.bytes(bytesView(proof.signature.data(), proof.signature.size()));
         return writer.take();
@@ -497,10 +501,10 @@ namespace LOICollection::data::sync {
         this->mSendKey = sendKey;
         this->mRecvKey = recvKey;
         auto sendNonce = SyncCrypto::keyedHash(
-            bytesView(sendKey.data(), sendKey.size()), "LOI-SYNC-NONCE-BASE-SEND"
+            bytesView(sendKey.data(), sendKey.size()), "LOI-SYNC-NONCE-BASE-V2"
         );
         auto recvNonce = SyncCrypto::keyedHash(
-            bytesView(recvKey.data(), recvKey.size()), "LOI-SYNC-NONCE-BASE-RECV"
+            bytesView(recvKey.data(), recvKey.size()), "LOI-SYNC-NONCE-BASE-V2"
         );
         std::memcpy(this->mSendNonce.data(), sendNonce.data(), 16);
         std::memcpy(this->mRecvNonce.data(), recvNonce.data(), 16);

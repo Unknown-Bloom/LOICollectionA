@@ -1138,7 +1138,16 @@ namespace LOICollection::data::sync {
                         filtered.origin = changeSet.origin;
                         filtered.seq = changeSet.seq;
                         filtered.hlc = changeSet.hlc;
-                        filtered.rows = std::move(cleanRows);
+                        bool localOrigin = filtered.origin == SyncRuntime::getInstance().config().nodeId;
+                        filtered.rows = localOrigin ? std::move(cleanRows) : changeSet.rows;
+                        if (localOrigin) {
+                            auto identity = SyncRuntime::getInstance().ensureNodeIdentity();
+                            if (!identity.has_value())
+                                return ll::forwardError(identity.error());
+                            signChangeSet(filtered, *identity);
+                        } else {
+                            filtered.signature = changeSet.signature;
+                        }
                         auto encoded = encodeChangeSet(filtered);
                         if (!encoded.has_value())
                             return ll::forwardError(encoded.error());
@@ -1654,6 +1663,11 @@ namespace LOICollection::data::sync {
                         cs.seq = ++curSeq;
                         cs.hlc = dataset.hlc.next();
                         cs.rows = batch;
+
+                        auto identity = SyncRuntime::getInstance().ensureNodeIdentity();
+                        if (!identity.has_value())
+                            return ll::forwardError(identity.error());
+                        signChangeSet(cs, *identity);
 
                         auto encoded = encodeChangeSet(cs);
                         if (!encoded.has_value())

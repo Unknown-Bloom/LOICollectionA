@@ -39,6 +39,43 @@ namespace LOICollection::data::sync::detail {
             this->mData.append(value);
         }
 
+        void rawBytes(std::uint8_t const* data, std::size_t size) {
+            this->mData.append(reinterpret_cast<char const*>(data), size);
+        }
+
+        void rowFields(RowChange const& row) {
+            this->str(row.table);
+            this->str(row.key);
+            this->u8(static_cast<std::uint8_t>(row.kind));
+            this->u32(static_cast<std::uint32_t>(row.cells.size()));
+            for (auto const& cell : row.cells) {
+                this->i32(cell.key);
+                this->u8(static_cast<std::uint8_t>(cell.type));
+                this->i64(cell.intValue);
+                this->real(cell.realValue);
+                this->str(cell.textValue);
+            }
+            this->u64(row.origin);
+            this->i64(row.hlc.wall);
+            this->u32(row.hlc.logic);
+            this->u32(static_cast<std::uint32_t>(row.versions.size()));
+            for (auto const& version : row.versions) {
+                this->i64(version.wall);
+                this->u32(version.logic);
+                this->u64(version.node);
+            }
+        }
+
+        void changeSetBody(ChangeSet const& changeSet) {
+            this->u64(changeSet.origin);
+            this->u64(changeSet.seq);
+            this->i64(changeSet.hlc.wall);
+            this->u32(changeSet.hlc.logic);
+            this->u32(static_cast<std::uint32_t>(changeSet.rows.size()));
+            for (auto const& row : changeSet.rows)
+                this->rowFields(row);
+        }
+
         std::string take() { return std::move(this->mData); }
 
     private:
@@ -110,6 +147,77 @@ namespace LOICollection::data::sync::detail {
             return true;
         }
 
+        bool rawBytes(std::uint8_t* out, std::size_t size) {
+            if (this->mData.size() < size)
+                return false;
+            std::memcpy(out, this->mData.data(), size);
+            this->mData.remove_prefix(size);
+            return true;
+        }
+
+        bool rowFields(RowChange& row) {
+            std::uint8_t kind = 0;
+            std::uint32_t cellCount = 0;
+            if (!this->str(row.table) || !this->str(row.key) || !this->u8(kind)
+                || !this->u32(cellCount))
+                return false;
+            if (kind > static_cast<std::uint8_t>(ChangeKind::Clear) || cellCount > kMaxCells)
+                return false;
+
+            row.kind = static_cast<ChangeKind>(kind);
+            row.cells.clear();
+            row.cells.reserve(cellCount);
+            for (std::uint32_t j = 0; j < cellCount; ++j) {
+                BlockProp cell;
+                std::uint8_t type = 0;
+                if (!this->i32(cell.key) || !this->u8(type) || !this->i64(cell.intValue)
+                    || !this->real(cell.realValue) || !this->str(cell.textValue))
+                    return false;
+                if (type > static_cast<std::uint8_t>(PayloadType::Blob))
+                    return false;
+                cell.type = static_cast<PayloadType>(type);
+                row.cells.push_back(std::move(cell));
+            }
+
+            std::uint32_t versionCount = 0;
+            if (!this->u64(row.origin) || !this->i64(row.hlc.wall) || !this->u32(row.hlc.logic)
+                || !this->u32(versionCount))
+                return false;
+            if (versionCount > kMaxCells || (versionCount != 0 && versionCount != cellCount))
+                return false;
+
+            row.versions.clear();
+            row.versions.reserve(versionCount);
+            for (std::uint32_t k = 0; k < versionCount; ++k) {
+                CellVersion version;
+                std::uint64_t node = 0;
+                if (!this->i64(version.wall) || !this->u32(version.logic) || !this->u64(node))
+                    return false;
+                version.node = node;
+                row.versions.push_back(version);
+            }
+            return true;
+        }
+
+        bool changeSetBody(ChangeSet& changeSet) {
+            std::uint32_t count = 0;
+            if (!this->u64(changeSet.origin) || !this->u64(changeSet.seq) || !this->i64(changeSet.hlc.wall)
+                || !this->u32(changeSet.hlc.logic) || !this->u32(count))
+                return false;
+            if (count > kMaxRows)
+                return false;
+
+            changeSet.rows.clear();
+            changeSet.rows.reserve(count);
+            for (std::uint32_t i = 0; i < count; ++i) {
+                RowChange row;
+                if (!this->rowFields(row))
+                    return false;
+                changeSet.rows.push_back(std::move(row));
+            }
+            return true;
+        }
+
         std::string_view remaining() const noexcept { return this->mData; }
         bool done() const noexcept { return this->mData.empty(); }
 
@@ -129,80 +237,42 @@ namespace LOICollection::data::sync {
 
     ll::Expected<std::string> encodeChangeSet(ChangeSet const& changeSet) {
         Writer writer;
-        writer.u64(changeSet.origin);
-        writer.u64(changeSet.seq);
-        writer.i64(changeSet.hlc.wall);
-        writer.u32(changeSet.hlc.logic);
-        writer.u32(static_cast<std::uint32_t>(changeSet.rows.size()));
-
-        for (auto const& row : changeSet.rows) {
-            writer.str(row.table);
-            writer.str(row.key);
-            writer.u8(static_cast<std::uint8_t>(row.kind));
-            writer.u32(static_cast<std::uint32_t>(row.cells.size()));
-            for (auto const& cell : row.cells) {
-                writer.i32(cell.key);
-                writer.u8(static_cast<std::uint8_t>(cell.type));
-                writer.i64(cell.intValue);
-                writer.real(cell.realValue);
-                writer.str(cell.textValue);
-            }
-        }
-
+        writer.changeSetBody(changeSet);
+        writer.rawBytes(changeSet.signature.data(), changeSet.signature.size());
         return writer.take();
     }
 
     ll::Expected<ChangeSet> decodeChangeSet(std::string_view data) {
         Reader reader(data);
         ChangeSet changeSet;
-        std::uint64_t origin = 0;
-        std::uint64_t seq = 0;
-        std::uint32_t count = 0;
-        if (!reader.u64(origin) || !reader.u64(seq) || !reader.i64(changeSet.hlc.wall)
-            || !reader.u32(changeSet.hlc.logic) || !reader.u32(count))
-            return ll::makeStringError("truncated changeset header");
-
-        if (count > kMaxRows)
-            return ll::makeStringError("changeset row count exceeds limit");
-
-        changeSet.origin = origin;
-        changeSet.seq = seq;
-        changeSet.rows.reserve(count);
-
-        for (std::uint32_t i = 0; i < count; ++i) {
-            RowChange row;
-            std::uint8_t kind = 0;
-            std::uint32_t cellCount = 0;
-            if (!reader.str(row.table) || !reader.str(row.key) || !reader.u8(kind)
-                || !reader.u32(cellCount))
-                return ll::makeStringError("truncated row change");
-
-            if (kind > static_cast<std::uint8_t>(ChangeKind::Clear))
-                return ll::makeStringError("invalid row change kind");
-            if (cellCount > kMaxCells)
-                return ll::makeStringError("row change cell count exceeds limit");
-
-            row.kind = static_cast<ChangeKind>(kind);
-            row.cells.reserve(cellCount);
-            for (std::uint32_t j = 0; j < cellCount; ++j) {
-                BlockProp cell;
-                std::uint8_t type = 0;
-                if (!reader.i32(cell.key) || !reader.u8(type) || !reader.i64(cell.intValue)
-                    || !reader.real(cell.realValue) || !reader.str(cell.textValue))
-                    return ll::makeStringError("truncated cell");
-
-                if (type > static_cast<std::uint8_t>(PayloadType::Blob))
-                    return ll::makeStringError("invalid payload type");
-                cell.type = static_cast<PayloadType>(type);
-                row.cells.push_back(std::move(cell));
-            }
-            changeSet.rows.push_back(std::move(row));
-        }
+        if (!reader.changeSetBody(changeSet)
+            || !reader.rawBytes(changeSet.signature.data(), changeSet.signature.size()))
+            return ll::makeStringError("truncated changeset payload");
 
         if (auto done = finish(reader); !done.has_value())
             return ll::makeStringError(done.error().message());
 
         return changeSet;
+    }
+
+    std::string encodeChangeSetSigningPayload(ChangeSet const& changeSet) {
+        Writer writer;
+        std::string_view domain = "LOI-SYNC-CHANGESET-AUTHOR-V2";
+        writer.rawBytes(reinterpret_cast<std::uint8_t const*>(domain.data()), domain.size());
+        writer.changeSetBody(changeSet);
+        return writer.take();
+    }
+
+    void signChangeSet(ChangeSet& changeSet, NodeIdentity const& identity) {
+        auto payload = encodeChangeSetSigningPayload(changeSet);
+        changeSet.signature = SyncCrypto::sign(payload, identity.secretKey);
+    }
+
+    bool verifyChangeSetSignature(
+        ChangeSet const& changeSet, std::array<std::uint8_t, 32> const& publicKey
+    ) {
+        auto payload = encodeChangeSetSigningPayload(changeSet);
+        return SyncCrypto::verify(changeSet.signature, payload, publicKey);
     }
 
     ll::Expected<std::string> encodeTableSchema(TableSchema const& schema) {

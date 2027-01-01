@@ -15,6 +15,7 @@
 #include "LOICollectionA/data/sqlite/block/TypedTable.h"
 #include "LOICollectionA/data/sync/Hlc.h"
 #include "LOICollectionA/data/sync/SyncConfig.h"
+#include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncTypes.h"
 
 class BlockStore;
@@ -83,6 +84,8 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_API void stop();
         LOICOLLECTION_A_NDAPI bool running() const noexcept;
         LOICOLLECTION_A_NDAPI SyncService* service() const noexcept;
+        LOICOLLECTION_A_NDAPI std::optional<NodeIdentity> nodeIdentity() const;
+        LOICOLLECTION_A_API ll::Expected<NodeIdentity> ensureNodeIdentity();
 
         LOICOLLECTION_A_API void logInfo(std::string_view message);
         LOICOLLECTION_A_API void logWarn(std::string_view message);
@@ -98,5 +101,7 @@ namespace LOICollection::data::sync {
         bool mConfigured = false;
         std::unordered_map<std::string, std::unique_ptr<DatasetState>> mDatasets;
         std::unique_ptr<SyncService> mService;
+        mutable std::mutex mIdentityMutex;
+        std::optional<NodeIdentity> mIdentity;
     };
 }

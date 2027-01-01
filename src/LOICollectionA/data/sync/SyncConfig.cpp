@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <string>
 
 #include "LOICollectionA/data/sync/SyncConfig.h"
@@ -11,6 +13,23 @@ namespace LOICollection::data::sync {
 
         if (this->secret.size() < 32)
             return ll::makeStringError("database sync secret must be at least 32 bytes");
+        std::array<std::size_t, 256> counts{};
+        for (unsigned char ch : this->secret)
+            ++counts[ch];
+        double entropy = 0.0;
+        std::size_t distinct = 0;
+        double total = static_cast<double>(this->secret.size());
+        for (double c : counts) {
+            if (c <= 0.0)
+                continue;
+            ++distinct;
+            double p = c / total;
+            entropy -= p * (std::log(p) / std::log(2.0));
+        }
+        if (distinct < 10 || entropy < 3.5)
+            return ll::makeStringError(
+                "database sync secret entropy is too low; use at least 32 random bytes encoded as hex"
+            );
         if (this->nodeId == 0)
             return ll::makeStringError("database sync node id must not be zero");
         if (this->nodes.empty())
