@@ -7,6 +7,7 @@
 
 #include "LOICollectionA/data/sync/SyncCodec.h"
 #include "LOICollectionA/data/sync/SyncCrypto.h"
+#include "LOICollectionA/data/sync/SyncRandom.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
 #include "LOICollectionA/data/sync/SyncSource.h"
 #include "LOICollectionA/data/sync/internal/SyncControl.h"

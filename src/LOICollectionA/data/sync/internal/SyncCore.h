@@ -3,24 +3,24 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
-#include <asio.hpp>
-#include <asio/thread_pool.hpp>
 #include <ll/api/Expected.h>
 
 #include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sync/SyncConfig.h"
 #include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncTypes.h"
+#include "LOICollectionA/data/sync/internal/SyncExecutor.h"
 #include "LOICollectionA/data/sync/internal/SyncTopology.h"
+#include "LOICollectionA/data/sync/internal/SyncTransport.h"
 
 namespace LOICollection::data::sync {
     class SyncRuntime;
@@ -61,14 +61,11 @@ namespace LOICollection::data::sync::service_detail {
         NodeIdentity identity{};
         std::array<std::uint8_t, 32> pskKey{};
         TrustStore trustStore;
-        std::shared_ptr<asio::io_context> io;
         SpineTopology topology;
         FloodDedup floodSeen;
         std::atomic<std::uint64_t> nextMessageId{ 0 };
-
-        std::unique_ptr<asio::thread_pool> workers;
-        std::vector<std::thread> ioThreads;
-        std::unique_ptr<asio::executor_work_guard<asio::io_context::executor_type>> work;
+        std::shared_ptr<ISyncExecutor> executor;
+        std::shared_ptr<ISyncTransport> transport;
 
         std::atomic<bool> running{ false };
         std::atomic<bool> stopping{ false };
@@ -85,8 +82,8 @@ namespace LOICollection::data::sync::service_detail {
         void waitDelay(std::int64_t ms);
         template <typename Fn>
         void postWorker(Fn&& fn) {
-            if (this->workers)
-                asio::post(*this->workers, std::forward<Fn>(fn));
+            if (this->executor)
+                this->executor->postWorker(std::forward<Fn>(fn));
         }
         [[nodiscard]] std::uint64_t nextMsgId() noexcept {
             return this->nextMessageId.fetch_add(1) + 1;

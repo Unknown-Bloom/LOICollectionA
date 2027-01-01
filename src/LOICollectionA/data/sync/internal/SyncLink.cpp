@@ -1,24 +1,24 @@
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include <asio.hpp>
-
 #include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sync/SyncBatch.h"
+#include "LOICollectionA/data/sync/SyncClock.h"
 #include "LOICollectionA/data/sync/SyncCodec.h"
 #include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncProtocol.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
 #include "LOICollectionA/data/sync/internal/SyncControl.h"
 #include "LOICollectionA/data/sync/internal/SyncData.h"
+#include "LOICollectionA/data/sync/internal/SyncExecutor.h"
 #include "LOICollectionA/data/sync/internal/SyncFrame.h"
 #include "LOICollectionA/data/sync/internal/SyncLink.h"
+#include "LOICollectionA/data/sync/internal/SyncTransport.h"
 
 namespace LOICollection::data::sync::service_detail {
     namespace {
@@ -63,34 +63,8 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     ll::Expected<void> SyncLink::start() {
-        asio::error_code ec;
-        auto address = asio::ip::make_address(this->mCore.config.bindAddress, ec);
-        if (ec)
-            return ll::makeStringError("invalid database sync bind address: " + this->mCore.config.bindAddress);
-
-        this->mAcceptor = makeOwned<asio::ip::tcp::acceptor>(*this->mCore.io);
-        auto protocol = address.is_v6() ? asio::ip::tcp::v6() : asio::ip::tcp::v4();
-        this->mAcceptor->open(protocol, ec);
-        if (!ec)
-            ec = this->mAcceptor->set_option(asio::socket_base::reuse_address(true), ec);
-        if (!ec)
-            this->mAcceptor->bind(asio::ip::tcp::endpoint(address, this->mCore.config.port), ec);
-        if (!ec)
-            ec = this->mAcceptor->listen(asio::socket_base::max_listen_connections, ec);
-        if (ec)
-            return ll::makeStringError("database sync listen failed: " + ec.message());
-
-        this->mCore.workers = makeOwned<asio::thread_pool>(
-            static_cast<std::size_t>(this->mCore.config.transport.workerThreads)
-        );
-        this->mCore.work = makeOwned<asio::executor_work_guard<asio::io_context::executor_type>>(
-            asio::make_work_guard(*this->mCore.io)
-        );
-        auto threadCount = std::max(1, this->mCore.config.transport.ioThreads);
-        for (int i = 0; i < threadCount; ++i)
-            this->mCore.ioThreads.emplace_back([this]() -> void { this->mCore.io->run(); });
-
-        this->startAccept();
+        if (!this->mCore.executor || !this->mCore.transport)
+            return ll::makeStringError("database sync transport is not available");
         this->startMaintenance();
         return {};
     }
@@ -101,18 +75,10 @@ namespace LOICollection::data::sync::service_detail {
         this->mCore.running.store(false);
         this->mCore.notify();
 
-        if (this->mCore.work)
-            this->mCore.work->reset();
-        this->mCore.io->stop();
-        for (auto& thread : this->mCore.ioThreads)
-            if (thread.joinable())
-                thread.join();
-        this->mCore.ioThreads.clear();
-        if (this->mCore.workers) {
-            this->mCore.workers->join();
-            this->mCore.workers.reset();
+        if (this->mMaintenanceTimer) {
+            this->mMaintenanceTimer->cancel();
+            this->mMaintenanceTimer.reset();
         }
-        this->mCore.work.reset();
 
         std::vector<std::shared_ptr<Connection>> conns;
         {
@@ -125,21 +91,9 @@ namespace LOICollection::data::sync::service_detail {
             this->mConnections.clear();
             this->mDialing.clear();
         }
-        for (auto& conn : conns) {
-            bool expected = true;
-            if (conn->alive.compare_exchange_strong(expected, false)) {
-                asio::error_code ec;
-                conn->socket.close(ec);
-            }
-        }
-        if (this->mAcceptor) {
-            asio::error_code ec;
-            this->mAcceptor->close(ec);
-            this->mAcceptor.reset();
-        }
-        this->mMaintenanceTimer.reset();
+        for (auto& conn : conns)
+            conn->close();
 
-        this->mCore.io = makeShared<asio::io_context>();
         this->mCore.floodSeen.clear();
         this->mCore.nextMessageId.store(0);
     }
@@ -179,42 +133,34 @@ namespace LOICollection::data::sync::service_detail {
         return priorityOf(type) == FramePriority::Control;
     }
 
-    void SyncLink::startAccept() {
-        if (!this->mCore.running.load() || this->mCore.stopping.load() || !this->mAcceptor)
+    void SyncLink::accept(std::shared_ptr<ISyncSocket> socket, std::string const& remoteIp) {
+        if (!socket)
             return;
-        this->mAcceptor->async_accept(
-            [this](asio::error_code ec, asio::ip::tcp::socket socket) -> void {
-                this->handleAccept(ec, std::move(socket));
-            }
-        );
+        if (!this->mCore.executor || this->mCore.stopping.load() || !this->mCore.running.load()) {
+            socket->close();
+            return;
+        }
+        this->mCore.executor->postIo([this, socket = std::move(socket), remoteIp]() -> void {
+            this->handleAccept(socket, remoteIp);
+        });
     }
 
-    void SyncLink::handleAccept(asio::error_code ec, asio::ip::tcp::socket socket) {
-        if (ec) {
-            if (!this->mCore.stopping.load() && this->mCore.running.load()) {
-                auto timer = makeShared<asio::steady_timer>(*this->mCore.io);
-                timer->expires_after(std::chrono::milliseconds(100));
-                timer->async_wait([this, timer](asio::error_code) -> void {
-                    this->startAccept();
-                });
-            }
+    void SyncLink::handleAccept(std::shared_ptr<ISyncSocket> socket, std::string const& remoteIp) {
+        if (!this->mCore.running.load() || this->mCore.stopping.load()) {
+            if (socket)
+                socket->close();
             return;
         }
-        asio::error_code ignored;
-        socket.non_blocking(true, ignored);
-        auto remoteIp = socketRemoteAddress(socket);
         if (!this->checkIngressRateLimit(remoteIp) || !this->tryBeginHandshake(remoteIp)) {
             this->mCore.runtime.recordRateLimited();
-            asio::error_code closeEc;
-            socket.close(closeEc);
-            this->startAccept();
+            if (socket)
+                socket->close();
             return;
         }
-        auto conn = makeShared<Connection>(this->mCore.io, std::move(socket));
+        auto conn = makeShared<Connection>(socket);
         this->mCore.postWorker([this, conn, remoteIp]() -> void {
             this->handshakeResponder(conn, remoteIp);
         });
-        this->startAccept();
     }
 
     bool SyncLink::tryBeginHandshake(std::string const& ip) {
@@ -244,7 +190,7 @@ namespace LOICollection::data::sync::service_detail {
         NodeId remote = 0;
         bool ok = false;
         try {
-            ok = this->responderHandshake(conn->socket, remote, conn->session);
+            ok = conn->socket && this->responderHandshake(*conn->socket, remote, conn->session);
         } catch (...) {
             ok = false;
         }
@@ -252,18 +198,18 @@ namespace LOICollection::data::sync::service_detail {
         this->endHandshake(remoteIp);
         if (!ok || this->mCore.stopping.load() || !this->mCore.running.load()) {
             this->recordAuthFailure(remoteIp);
-            asio::error_code ec;
-            conn->socket.close(ec);
+            conn->close();
             return;
         }
         this->recordAuthSuccess(remoteIp);
         conn->nodeId = remote;
-        asio::error_code ec;
-        conn->socket.non_blocking(true, ec);
-        asio::post(*this->mCore.io, [this, conn]() -> void {
+        if (!this->mCore.executor) {
+            conn->close();
+            return;
+        }
+        this->mCore.executor->postIo([this, conn]() -> void {
             if (this->mCore.stopping.load() || !this->mCore.running.load()) {
-                asio::error_code closeEc;
-                conn->socket.close(closeEc);
+                conn->close();
                 return;
             }
             this->attachConnection(conn);
@@ -271,13 +217,10 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncLink::startMaintenance() {
-        if (!this->mCore.running.load() || this->mCore.stopping.load())
+        if (!this->mCore.running.load() || this->mCore.stopping.load() || !this->mCore.executor)
             return;
-        if (!this->mMaintenanceTimer)
-            this->mMaintenanceTimer = makeShared<asio::steady_timer>(*this->mCore.io);
-        this->mMaintenanceTimer->expires_after(std::chrono::milliseconds(10));
-        this->mMaintenanceTimer->async_wait([this](asio::error_code ec) -> void {
-            if (ec || this->mCore.stopping.load() || !this->mCore.running.load())
+        this->mMaintenanceTimer = this->mCore.executor->schedule(10, [this]() -> void {
+            if (this->mCore.stopping.load() || !this->mCore.running.load())
                 return;
             this->maintenance();
         });
@@ -359,125 +302,67 @@ namespace LOICollection::data::sync::service_detail {
             this->mDialing.insert(target);
         }
         auto node = this->mCore.config.findNode(target);
-        if (!node) {
+        if (!node || !this->mCore.transport || !this->mCore.executor
+            || this->mCore.stopping.load() || !this->mCore.running.load()) {
             std::lock_guard lock(this->mConnMutex);
             this->mDialing.erase(target);
             return;
         }
-        auto socket = makeShared<asio::ip::tcp::socket>(*this->mCore.io);
-        auto timer = makeShared<asio::steady_timer>(*this->mCore.io);
-        asio::error_code ec;
-        [[maybe_unused]] auto address = asio::ip::make_address(node->address, ec);
-        if (!ec) {
-            this->beginConnect(target, socket, timer);
-            return;
-        }
-        auto resolver = makeShared<asio::ip::tcp::resolver>(*this->mCore.io);
-        auto addressText = node->address;
-        auto portText = std::to_string(node->port);
-        resolver->async_resolve(
-            addressText, portText,
-            [this, target, socket, timer, resolver, addressText, portText](
-                asio::error_code resolveEc, asio::ip::tcp::resolver::results_type results
-            ) -> void {
-                (void)resolver;
-                (void)addressText;
-                (void)portText;
-                if (resolveEc || results.empty() || this->mCore.stopping.load()) {
-                    std::lock_guard lock(this->mConnMutex);
-                    this->mDialing.erase(target);
+        this->mCore.transport->dial(
+            node->address, node->port,
+            [this, target](std::shared_ptr<ISyncSocket> socket, std::string const& error) -> void {
+                if (!this->mCore.executor)
                     return;
-                }
-                asio::error_code openEc;
-                auto endpoint = results.begin()->endpoint();
-                socket->open(endpoint.protocol(), openEc);
-                if (openEc) {
-                    std::lock_guard lock(this->mConnMutex);
-                    this->mDialing.erase(target);
-                    return;
-                }
-                this->beginConnect(target, socket, timer);
+                this->mCore.executor->postIo(
+                    [this, target, socket = std::move(socket), error]() -> void {
+                        if (!socket || !error.empty() || this->mCore.stopping.load()
+                            || !this->mCore.running.load()) {
+                            if (socket)
+                                socket->close();
+                            std::lock_guard lock(this->mConnMutex);
+                            this->mDialing.erase(target);
+                            return;
+                        }
+                        auto conn = makeShared<Connection>(socket);
+                        conn->nodeId = target;
+                        conn->initiator = true;
+                        this->mCore.postWorker([this, conn]() -> void {
+                            this->handshakeInitiator(conn);
+                        });
+                    }
+                );
             }
         );
     }
 
-    void SyncLink::beginConnect(
-        NodeId target, std::shared_ptr<asio::ip::tcp::socket> socket,
-        std::shared_ptr<asio::steady_timer> timer
-    ) {
-        auto node = this->mCore.config.findNode(target);
-        if (!node) {
-            std::lock_guard lock(this->mConnMutex);
-            this->mDialing.erase(target);
-            return;
-        }
-        auto endpoint = asio::ip::tcp::endpoint(asio::ip::make_address(node->address), node->port);
-        asio::error_code openEc;
-        if (!socket->is_open()) {
-            socket->open(endpoint.protocol(), openEc);
-            if (openEc) {
-                std::lock_guard lock(this->mConnMutex);
-                this->mDialing.erase(target);
-                return;
-            }
-        }
-        timer->expires_after(std::chrono::milliseconds(kConnectTimeoutMs));
-        timer->async_wait([socket, target](asio::error_code waitEc) -> void {
-            (void)target;
-            if (!waitEc) {
-                asio::error_code closeEc;
-                socket->close(closeEc);
-            }
-        });
-        socket->async_connect(endpoint, [this, target, socket, timer](
-            asio::error_code connectEc
-        ) -> void {
-            timer->cancel();
-            if (connectEc || this->mCore.stopping.load() || !this->mCore.running.load()) {
-                asio::error_code closeEc;
-                socket->close(closeEc);
-                std::lock_guard lock(this->mConnMutex);
-                this->mDialing.erase(target);
-                return;
-            }
-            asio::error_code ec;
-            socket->non_blocking(true, ec);
-            auto conn = makeShared<Connection>(this->mCore.io, std::move(*socket));
-            conn->nodeId = target;
-            conn->initiator = true;
-            this->mCore.postWorker([this, conn, timer]() -> void {
-                this->handshakeInitiator(conn, timer);
-            });
-        });
-    }
-
-    void SyncLink::handshakeInitiator(
-        std::shared_ptr<Connection> conn, std::shared_ptr<asio::steady_timer> timer
-    ) {
-        (void)timer;
+    void SyncLink::handshakeInitiator(std::shared_ptr<Connection> conn) {
         conn->handshaking.store(true);
         bool ok = false;
         try {
-            ok = this->initiatorHandshake(conn->socket, conn->nodeId, conn->session);
+            ok = conn->socket && this->initiatorHandshake(*conn->socket, conn->nodeId, conn->session);
         } catch (...) {
             ok = false;
         }
         conn->handshaking.store(false);
         if (!ok || this->mCore.stopping.load() || !this->mCore.running.load()) {
-            asio::error_code ec;
-            conn->socket.close(ec);
+            conn->close();
             std::lock_guard lock(this->mConnMutex);
             this->mDialing.erase(conn->nodeId);
             return;
         }
-        asio::post(*this->mCore.io, [this, conn]() -> void {
+        if (!this->mCore.executor) {
+            conn->close();
+            std::lock_guard lock(this->mConnMutex);
+            this->mDialing.erase(conn->nodeId);
+            return;
+        }
+        this->mCore.executor->postIo([this, conn]() -> void {
             {
                 std::lock_guard lock(this->mConnMutex);
                 this->mDialing.erase(conn->nodeId);
             }
             if (this->mCore.stopping.load() || !this->mCore.running.load()) {
-                asio::error_code ec;
-                conn->socket.close(ec);
+                conn->close();
                 return;
             }
             this->attachConnection(conn);
@@ -486,8 +371,7 @@ namespace LOICollection::data::sync::service_detail {
 
     void SyncLink::attachConnection(std::shared_ptr<Connection> conn) {
         if (this->mCore.stopping.load() || !this->mCore.running.load()) {
-            asio::error_code ec;
-            conn->socket.close(ec);
+            conn->close();
             return;
         }
         conn->ready.store(true);
@@ -738,80 +622,103 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncLink::startRead(std::shared_ptr<Connection> conn) {
-        asio::post(conn->strand, [this, conn]() -> void {
-            if (!conn->alive.load() || this->mCore.stopping.load())
-                return;
-            this->readHeader(conn);
+        if (!conn || !conn->alive.load() || this->mCore.stopping.load() || !this->mCore.executor)
+            return;
+        this->mCore.executor->postIo([this, conn]() -> void {
+            this->continueReadHeader(conn);
         });
     }
 
-    void SyncLink::readHeader(std::shared_ptr<Connection> conn) {
-        if (!conn->readTimer)
-            conn->readTimer = makeShared<asio::steady_timer>(*this->mCore.io);
-        conn->readTimer->expires_after(
-            std::chrono::milliseconds(this->mCore.config.transport.frameDeadlineMs)
-        );
-        conn->readTimer->async_wait(asio::bind_executor(
-            conn->strand, [this, conn](asio::error_code ec) -> void {
-                if (!ec) {
-                    conn->close();
-                    this->onConnectionClosed(conn);
-                }
-            }
-        ));
-        auto header = makeShared<std::array<char, 4>>();
-        asio::async_read(
-            conn->socket, asio::buffer(header->data(), 4), asio::bind_executor(
-                conn->strand,
-                [this, conn, header](asio::error_code ec, std::size_t) -> void {
-                    if (conn->readTimer)
-                        conn->readTimer->cancel();
-                    if (ec || !conn->alive.load()) {
-                        conn->close();
-                        this->onConnectionClosed(conn);
-                        return;
-                    }
-                    auto length = readU32(header->data());
-                    if (length == 0 || length > this->mCore.config.transport.maxFrameBytes) {
-                        conn->close();
-                        this->onConnectionClosed(conn);
-                        return;
-                    }
-                    this->readBody(conn, length);
-                }
-            )
-        );
+    void SyncLink::armReadTimer(std::shared_ptr<Connection> conn, int timeoutMs) {
+        if (!conn || !this->mCore.executor)
+            return;
+        if (conn->readTimer)
+            conn->readTimer->cancel();
+        conn->readTimer = this->mCore.executor->schedule(timeoutMs, [this, conn]() -> void {
+            if (!conn || !conn->alive.load())
+                return;
+            conn->close();
+            this->onConnectionClosed(conn);
+        });
     }
 
-    void SyncLink::readBody(std::shared_ptr<Connection> conn, std::uint32_t size) {
-        auto body = makeShared<std::string>(size, '\0');
-        conn->readTimer->expires_after(
-            std::chrono::milliseconds(this->mCore.config.transport.frameDeadlineMs)
-        );
-        conn->readTimer->async_wait(asio::bind_executor(
-            conn->strand, [this, conn](asio::error_code ec) -> void {
-                if (!ec) {
-                    conn->close();
-                    this->onConnectionClosed(conn);
-                }
+    void SyncLink::continueReadHeader(std::shared_ptr<Connection> conn) {
+        if (!conn || !conn->alive.load() || this->mCore.stopping.load() || !this->mCore.running.load())
+            return;
+        if (!this->mCore.executor || !conn->socket)
+            return;
+        if (conn->readHeaderGot == 0)
+            this->armReadTimer(conn, this->mCore.config.transport.frameDeadlineMs);
+        while (conn->readHeaderGot < 4) {
+            auto count = conn->socket->readSome(
+                conn->readHeader.data() + conn->readHeaderGot, 4 - conn->readHeaderGot
+            );
+            if (count > 0) {
+                conn->readHeaderGot += static_cast<std::size_t>(count);
+                continue;
             }
-        ));
-        asio::async_read(
-            conn->socket, asio::buffer(*body), asio::bind_executor(
-                conn->strand,
-                [this, conn, body](asio::error_code ec, std::size_t) -> void {
-                    if (conn->readTimer)
-                        conn->readTimer->cancel();
-                    if (ec || !conn->alive.load()) {
-                        conn->close();
-                        this->onConnectionClosed(conn);
-                        return;
-                    }
-                    conn->lastSeen.store(this->mCore.nowMs());
-                    this->handleFrame(conn, FrameData{ MessageType::Error, std::move(*body) });
-                }
-            )
-        );
+            if (count < 0) {
+                conn->close();
+                this->onConnectionClosed(conn);
+                return;
+            }
+            this->mCore.executor->schedule(1, [this, conn]() -> void {
+                this->continueReadHeader(conn);
+            });
+            return;
+        }
+        if (conn->readTimer) {
+            conn->readTimer->cancel();
+            conn->readTimer.reset();
+        }
+        auto length = readU32(conn->readHeader.data());
+        if (length == 0 || length > this->mCore.config.transport.maxFrameBytes) {
+            conn->close();
+            this->onConnectionClosed(conn);
+            return;
+        }
+        conn->readBodySize = length;
+        conn->readBody.assign(length, '\0');
+        conn->readBodyGot = 0;
+        this->continueReadBody(conn);
+    }
+
+    void SyncLink::continueReadBody(std::shared_ptr<Connection> conn) {
+        if (!conn || !conn->alive.load() || this->mCore.stopping.load() || !this->mCore.running.load())
+            return;
+        if (!this->mCore.executor || !conn->socket)
+            return;
+        if (conn->readBodyGot == 0)
+            this->armReadTimer(conn, this->mCore.config.transport.frameDeadlineMs);
+        while (conn->readBodyGot < conn->readBody.size()) {
+            auto count = conn->socket->readSome(
+                conn->readBody.data() + conn->readBodyGot, conn->readBody.size() - conn->readBodyGot
+            );
+            if (count > 0) {
+                conn->readBodyGot += static_cast<std::size_t>(count);
+                continue;
+            }
+            if (count < 0) {
+                conn->close();
+                this->onConnectionClosed(conn);
+                return;
+            }
+            this->mCore.executor->schedule(1, [this, conn]() -> void {
+                this->continueReadBody(conn);
+            });
+            return;
+        }
+        if (conn->readTimer) {
+            conn->readTimer->cancel();
+            conn->readTimer.reset();
+        }
+        conn->lastSeen.store(this->mCore.nowMs());
+        std::string body = std::move(conn->readBody);
+        conn->readBody.clear();
+        conn->readBodyGot = 0;
+        conn->readBodySize = 0;
+        conn->readHeaderGot = 0;
+        this->handleFrame(conn, FrameData{ MessageType::Error, std::move(body) });
     }
 
     void SyncLink::handleFrame(std::shared_ptr<Connection> conn, FrameData frame) {
@@ -981,42 +888,66 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncLink::startWrite(std::shared_ptr<Connection> conn) {
-        asio::post(conn->strand, [this, conn]() -> void {
-            if (!conn->alive.load() || this->mCore.stopping.load())
-                return;
-            std::string frame;
-            if (!conn->dequeueSealed(frame))
-                return;
-            auto buffer = makeShared<std::string>(std::move(frame));
-            if (!conn->writeTimer)
-                conn->writeTimer = makeShared<asio::steady_timer>(*this->mCore.io);
-            conn->writeTimer->expires_after(
-                std::chrono::milliseconds(this->mCore.config.transport.writeStallMs)
-            );
-            conn->writeTimer->async_wait(asio::bind_executor(
-                conn->strand, [this, conn](asio::error_code ec) -> void {
-                    if (!ec) {
-                        conn->close();
-                        this->onConnectionClosed(conn);
-                    }
-                }
-            ));
-            asio::async_write(
-                conn->socket, asio::buffer(*buffer), asio::bind_executor(
-                    conn->strand,
-                    [this, conn, buffer](asio::error_code ec, std::size_t) -> void {
-                        if (conn->writeTimer)
-                            conn->writeTimer->cancel();
-                        if (ec || !conn->alive.load()) {
-                            conn->close();
-                            this->onConnectionClosed(conn);
-                            return;
-                        }
-                        this->startWrite(conn);
-                    }
-                )
-            );
+        if (!conn || !conn->alive.load() || this->mCore.stopping.load() || !this->mCore.executor)
+            return;
+        this->mCore.executor->postIo([this, conn]() -> void {
+            this->pumpWrite(conn);
         });
+    }
+
+    void SyncLink::armWriteTimer(std::shared_ptr<Connection> conn, int timeoutMs) {
+        if (!conn || !this->mCore.executor)
+            return;
+        if (conn->writeTimer)
+            conn->writeTimer->cancel();
+        conn->writeTimer = this->mCore.executor->schedule(timeoutMs, [this, conn]() -> void {
+            if (!conn || !conn->alive.load())
+                return;
+            conn->close();
+            this->onConnectionClosed(conn);
+        });
+    }
+
+    void SyncLink::pumpWrite(std::shared_ptr<Connection> conn) {
+        if (!conn || !conn->alive.load() || this->mCore.stopping.load() || !this->mCore.running.load())
+            return;
+        if (!this->mCore.executor || !conn->socket)
+            return;
+        for (;;) {
+            if (conn->writeBuffer.empty()) {
+                std::string frame;
+                if (!conn->dequeueSealed(frame))
+                    return;
+                conn->writeBuffer = std::move(frame);
+                conn->writeOffset = 0;
+                this->armWriteTimer(conn, this->mCore.config.transport.writeStallMs);
+            }
+            auto count = conn->socket->writeSome(
+                conn->writeBuffer.data() + conn->writeOffset,
+                conn->writeBuffer.size() - conn->writeOffset
+            );
+            if (count > 0) {
+                conn->writeOffset += static_cast<std::size_t>(count);
+                if (conn->writeOffset < conn->writeBuffer.size())
+                    continue;
+                if (conn->writeTimer) {
+                    conn->writeTimer->cancel();
+                    conn->writeTimer.reset();
+                }
+                conn->writeBuffer.clear();
+                conn->writeOffset = 0;
+                continue;
+            }
+            if (count < 0) {
+                conn->close();
+                this->onConnectionClosed(conn);
+                return;
+            }
+            this->mCore.executor->schedule(1, [this, conn]() -> void {
+                this->pumpWrite(conn);
+            });
+            return;
+        }
     }
 
     void SyncLink::checkIdle(std::int64_t now) {
@@ -1028,25 +959,19 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    bool SyncLink::transientError(asio::error_code const& ec) const noexcept {
-        return ec == asio::error::would_block || ec == asio::error::try_again
-            || ec == asio::error::in_progress;
-    }
-
     bool SyncLink::readExactUntil(
-        asio::ip::tcp::socket& socket, char* data, std::size_t size, std::int64_t deadline
+        ISyncSocket& socket, char* data, std::size_t size, std::int64_t deadline
     ) {
         std::size_t got = 0;
         while (got < size) {
             if (this->mCore.nowMs() >= deadline || this->mCore.stopping.load() || !this->mCore.running.load())
                 return false;
-            asio::error_code ec;
-            auto count = socket.read_some(asio::buffer(data + got, size - got), ec);
-            if (!ec) {
-                got += count;
+            auto count = socket.readSome(data + got, size - got);
+            if (count > 0) {
+                got += static_cast<std::size_t>(count);
                 continue;
             }
-            if (!this->transientError(ec))
+            if (count < 0)
                 return false;
             this->mCore.waitDelay(1);
         }
@@ -1054,7 +979,7 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     bool SyncLink::readFrameImpl(
-        asio::ip::tcp::socket& socket, std::int64_t deadline, int stallMs, bool refresh,
+        ISyncSocket& socket, std::int64_t deadline, int stallMs, bool refresh,
         std::size_t maxBytes, std::string& out
     ) {
         char header[4];
@@ -1086,45 +1011,44 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     bool SyncLink::readFrameDeadline(
-        asio::ip::tcp::socket& socket, std::int64_t deadline,
+        ISyncSocket& socket, std::int64_t deadline,
         std::size_t maxBytes, std::string& out
     ) {
         return this->readFrameImpl(socket, deadline, 0, false, maxBytes, out);
     }
 
-    bool SyncLink::writeAll(asio::ip::tcp::socket& socket, std::string_view data) {
+    bool SyncLink::writeAll(ISyncSocket& socket, std::string_view data) {
         std::size_t sent = 0;
         auto deadline = this->mCore.nowMs() + kWriteStallMs;
         while (sent < data.size()) {
             if (this->mCore.nowMs() >= deadline)
                 return false;
-            asio::error_code ec;
-            auto count = socket.write_some(asio::buffer(data.data() + sent, data.size() - sent), ec);
-            if (!ec) {
-                sent += count;
+            auto count = socket.writeSome(data.data() + sent, data.size() - sent);
+            if (count > 0) {
+                sent += static_cast<std::size_t>(count);
                 deadline = this->mCore.nowMs() + kWriteStallMs;
                 continue;
             }
-            if (!this->transientError(ec))
+            if (count < 0)
                 return false;
             this->mCore.waitDelay(1);
         }
         return true;
     }
 
-    bool SyncLink::writeFrame(asio::ip::tcp::socket& socket, std::string_view body) {
+    bool SyncLink::writeFrame(ISyncSocket& socket, std::string_view body) {
         std::string header;
         header.reserve(4);
         putU32(header, static_cast<std::uint32_t>(body.size()));
         return this->writeAll(socket, header) && this->writeAll(socket, body);
     }
 
-    bool SyncLink::sendPlain(asio::ip::tcp::socket& socket, MessageType type, std::string_view payload) {
+    bool SyncLink::sendPlain(ISyncSocket& socket, MessageType type, std::string_view payload) {
         return this->writeFrame(socket, encodePlainBody(type, payload));
     }
 
     bool SyncLink::readPlainDeadline(
-        asio::ip::tcp::socket& socket, std::int64_t deadline,
+        ISyncSocket& socket, std::int64_t deadline,
         std::size_t maxBytes, FrameData& out
     ) {
         std::string body;
@@ -1268,7 +1192,7 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     bool SyncLink::responderHandshake(
-        asio::ip::tcp::socket& socket, NodeId& remoteNode, SecureSession& session
+        ISyncSocket& socket, NodeId& remoteNode, SecureSession& session
     ) {
         auto deadline = this->mCore.nowMs() + this->handshakeTimeoutBudgetMs();
         FrameData helloFrame;
@@ -1374,7 +1298,7 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     bool SyncLink::initiatorHandshake(
-        asio::ip::tcp::socket& socket, NodeId expectedNode, SecureSession& session
+        ISyncSocket& socket, NodeId expectedNode, SecureSession& session
     ) {
         auto deadline = this->mCore.nowMs() + this->handshakeTimeoutBudgetMs();
         HandshakeHello localHello;

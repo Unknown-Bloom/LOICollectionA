@@ -14,8 +14,10 @@
 #include "LOICollectionA/data/sync/internal/SyncControl.h"
 #include "LOICollectionA/data/sync/internal/SyncCore.h"
 #include "LOICollectionA/data/sync/internal/SyncData.h"
+#include "LOICollectionA/data/sync/internal/SyncExecutor.h"
 #include "LOICollectionA/data/sync/internal/SyncFrame.h"
 #include "LOICollectionA/data/sync/internal/SyncLink.h"
+#include "LOICollectionA/data/sync/internal/SyncTransport.h"
 
 namespace LOICollection::data::sync {
     using namespace service_detail;
@@ -73,13 +75,58 @@ namespace LOICollection::data::sync {
         );
 
         this->mImpl->mControl.reset();
+        auto const& deps = this->mImpl->mCore.runtime.deps();
+        if (!deps.executorFactory || !deps.transportFactory) {
+            this->mImpl->mCore.running.store(false);
+            this->mImpl->mCore.stopping.store(true);
+            return ll::makeStringError("database sync executor or transport factory is missing");
+        }
+
+        auto executor = deps.executorFactory->create();
+        auto transport = deps.transportFactory->create();
+        if (!executor || !transport) {
+            this->mImpl->mCore.running.store(false);
+            this->mImpl->mCore.stopping.store(true);
+            return ll::makeStringError("database sync executor or transport creation failed");
+        }
+        auto executorStarted = executor->start();
+        if (!executorStarted.has_value()) {
+            this->mImpl->mCore.running.store(false);
+            this->mImpl->mCore.stopping.store(true);
+            return ll::forwardError(executorStarted.error());
+        }
+
+        this->mImpl->mCore.executor = executor;
+        this->mImpl->mCore.transport = transport;
         this->mImpl->mCore.stopping.store(false);
         this->mImpl->mCore.running.store(true);
+
+        auto transportStarted = transport->start(
+            this->mImpl->mCore.config.bindAddress,
+            this->mImpl->mCore.config.port,
+            [this](std::shared_ptr<ISyncSocket> socket, std::string const& remoteIp) -> void {
+                this->mImpl->mLink.accept(std::move(socket), remoteIp);
+            }
+        );
+        if (!transportStarted.has_value()) {
+            this->mImpl->mCore.running.store(false);
+            this->mImpl->mCore.stopping.store(true);
+            transport->stop();
+            executor->stop();
+            this->mImpl->mCore.transport.reset();
+            this->mImpl->mCore.executor.reset();
+            return ll::forwardError(transportStarted.error());
+        }
 
         auto started = this->mImpl->mLink.start();
         if (!started.has_value()) {
             this->mImpl->mCore.running.store(false);
             this->mImpl->mCore.stopping.store(true);
+            this->mImpl->mLink.stop();
+            transport->stop();
+            executor->stop();
+            this->mImpl->mCore.transport.reset();
+            this->mImpl->mCore.executor.reset();
             return ll::forwardError(started.error());
         }
 
@@ -116,6 +163,14 @@ namespace LOICollection::data::sync {
             return;
 
         this->mImpl->mLink.stop();
+        if (this->mImpl->mCore.transport) {
+            this->mImpl->mCore.transport->stop();
+            this->mImpl->mCore.transport.reset();
+        }
+        if (this->mImpl->mCore.executor) {
+            this->mImpl->mCore.executor->stop();
+            this->mImpl->mCore.executor.reset();
+        }
         this->mImpl->mCore.runtime.logInfo("DatabaseSync stopped");
     }
 

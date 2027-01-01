@@ -11,12 +11,13 @@
 #include <unordered_set>
 #include <vector>
 
-#include <asio.hpp>
 #include <ll/api/Expected.h>
 
 #include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sync/internal/SyncCore.h"
+#include "LOICollectionA/data/sync/internal/SyncExecutor.h"
 #include "LOICollectionA/data/sync/internal/SyncFrame.h"
+#include "LOICollectionA/data/sync/internal/SyncTransport.h"
 
 namespace LOICollection::data::sync::service_detail {
     class SyncControl;
@@ -30,6 +31,7 @@ namespace LOICollection::data::sync::service_detail {
 
         ll::Expected<void> start();
         void stop();
+        void accept(std::shared_ptr<ISyncSocket> socket, std::string const& remoteIp);
 
         std::vector<std::shared_ptr<Connection>> connectionSnapshot();
         std::shared_ptr<Connection> connectionFor(NodeId node);
@@ -59,23 +61,22 @@ namespace LOICollection::data::sync::service_detail {
             std::int64_t banUntil = 0;
         };
 
-        bool transientError(asio::error_code const& ec) const noexcept;
         bool readExactUntil(
-            asio::ip::tcp::socket& socket, char* data, std::size_t size, std::int64_t deadline
+            ISyncSocket& socket, char* data, std::size_t size, std::int64_t deadline
         );
         bool readFrameImpl(
-            asio::ip::tcp::socket& socket, std::int64_t deadline, int stallMs, bool refresh,
+            ISyncSocket& socket, std::int64_t deadline, int stallMs, bool refresh,
             std::size_t maxBytes, std::string& out
         );
         bool readFrameDeadline(
-            asio::ip::tcp::socket& socket, std::int64_t deadline,
+            ISyncSocket& socket, std::int64_t deadline,
             std::size_t maxBytes, std::string& out
         );
-        bool writeAll(asio::ip::tcp::socket& socket, std::string_view data);
-        bool writeFrame(asio::ip::tcp::socket& socket, std::string_view body);
-        bool sendPlain(asio::ip::tcp::socket& socket, MessageType type, std::string_view payload);
+        bool writeAll(ISyncSocket& socket, std::string_view data);
+        bool writeFrame(ISyncSocket& socket, std::string_view body);
+        bool sendPlain(ISyncSocket& socket, MessageType type, std::string_view payload);
         bool readPlainDeadline(
-            asio::ip::tcp::socket& socket, std::int64_t deadline,
+            ISyncSocket& socket, std::int64_t deadline,
             std::size_t maxBytes, FrameData& out
         );
         int handshakeTimeoutBudgetMs() const noexcept;
@@ -87,25 +88,18 @@ namespace LOICollection::data::sync::service_detail {
         void recordAuthFailure(std::string const& ip);
         void recordAuthSuccess(std::string const& ip);
         bool responderHandshake(
-            asio::ip::tcp::socket& socket, NodeId& remoteNode, SecureSession& session
+            ISyncSocket& socket, NodeId& remoteNode, SecureSession& session
         );
         bool initiatorHandshake(
-            asio::ip::tcp::socket& socket, NodeId expectedNode, SecureSession& session
+            ISyncSocket& socket, NodeId expectedNode, SecureSession& session
         );
 
-        void startAccept();
-        void handleAccept(asio::error_code ec, asio::ip::tcp::socket socket);
+        void handleAccept(std::shared_ptr<ISyncSocket> socket, std::string const& remoteIp);
         void startMaintenance();
         void maintenance();
         void pruneBackupConnections();
         void dialNode(NodeId target);
-        void beginConnect(
-            NodeId target, std::shared_ptr<asio::ip::tcp::socket> socket,
-            std::shared_ptr<asio::steady_timer> timer
-        );
-        void handshakeInitiator(
-            std::shared_ptr<Connection> conn, std::shared_ptr<asio::steady_timer> timer
-        );
+        void handshakeInitiator(std::shared_ptr<Connection> conn);
         void handshakeResponder(std::shared_ptr<Connection> conn, std::string remoteIp);
         bool tryBeginHandshake(std::string const& ip);
         void endHandshake(std::string const& ip);
@@ -113,8 +107,9 @@ namespace LOICollection::data::sync::service_detail {
         void onConnectionReady(std::shared_ptr<Connection> const& conn);
         void onConnectionClosed(std::shared_ptr<Connection> const& conn);
         void startRead(std::shared_ptr<Connection> conn);
-        void readHeader(std::shared_ptr<Connection> conn);
-        void readBody(std::shared_ptr<Connection> conn, std::uint32_t size);
+        void continueReadHeader(std::shared_ptr<Connection> conn);
+        void continueReadBody(std::shared_ptr<Connection> conn);
+        void armReadTimer(std::shared_ptr<Connection> conn, int timeoutMs);
         void handleFrame(std::shared_ptr<Connection> conn, FrameData frame);
         void dispatchMessage(
             std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage const& message
@@ -127,19 +122,21 @@ namespace LOICollection::data::sync::service_detail {
         );
         void sendEncoded(std::shared_ptr<Connection> const& conn, MessageType type, std::string_view payload);
         void startWrite(std::shared_ptr<Connection> conn);
+        void pumpWrite(std::shared_ptr<Connection> conn);
+        void armWriteTimer(std::shared_ptr<Connection> conn, int timeoutMs);
         bool isControlMessage(MessageType type) const noexcept;
         std::vector<std::shared_ptr<Connection>> neighborsExcept(NodeId node);
 
         SyncCore& mCore;
         observer<SyncControl> mControl{};
         observer<SyncData> mData{};
-        std::unique_ptr<asio::ip::tcp::acceptor> mAcceptor;
-        std::shared_ptr<asio::steady_timer> mMaintenanceTimer;
 
         std::mutex mConnMutex;
         std::unordered_map<NodeId, std::shared_ptr<Connection>> mConnections;
         std::unordered_set<NodeId> mDialing;
         std::int64_t mParentMissingSince = 0;
+
+        std::shared_ptr<ITimer> mMaintenanceTimer;
 
         std::mutex mHandshakeMutex;
         int mActiveHandshakes = 0;

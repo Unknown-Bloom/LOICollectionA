@@ -25,6 +25,8 @@
 #include "LOICollectionA/data/sync/SyncRuntime.h"
 #include "LOICollectionA/data/sync/SyncService.h"
 #include "LOICollectionA/data/sync/SyncSource.h"
+#include "LOICollectionA/data/sync/internal/SyncAsioExecutor.h"
+#include "LOICollectionA/data/sync/internal/SyncAsioTransport.h"
 
 namespace LOICollection::data::sync {
     namespace detail {
@@ -56,6 +58,8 @@ namespace LOICollection::data::sync {
         SyncNodeDeps deps;
         deps.clock = makeShared<RealSyncClock>();
         deps.random = makeShared<RealSyncRandom>();
+        deps.executorFactory = makeShared<service_detail::AsioExecutorFactory>();
+        deps.transportFactory = makeShared<service_detail::AsioTransportFactory>();
         deps.logSink = makeShared<RealSyncLogSink>();
         return deps;
     }

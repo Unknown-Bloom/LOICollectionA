@@ -20,6 +20,8 @@
 #include "LOICollectionA/data/sync/SyncSource.h"
 #include "LOICollectionA/data/sync/internal/SyncControl.h"
 #include "LOICollectionA/data/sync/internal/SyncData.h"
+
+#include "LOICollectionA/data/sync/SyncClock.h"
 #include "LOICollectionA/data/sync/internal/SyncFrame.h"
 #include "LOICollectionA/data/sync/internal/SyncLink.h"
 
@@ -766,7 +768,7 @@ namespace LOICollection::data::sync::service_detail {
     void SyncData::tick(std::int64_t now) {
         if (!this->mCore.running.load() || this->mCore.stopping.load())
             return;
-        if (!this->mCore.workers)
+        if (!this->mCore.executor)
             return;
         if (this->mTickBusy.exchange(true))
             return;

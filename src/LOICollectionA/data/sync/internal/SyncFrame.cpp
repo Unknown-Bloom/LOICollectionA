@@ -1,23 +1,16 @@
 #include <algorithm>
-#include <chrono>
 #include <string>
 #include <utility>
 
 #include "LOICollectionA/data/sync/internal/SyncFrame.h"
 
 #include "LOICollectionA/data/sync/SyncCrypto.h"
+#include "LOICollectionA/data/sync/internal/SyncExecutor.h"
+#include "LOICollectionA/data/sync/internal/SyncTransport.h"
 
 namespace LOICollection::data::sync::service_detail {
     std::string arrayBytes(std::uint8_t const* data, std::size_t size) {
         return std::string(reinterpret_cast<char const*>(data), size);
-    }
-
-    std::string socketRemoteAddress(asio::ip::tcp::socket const& socket) {
-        asio::error_code ec;
-        auto endpoint = socket.remote_endpoint(ec);
-        if (ec)
-            return {};
-        return endpoint.address().to_string();
     }
 
     void putU32(std::string& out, std::uint32_t value) {
@@ -46,11 +39,7 @@ namespace LOICollection::data::sync::service_detail {
         return bytes;
     }
 
-    Connection::Connection(std::shared_ptr<asio::io_context> context)
-        : strand(asio::make_strand(*context)), socket(*context) {}
-
-    Connection::Connection(std::shared_ptr<asio::io_context> context, asio::ip::tcp::socket socket)
-        : strand(asio::make_strand(*context)), socket(std::move(socket)) {}
+    Connection::Connection(std::shared_ptr<ISyncSocket> socket) : socket(std::move(socket)) {}
 
     bool Connection::openFrom(std::string_view body, FrameData& out) {
         std::lock_guard lock(this->recvMutex);
@@ -163,16 +152,12 @@ namespace LOICollection::data::sync::service_detail {
             this->snapshotBytes = 0;
             this->writing = false;
         }
-        auto self = this->shared_from_this();
-        asio::post(this->strand, [self]() -> void {
-            asio::error_code ec;
-            if (self->readTimer)
-                self->readTimer->cancel();
-            if (self->writeTimer)
-                self->writeTimer->cancel();
-            self->socket.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
-            self->socket.close(ec);
-        });
+        if (this->readTimer)
+            this->readTimer->cancel();
+        if (this->writeTimer)
+            this->writeTimer->cancel();
+        if (this->socket)
+            this->socket->close();
         return true;
     }
 }

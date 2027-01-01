@@ -8,19 +8,18 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-
-#include <asio.hpp>
 
 #include "LOICollectionA/data/sync/SyncProtocol.h"
 #include "LOICollectionA/data/sync/internal/SyncCore.h"
 
 namespace LOICollection::data::sync::service_detail {
+    class ISyncSocket;
+    class ITimer;
+
     std::string arrayBytes(std::uint8_t const* data, std::size_t size);
-    std::string socketRemoteAddress(asio::ip::tcp::socket const& socket);
     void putU32(std::string& out, std::uint32_t value);
     std::uint32_t readU32(char const* data);
     bool sameHandshakePeer(HandshakePeer const& a, HandshakePeer const& b);
@@ -41,7 +40,7 @@ namespace LOICollection::data::sync::service_detail {
         SyncMessage message;
     };
 
-    struct Connection : public std::enable_shared_from_this<Connection> {
+    struct Connection {
         struct SnapshotSession {
             std::uint64_t token = 0;
             OriginId origin = 0;
@@ -50,15 +49,11 @@ namespace LOICollection::data::sync::service_detail {
             std::int64_t updatedAt = 0;
         };
 
-        using Strand = asio::strand<asio::io_context::executor_type>;
+        explicit Connection(std::shared_ptr<ISyncSocket> socket);
 
-        explicit Connection(std::shared_ptr<asio::io_context> context);
-        Connection(std::shared_ptr<asio::io_context> context, asio::ip::tcp::socket socket);
-
-        Strand strand;
+        std::shared_ptr<ISyncSocket> socket;
         NodeId nodeId = 0;
         bool initiator = false;
-        asio::ip::tcp::socket socket;
         SecureSession session;
 
         std::atomic<bool> alive{ true };
@@ -96,8 +91,16 @@ namespace LOICollection::data::sync::service_detail {
         std::unordered_set<std::string> blockedDatasets;
         std::unordered_map<std::string, SnapshotSession> snapshots;
 
-        std::shared_ptr<asio::steady_timer> readTimer;
-        std::shared_ptr<asio::steady_timer> writeTimer;
+        std::array<char, 4> readHeader{};
+        std::size_t readHeaderGot = 0;
+        std::uint32_t readBodySize = 0;
+        std::string readBody;
+        std::size_t readBodyGot = 0;
+
+        std::shared_ptr<ITimer> readTimer;
+        std::shared_ptr<ITimer> writeTimer;
+        std::string writeBuffer;
+        std::size_t writeOffset = 0;
 
         enum class QueueResult {
             Ok,

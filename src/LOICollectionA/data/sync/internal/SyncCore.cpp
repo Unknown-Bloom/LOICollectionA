@@ -13,8 +13,7 @@
 
 namespace LOICollection::data::sync::service_detail {
     SyncCore::SyncCore(SyncConfig const& cfg, SyncRuntime& rt)
-        : config(cfg), runtime(rt), io(makeShared<asio::io_context>()),
-          floodSeen(cfg.spine.floodDedupEntries) {
+        : config(cfg), runtime(rt), floodSeen(cfg.spine.floodDedupEntries) {
         std::vector<NodeId> ids;
         ids.reserve(cfg.nodes.size());
         for (auto const& node : cfg.nodes)
