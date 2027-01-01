@@ -312,8 +312,14 @@ namespace LOICollection::data::sync {
             std::size_t maxBytes, std::string& out
         ) {
             char header[4];
-            if (!this->readExactUntil(socket, header, 4, deadline))
+            if (refresh) {
+                if (!this->readExactUntil(socket, header, 1, deadline))
+                    return false;
+                if (!this->readExactUntil(socket, header + 1, 3, steadyMs() + stallMs))
+                    return false;
+            } else if (!this->readExactUntil(socket, header, 4, deadline)) {
                 return false;
+            }
             std::uint32_t length = readU32(header);
             if (length == 0 || length > maxBytes)
                 return false;
@@ -346,7 +352,7 @@ namespace LOICollection::data::sync {
 
         bool readFrameStall(asio::ip::tcp::socket& socket, std::string& out) {
             return this->readFrameImpl(
-                socket, steadyMs() + kFrameStallMs, kFrameStallMs, true,
+                socket, steadyMs() + kIdleTimeoutMs, kFrameStallMs, true,
                 this->config.transport.maxFrameBytes, out
             );
         }
@@ -645,8 +651,8 @@ namespace LOICollection::data::sync {
 
             HandshakeProof localProof;
             localProof.peer = localPeer;
-            localProof.pskProof = handshakePskProof(master, false);
-            auto sigPayloadR = handshakeSignPayload(master, false, remoteHello.peer, localPeer);
+            localProof.pskProof = handshakeAuthProof(remoteHello.peer, localPeer);
+            auto sigPayloadR = handshakeResponderSignPayload(remoteHello.peer, localPeer);
             localProof.signature = SyncCrypto::sign(sigPayloadR, this->identity.secretKey);
 
             auto encodedProof = encodeHandshakeProof(localProof);
@@ -673,13 +679,13 @@ namespace LOICollection::data::sync {
                 return false;
             }
 
-            auto expectedPskI = handshakePskProof(master, true);
+            auto expectedPskI = handshakePskProof(master);
             bool pskOk = SyncCrypto::constantTimeEquals(
                 arrayBytes(expectedPskI.data(), 32), arrayBytes(remoteProof.pskProof.data(), 32)
             );
             bool sigOk = false;
             if (pskOk) {
-                auto sigPayloadI = handshakeSignPayload(master, true, remoteHello.peer, localPeer);
+                auto sigPayloadI = handshakeInitiatorSignPayload(master, remoteHello.peer, localPeer);
                 sigOk = SyncCrypto::verify(remoteProof.signature, sigPayloadI, remoteProof.peer.identityKey);
             }
             if (!pskOk || !sigOk
@@ -715,7 +721,7 @@ namespace LOICollection::data::sync {
             auto deadline = std::chrono::steady_clock::now()
                 + std::chrono::milliseconds(this->handshakeTimeoutBudgetMs());
             HandshakeHello localHello;
-            localHello.version = 2;
+            localHello.version = 3;
             localHello.peer.nodeId = this->config.nodeId;
             localHello.peer.timestampMs = HlcClock::nowMilliseconds();
             localHello.peer.nonce = randomNonce();
@@ -754,16 +760,16 @@ namespace LOICollection::data::sync {
             auto master = deriveHandshakeMaster(*dh, this->pskKey, localHello.peer, remoteProof.peer);
             SyncCrypto::wipe(dh->data(), dh->size());
 
-            auto expectedPskR = handshakePskProof(master, false);
-            bool pskOk = SyncCrypto::constantTimeEquals(
-                arrayBytes(expectedPskR.data(), 32), arrayBytes(remoteProof.pskProof.data(), 32)
+            auto expectedAuthProof = handshakeAuthProof(localHello.peer, remoteProof.peer);
+            bool authOk = SyncCrypto::constantTimeEquals(
+                arrayBytes(expectedAuthProof.data(), 32), arrayBytes(remoteProof.pskProof.data(), 32)
             );
             bool sigOk = false;
-            if (pskOk) {
-                auto sigPayloadR = handshakeSignPayload(master, false, localHello.peer, remoteProof.peer);
+            if (authOk) {
+                auto sigPayloadR = handshakeResponderSignPayload(localHello.peer, remoteProof.peer);
                 sigOk = SyncCrypto::verify(remoteProof.signature, sigPayloadR, remoteProof.peer.identityKey);
             }
-            if (!pskOk || !sigOk
+            if (!authOk || !sigOk
                 || !this->checkPeerIdentityAllowed(expectedNode, remoteProof.peer.identityKey)) {
                 SyncCrypto::wipe(master.data(), master.size());
                 return false;
@@ -771,8 +777,8 @@ namespace LOICollection::data::sync {
 
             HandshakeProof localProof;
             localProof.peer = localHello.peer;
-            localProof.pskProof = handshakePskProof(master, true);
-            auto sigPayloadI = handshakeSignPayload(master, true, localHello.peer, remoteProof.peer);
+            localProof.pskProof = handshakePskProof(master);
+            auto sigPayloadI = handshakeInitiatorSignPayload(master, localHello.peer, remoteProof.peer);
             localProof.signature = SyncCrypto::sign(sigPayloadI, this->identity.secretKey);
             auto encodedProof = encodeHandshakeProof(localProof);
             if (!encodedProof.has_value() || !this->sendPlain(socket, MessageType::Ready, *encodedProof)) {

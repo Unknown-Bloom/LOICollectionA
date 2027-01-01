@@ -133,26 +133,39 @@ TEST(SyncSecurityV2Test, HandshakeKeyExchangeBindsPskAndSignatures) {
     EXPECT_EQ(masterI, masterR);
     EXPECT_NE(masterI, masterBadPsk);
 
-    auto pskI = handshakePskProof(masterI, true);
-    auto pskIExpected = handshakePskProof(masterR, true);
-    auto pskBad = handshakePskProof(masterBadPsk, true);
+    auto pskI = handshakePskProof(masterI);
+    auto pskIExpected = handshakePskProof(masterR);
+    auto pskBad = handshakePskProof(masterBadPsk);
     EXPECT_EQ(pskI, pskIExpected);
     EXPECT_NE(pskI, pskBad);
 
-    auto payloadR = handshakeSignPayload(masterR, false, peerI, peerR);
+    auto authProof = handshakeAuthProof(peerI, peerR);
+    EXPECT_EQ(authProof, handshakeAuthProof(peerI, peerR));
+    EXPECT_NE(authProof, pskI);
+    EXPECT_NE(authProof, handshakeAuthProof(peerR, peerI));
+
+    auto payloadR = handshakeResponderSignPayload(peerI, peerR);
+    EXPECT_EQ(payloadR.find("LOI-SYNC-SIGN-R-V3"), 0u);
+    EXPECT_EQ(payloadR, handshakeResponderSignPayload(peerI, peerR));
     auto sigR = SyncCrypto::sign(payloadR, idR.secretKey);
     EXPECT_TRUE(SyncCrypto::verify(sigR, payloadR, idR.publicKey));
     EXPECT_FALSE(SyncCrypto::verify(sigR, payloadR, idI.publicKey));
 
-    auto hello = encodeHello(HandshakeHello{ 2, peerI });
+    auto payloadI = handshakeInitiatorSignPayload(masterI, peerI, peerR);
+    EXPECT_EQ(payloadI, handshakeInitiatorSignPayload(masterR, peerI, peerR));
+    EXPECT_NE(payloadI, handshakeInitiatorSignPayload(masterBadPsk, peerI, peerR));
+    auto sigI = SyncCrypto::sign(payloadI, idI.secretKey);
+    EXPECT_TRUE(SyncCrypto::verify(sigI, payloadI, idI.publicKey));
+
+    auto hello = encodeHello(HandshakeHello{ 3, peerI });
     ASSERT_TRUE(hello.has_value());
     auto decodedHello = decodeHello(*hello);
     ASSERT_TRUE(decodedHello.has_value());
     EXPECT_EQ(decodedHello->peer.identityKey, peerI.identityKey);
-    EXPECT_FALSE(encodeHello(HandshakeHello{ 1, peerI }).has_value());
-    std::string v1Payload(8, '\0');
-    v1Payload[0] = 1;
-    EXPECT_FALSE(decodeHello(v1Payload).has_value());
+    EXPECT_FALSE(encodeHello(HandshakeHello{ 2, peerI }).has_value());
+    std::string v2Payload(8, '\0');
+    v2Payload[0] = 2;
+    EXPECT_FALSE(decodeHello(v2Payload).has_value());
 }
 
 TEST(SyncSecurityV2Test, SecureSessionAeadRejectsTamperReplayAndSurvivesRekey) {

@@ -49,7 +49,7 @@ namespace LOICollection::data::sync {
     };
 
     struct HandshakeHello {
-        std::uint32_t version = 2;
+        std::uint32_t version = 3;
         HandshakePeer peer;
     };
 
@@ -109,10 +109,16 @@ namespace LOICollection::data::sync {
         HandshakePeer const& initiator, HandshakePeer const& responder
     );
     LOICOLLECTION_A_NDAPI std::array<std::uint8_t, 32> handshakePskProof(
-        std::array<std::uint8_t, 32> const& masterKey, bool isInitiator
+        std::array<std::uint8_t, 32> const& masterKey
     );
-    LOICOLLECTION_A_NDAPI std::string handshakeSignPayload(
-        std::array<std::uint8_t, 32> const& masterKey, bool isInitiator,
+    LOICOLLECTION_A_NDAPI std::array<std::uint8_t, 32> handshakeAuthProof(
+        HandshakePeer const& initiator, HandshakePeer const& responder
+    );
+    LOICOLLECTION_A_NDAPI std::string handshakeResponderSignPayload(
+        HandshakePeer const& initiator, HandshakePeer const& responder
+    );
+    LOICOLLECTION_A_NDAPI std::string handshakeInitiatorSignPayload(
+        std::array<std::uint8_t, 32> const& masterKey,
         HandshakePeer const& initiator, HandshakePeer const& responder
     );
     LOICOLLECTION_A_NDAPI std::array<std::uint8_t, 64> deriveSessionSecrets(

@@ -164,10 +164,10 @@ namespace LOICollection::data::sync {
         return peer;
     }
 
-    static std::string handshakeTranscriptV2(HandshakePeer const& initiator, HandshakePeer const& responder) {
+    static std::string handshakeTranscriptV3(HandshakePeer const& initiator, HandshakePeer const& responder) {
         detail::ProtocolWriter writer;
-        writer.bytes("LOI-SYNC-HANDSHAKE-V2");
-        writer.u32(2);
+        writer.bytes("LOI-SYNC-HANDSHAKE-V3");
+        writer.u32(3);
         writer.bytes(encodePeerBytes(initiator));
         writer.bytes(encodePeerBytes(responder));
         return writer.take();
@@ -195,7 +195,7 @@ namespace LOICollection::data::sync {
     }
 
     ll::Expected<std::string> encodeHello(HandshakeHello const& hello) {
-        if (hello.version != 2)
+        if (hello.version != 3)
             return ll::makeStringError("unsupported handshake version");
         detail::ProtocolWriter writer;
         writer.u32(hello.version);
@@ -206,7 +206,7 @@ namespace LOICollection::data::sync {
     ll::Expected<HandshakeHello> decodeHello(std::string_view data) {
         detail::ProtocolReader reader(data);
         HandshakeHello hello;
-        if (!reader.u32(hello.version) || hello.version != 2)
+        if (!reader.u32(hello.version) || hello.version != 3)
             return ll::makeStringError("unsupported handshake version");
         auto peer = decodePeerReader(reader);
         if (!peer.has_value())
@@ -262,8 +262,8 @@ namespace LOICollection::data::sync {
         std::string ikm = bytesView(dhShared.data(), dhShared.size()) + bytesView(pskKey.data(), pskKey.size());
         std::string salt = bytesView(initiator.nonce.data(), initiator.nonce.size())
             + bytesView(responder.nonce.data(), responder.nonce.size());
-        std::string info = "LOI-SYNC-MASTER-V2:";
-        info += handshakeTranscriptV2(initiator, responder);
+        std::string info = "LOI-SYNC-MASTER-V3:";
+        info += handshakeTranscriptV3(initiator, responder);
         auto expanded = SyncCrypto::hkdfSha256(ikm, salt, info, 32);
         SyncCrypto::wipe(ikm.data(), ikm.size());
 
@@ -274,20 +274,35 @@ namespace LOICollection::data::sync {
         return out;
     }
 
-    std::array<std::uint8_t, 32> handshakePskProof(std::array<std::uint8_t, 32> const& masterKey, bool isInitiator) {
-        std::string label = isInitiator ? "LOI-SYNC-PSK-PROOF-I-V2" : "LOI-SYNC-PSK-PROOF-R-V2";
-        return SyncCrypto::keyedHash(bytesView(masterKey.data(), masterKey.size()), label);
+    std::array<std::uint8_t, 32> handshakePskProof(std::array<std::uint8_t, 32> const& masterKey) {
+        return SyncCrypto::keyedHash(bytesView(masterKey.data(), masterKey.size()), "LOI-SYNC-PSK-PROOF-I-V3");
     }
 
-    std::string handshakeSignPayload(
-        std::array<std::uint8_t, 32> const& masterKey, bool isInitiator,
+    std::array<std::uint8_t, 32> handshakeAuthProof(
         HandshakePeer const& initiator, HandshakePeer const& responder
     ) {
-        std::string out = isInitiator ? "LOI-SYNC-SIGN-I-V2" : "LOI-SYNC-SIGN-R-V2";
+        std::string material = "LOI-SYNC-AUTH-PROOF-R-V3";
+        material += handshakeTranscriptV3(initiator, responder);
+        return SyncCrypto::hash(material);
+    }
+
+    std::string handshakeResponderSignPayload(
+        HandshakePeer const& initiator, HandshakePeer const& responder
+    ) {
+        std::string out = "LOI-SYNC-SIGN-R-V3";
+        out += handshakeTranscriptV3(initiator, responder);
+        return out;
+    }
+
+    std::string handshakeInitiatorSignPayload(
+        std::array<std::uint8_t, 32> const& masterKey,
+        HandshakePeer const& initiator, HandshakePeer const& responder
+    ) {
+        std::string out = "LOI-SYNC-SIGN-I-V3";
         auto masterView = bytesView(masterKey.data(), masterKey.size());
-        auto keyConfirm = SyncCrypto::keyedHash(masterView, "LOI-SYNC-SIGN-CONFIRM-V2");
+        auto keyConfirm = SyncCrypto::keyedHash(masterView, "LOI-SYNC-SIGN-CONFIRM-V3");
         out.append(bytesView(keyConfirm.data(), keyConfirm.size()));
-        out += handshakeTranscriptV2(initiator, responder);
+        out += handshakeTranscriptV3(initiator, responder);
         return out;
     }
 

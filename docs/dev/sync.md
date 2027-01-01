@@ -243,12 +243,12 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 
 ## 7. 安全传输
 
-同步协议 v2 基于 [libsodium](https://doc.libsodium.org/)（NaCl 现代维护版，经第三方安全审计）原语构建，密码学结构对标 TLS 1.3（`TLS_CHACHA20_POLY1305_SHA256`）并采用 24 字节随机基 nonce 消除 nonce 复用风险。不再使用自实现流密码拼接 HMAC，也不再共享一把对称密钥冒充任意节点。
+同步协议基于 [libsodium](https://doc.libsodium.org/)（NaCl 现代维护版，经第三方安全审计）原语构建（握手版本 v3），密码学结构对标 TLS 1.3（`TLS_CHACHA20_POLY1305_SHA256`）并采用 24 字节随机基 nonce 消除 nonce 复用风险。不再使用自实现流密码拼接 HMAC，也不再共享一把对称密钥冒充任意节点。
 
 ### 7.1 长期身份与首次连接严格认证（TOFU / Pinning）
 
 - **每节点独立 Ed25519 长期密钥对**：首次启动同步时自动生成 32 字节种子并派生密钥对，原子写入 `data/sync/node_identity.key`（十六进制种子，文件权限设为仅属主可读写），重启后保持不变。长期私钥仅用于签名，绝不参与加密或密钥协商；若文件损坏则报错拒绝启动，绝不静默重建更换身份。
-- **首次连接最严验证**：握手阶段集中完成全部高成本验证——双向 **Ed25519 签名**（私钥持有证明）+ **预共享密钥 `Secret`（PSK）证明**（双因子认证，且响应方的 PSK 证明先于发起方发出，发起方不会向冒充者泄露自己的证明）+ 时间戳新鲜度窗口（`HandshakeClockSkewMs`）+ CSPRNG 32 字节 nonce 防重放缓存。TOFU 信任项**只在签名、PSK 全部验证通过且加密确认帧互通成功后才原子写入磁盘**，未通过认证的连接绝不会污染信任库。
+- **首次连接最严验证**：握手阶段集中完成全部高成本验证——双向 **Ed25519 签名**（私钥持有证明）+ **预共享密钥 `Secret`（PSK）证明**（双因子认证）+ 时间戳新鲜度窗口（`HandshakeClockSkewMs`）+ CSPRNG 32 字节 nonce 防重放缓存。响应方在收到并验证发起方的 PSK 证明**之前**不输出任何依赖 `masterKey` 或 `Secret` 的字节（`Auth` 中的 `authProof` 与签名只覆盖不含 PSK 的握手 transcript），因此攻击者无法拿候选 `Secret` 对 `Auth` 做离线字典爆破，每次猜测都必须在线完成握手并受失败封禁与令牌桶约束。TOFU 信任项**只在签名、PSK 全部验证通过且加密确认帧互通成功后才原子写入磁盘**，未通过认证的连接绝不会污染信任库。
 - **公钥钉住（Pinning）与 TOFU 两种模式**：
   - **显式 Pinning（最高强度）**：在 `Nodes[i].PublicKey` 填入对端 64 位 hex Ed25519 公钥。无论 `trusted_nodes.json` 如何，都只接受该公钥签名的握手。
   - **首次信任钉住（TOFU，`TrustOnFirstUse: true`，默认）**：对未填 `PublicKey` 的节点，第一次握手全因子验证通过后，把 `nodeId → Ed25519 公钥` 原子持久化到 `data/sync/trusted_nodes.json`（并发首次连接由文件锁内“先到先得、后到冲突拒绝”保护），并在日志打印钉住的公钥指纹供核对。此后所有重连强制要求公钥与首次钉住值一致——即使日后 `Secret` 泄露，攻击者没有首次那台服务器的 Ed25519 私钥也无法接入。信任库文件损坏时同步报错拒绝启动，不会退回 TOFU 重新学习。
@@ -258,10 +258,10 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 
 每次连接建立全新临时 **X25519 ECDHE** 密钥对，临时私钥用完立即 `sodium_memzero` 擦除：
 
-1. 发起方 `I → R` 发送 `Hello`（`version = 2`，含 `nodeId`、时间戳、随机 `nonceI`、本机 Ed25519 公钥、临时 X25519 公钥）。拒绝旧版本握手，防协议降级。
-2. 响应方 `R` 校验白名单、时间戳窗口、nonce 未重放、公钥钉住预检后，生成自身 `nonceR` 与临时 X25519 公钥，计算 `dh = X25519(ephSkR, ephPkI)`（libsodium 底层拒绝低阶点与全零共享秘密），通过 **HKDF-SHA256** 提取并扩展派生 `masterKey`（IKM 混合 `dh || H(Secret)`，salt 为 `nonceI || nonceR`，info 绑定完整 transcript：协议版本、双方 `nodeId`、时间戳、随机 nonce、长期公钥、临时公钥）。随后回送 `Auth`（含 R 的身份/临时公钥/nonce、`pskProofR`、用 `identitySkR` 对绑定 `masterKey` 与 transcript 的消息签名 `sigR`）。
-3. 发起方 `I` 先验证 `pskProofR`（常量时间比较）确认对端持有 `Secret`，再验证 `sigR`，再检查 R 公钥钉住；通过后发送 `Ready` 帧（内含 I 的 `pskProofI` 与 `sigI`）。
-4. 响应方 `R` 验证 I 的 PSK 证明、Ed25519 签名并原子完成 TOFU 公钥落盘后，派生会话密钥并用加密通道回送 `Ready("ok")` 确认帧；发起方成功解密该帧后才把连接标记为可用。
+1. 发起方 `I → R` 发送 `Hello`（`version = 3`，含 `nodeId`、时间戳、随机 `nonceI`、本机 Ed25519 公钥、临时 X25519 公钥）。拒绝旧版本握手，防协议降级。
+2. 响应方 `R` 校验白名单、时间戳窗口、nonce 未重放、公钥钉住预检后，生成自身 `nonceR` 与临时 X25519 公钥，计算 `dh = X25519(ephSkR, ephPkI)`（libsodium 底层拒绝低阶点与全零共享秘密），通过 **HKDF-SHA256** 提取并扩展派生 `masterKey`（IKM 混合 `dh || H(Secret)`，salt 为 `nonceI || nonceR`，info 绑定完整 transcript：协议版本、双方 `nodeId`、时间戳、随机 nonce、长期公钥、临时公钥）。随后回送 `Auth`（含 R 的身份/临时公钥/nonce、仅覆盖 transcript 的 `authProof`、用 `identitySkR` 对同一 transcript 的签名 `sigR`）——**`Auth` 不含任何由 `masterKey` 或 `Secret` 派生的输出**，离线字典爆破无法以它作为判据。
+3. 发起方 `I` 验证 `authProof`（常量时间比较）、`sigR` 与 R 公钥钉住；通过后发送 `Ready` 帧（内含 `pskProofI = keyedHash(masterKey, "LOI-SYNC-PSK-PROOF-I-V3")` 与绑定 `masterKey` 的 `sigI`）。
+4. 响应方 `R` 验证 I 的 PSK 证明、Ed25519 签名并原子完成 TOFU 公钥落盘后，派生会话密钥并用加密通道回送 `Ready("ok")` 确认帧；发起方成功解密该帧后才把连接标记为可用（该帧同时证明 R 持有正确的 `Secret`）。
 
 **前向保密**：会话密钥只来源于每次全新的临时 ECDH 和 PSK，长期 Ed25519 私钥只用于签名。即使未来长期私钥或 `Secret` 泄露，攻击者也无法解密此前录制下来的历史会话流量。`version` 与全部身份参数均纳入 transcript 哈希，杜绝降级与参数篡改。
 
@@ -331,7 +331,7 @@ JSON 数据集不使用上述业务库内系统表，统一存放在 `data/sync/
 - `SyncProtocolTest`：`ChangeSet` / `SyncMessage` 编解码往返，`SecureSession` 篡改帧拒绝与重放拒绝；
 - `SyncStorageTest`：外层事务合并嵌套保存点与回滚丢弃、双库日志收敛与玩家认领、TimeFold 绝对值捕获与应用。
 
-`tests/common/data/sync/SyncSecurityTest.cpp` 覆盖协议 v2 安全路径：HKDF-SHA256 RFC 5869 官方向量、Ed25519 身份文件持久化与篡改拒绝、X25519 ECDH 与 PSK/签名绑定、XChaCha20-Poly1305 `SecureSession` 密文隐藏类型、epoch/密文篡改拒绝不污染接收状态、跨 Rekey 连续通信、TOFU 首次钉住持久化与重启后公钥锁定，以及变更集签名的数据集绑定与单元格/序号/行级版本篡改检测。
+`tests/common/data/sync/SyncSecurityTest.cpp` 覆盖协议 v2 安全路径（握手 v3）：HKDF-SHA256 RFC 5869 官方向量、Ed25519 身份文件持久化与篡改拒绝、X25519 ECDH 与 PSK/签名绑定（含 `authProof` / 响应方签名载荷不依赖 `masterKey`、发起方 `pskProof` 绑定 `masterKey`、旧握手版本拒绝）、XChaCha20-Poly1305 `SecureSession` 密文隐藏类型、epoch/密文篡改拒绝不污染接收状态、跨 Rekey 连续通信、TOFU 首次钉住持久化与重启后公钥锁定，以及变更集签名的数据集绑定与单元格/序号/行级版本篡改检测。
 
 `tests/common/data/sync/JsonSyncTest.cpp` 覆盖 JSON 同步路径：本地 diff 与日志裁剪、CDK `player` / `player_xuid` 并发并集与重复应用幂等、坏数据行跳过且不阻塞 `seq`、journal 同步后快照一致与水位单调推进、`playerdata` 暂存认领与无 xuid 回退键迁移。
 
