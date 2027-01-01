@@ -310,8 +310,13 @@ TEST(JsonDatasetSyncTest, InvalidRowsSkippedWithoutBlockingSeq) {
     EXPECT_EQ(applied.value(), 1u);
 
     auto extentRows = jsReadAllJournalRows(*env.source, *ds, 2);
-    ASSERT_EQ(extentRows.size(), 1u);
-    EXPECT_EQ(extentRows[0].key, "/ok");
+    ASSERT_EQ(extentRows.size(), 6u);
+    EXPECT_EQ(extentRows.back().key, "/ok");
+
+    auto cells = env.source->snapshot(*ds, 2);
+    ASSERT_TRUE(cells.has_value());
+    ASSERT_EQ(cells->size(), 1u);
+    EXPECT_EQ((*cells)[0].key, "/ok");
 
     auto cs2 = jsMakeChangeSet(2, 2, 5001, {
         jsUpsertRow("notice.json", "/next", 0, nlohmann::ordered_json("fine").dump())

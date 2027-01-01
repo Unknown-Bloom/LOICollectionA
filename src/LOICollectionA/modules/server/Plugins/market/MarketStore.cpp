@@ -1,8 +1,6 @@
 #include <cmath>
 #include <chrono>
-#include <cstdint>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 #include <utility>
@@ -82,8 +80,6 @@ namespace LOICollection::server::Plugins {
         BlacklistProvider blacklistProvider;
         TaxRateProvider taxRateProvider;
         LRUKCache<std::string, std::vector<std::string>> rankCache;
-        std::mutex rankCacheMutex;
-        std::uint64_t rankCacheRevision = 0;
 
         std::optional<StoreTable> store;
         std::optional<StoreItemTable> item;
@@ -108,15 +104,6 @@ namespace LOICollection::server::Plugins {
             blacklistProvider(std::move(blacklistProvider_)),
             taxRateProvider(std::move(taxRateProvider_)),
             rankCache(100, 100) {}
-
-        void refreshRankCache() {
-            auto revision = LOICollection::data::typedTableRevision();
-            std::lock_guard lock(this->rankCacheMutex);
-            if (this->rankCacheRevision == revision)
-                return;
-            this->rankCache.clear();
-            this->rankCacheRevision = revision;
-        }
 
         double effectiveTaxRate() const {
             return taxRateProvider ? taxRateProvider() : options.StoreTransactionTaxRate;
@@ -295,7 +282,6 @@ func smooth(average, reviews, globalAverage, prior) {
         if (!this->isValid())
             return ll::makeErrorCodeError(MarketPlugin::makeErrorCode(MarketPluginErrorCode::Invalid));
 
-        this->mImpl->refreshRankCache();
         if (auto cached = this->mImpl->rankCache.get("global"); cached.has_value())
             return *cached.value();
 
