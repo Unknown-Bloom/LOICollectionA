@@ -274,7 +274,7 @@
             "HandshakeTimeoutMs": 8000, // 单次握手总时长预算（毫秒）
             "MaxConcurrentHandshakes": 64, // 最大并发握手连接数
             "HandshakeClockSkewMs": 60000, // 握手时间戳最大允许时钟偏差（毫秒）
-            "MaxHlcSkewMs": 300000, // 远端变更 HLC 最大允许时钟偏移（毫秒），防时钟投毒
+            "MaxHlcSkewMs": 60000, // 远端变更 HLC 最大允许时钟偏移（毫秒），防时钟投毒
             "Nodes": [ // 集群静态成员列表（包含本节点）
                 {
                     "NodeId": 1, // 节点 ID
@@ -405,10 +405,10 @@
 | `Enabled` | `false` | 是否启用数据库同步 |
 | `NodeId` | `1` | 本节点唯一 ID，必须出现在 `Nodes` 中且不能为 0 |
 | `BindAddress` / `Port` | `127.0.0.1` / `24457` | 本节点监听地址与端口，节点间需能互相访问 |
-| `Secret` | 空 | 预共享密钥因子，启用时至少 32 字节，所有节点必须一致（建议高熵随机串） |
+| `Secret` | 空 | 预共享密钥因子，启用时至少 32 字节且需通过熵校验（不同字符 ≥10、香农熵 ≥3.5，过低拒绝启动），所有节点必须一致（建议高熵随机串） |
 | `TrustOnFirstUse` | `true` | 首次连接严格验证通过后自动钉住公钥（TOFU）；`false` 为严格公钥白名单模式 |
 | `HandshakeTimeoutMs` / `MaxConcurrentHandshakes` | `8000` / `64` | 握手总超时预算与最大并发握手数（握手帧硬上限 64 KiB，防 Slowloris 与内存放大） |
-| `HandshakeClockSkewMs` / `MaxHlcSkewMs` | `60000` / `300000` | 握手时间戳窗口与远端 HLC 防时钟投毒偏移上限（毫秒） |
+| `HandshakeClockSkewMs` / `MaxHlcSkewMs` | `60000` / `60000` | 握手时间戳窗口与远端 HLC 防时钟投毒偏移上限（毫秒） |
 | `Nodes` | `[]` | 集群静态成员列表（`NodeId`、`Address`、`Port`、可选 `PublicKey` 64 位 hex Ed25519 公钥），必须包含本节点 |
 | `Datasets` | 七个内置库 | 参与同步的数据集名：内置 SQLite 填 `data:<数据库名>`（如 `data:settings`，旧配置裸名会自动规范化），JSON 填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`，各节点应保持一致 |
 | `PlayerShards` | `64` | 按 `xuid` 哈希的玩家分片数量 |
@@ -420,7 +420,7 @@
 启用步骤：
 
 1. 为每台服务器分配互不重复的 `NodeId` 与监听端口，在所有服务器的 `Nodes` 中列出全部成员（包含自己）；
-2. 为所有服务器设置相同且不少于 32 字节的高熵 `Secret`（推荐 `openssl rand -hex 32`），放通节点间的 TCP 监听端口（建议防火墙仅放行集群节点 IP）。传输加密采用 libsodium 套件（Ed25519 双向签名 + 临时 X25519 ECDHE 前向保密 + XChaCha20-Poly1305 AEAD）：每台服务器首次启动自动生成 `data/sync/node_identity.key`，公钥打印在日志 `DatabaseSync node Ed25519 public key`；默认 `TrustOnFirstUse` 会在首次连接双向验证通过后把对端公钥永久钉住到 `data/sync/trusted_nodes.json`（也可预先把各节点公钥填入 `Nodes.PublicKey` 强制钉住）。注意：旧版明文 PSK 握手已不兼容，升级时需全集群同步升级并重启；
+2. 为所有服务器设置相同且不少于 32 字节的高熵 `Secret`（推荐 `openssl rand -hex 32`），放通节点间的 TCP 监听端口（建议防火墙仅放行集群节点 IP）。传输加密采用 libsodium 套件（Ed25519 双向签名 + 临时 X25519 ECDHE 前向保密 + XChaCha20-Poly1305 AEAD）：每台服务器首次启动自动生成 `data/sync/node_identity.key`，公钥打印在日志 `DatabaseSync node Ed25519 public key`；默认 `TrustOnFirstUse` 会在首次连接双向验证通过后把对端公钥永久钉住到 `data/sync/trusted_nodes.json`（也可预先把各节点公钥填入 `Nodes.PublicKey` 强制钉住）。注意：旧版明文 PSK 握手已不兼容，升级时需全集群同步升级并重启。每个变更集都带作者 Ed25519 签名并绑定数据集名，接收端按 `origin` 的钉住公钥验签后才入队；快照仅在没有主动请求过的会话中拒收，避免伪造 `SnapshotEnd` 篡改同步水位；
 3. 将 `Enabled` 设为 `true` 并重启服务器；建议投票节点数量为奇数；
 4. 首次启用前备份 `data` 目录。各节点已有数据会在首次同步时按单元格 LWW 合并，不会删除整个数据库。
 

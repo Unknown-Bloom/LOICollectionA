@@ -255,23 +255,24 @@ namespace LOICollection::data::sync {
         return changeSet;
     }
 
-    std::string encodeChangeSetSigningPayload(ChangeSet const& changeSet) {
+    std::string encodeChangeSetSigningPayload(std::string_view dataset, ChangeSet const& changeSet) {
         Writer writer;
         std::string_view domain = "LOI-SYNC-CHANGESET-AUTHOR-V2";
         writer.rawBytes(reinterpret_cast<std::uint8_t const*>(domain.data()), domain.size());
+        writer.str(dataset);
         writer.changeSetBody(changeSet);
         return writer.take();
     }
 
-    void signChangeSet(ChangeSet& changeSet, NodeIdentity const& identity) {
-        auto payload = encodeChangeSetSigningPayload(changeSet);
+    void signChangeSet(std::string_view dataset, ChangeSet& changeSet, NodeIdentity const& identity) {
+        auto payload = encodeChangeSetSigningPayload(dataset, changeSet);
         changeSet.signature = SyncCrypto::sign(payload, identity.secretKey);
     }
 
     bool verifyChangeSetSignature(
-        ChangeSet const& changeSet, std::array<std::uint8_t, 32> const& publicKey
+        std::string_view dataset, ChangeSet const& changeSet, std::array<std::uint8_t, 32> const& publicKey
     ) {
-        auto payload = encodeChangeSetSigningPayload(changeSet);
+        auto payload = encodeChangeSetSigningPayload(dataset, changeSet);
         return SyncCrypto::verify(changeSet.signature, payload, publicKey);
     }
 

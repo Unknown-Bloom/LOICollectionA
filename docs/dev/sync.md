@@ -91,10 +91,12 @@
 - `_sync_journal(origin, seq, hlc_wall, hlc_logic, payload)` 保存原始编码的 `ChangeSet`，既是补发来源，也是新节点追赶的依据。
 - `_sync_applied(origin, seq)` 记录每个来源已应用到的最大连续序号；`seq <= applied` 的变更直接丢弃，因此重复投递、重连重发都是幂等的。
 - 数据面按来源串行应用；应用完成后节点才会把它转发给子节点，避免乱序扩散。
+- **变更集作者签名**：每个 `ChangeSet` 携带 64 字节 Ed25519 签名，签名载荷为域分离标签 + 数据集名 + `origin`/`seq`/HLC + 全部行（含单元格、行级 origin/HLC 与逐格 `CellVersion`）。本节点写入前用 `SyncRuntime` 身份签名，中继节点原样转发签名；接收端按 `ChangeSet.origin` 查询已钉住公钥验签，签名缺失、失配或公钥未就绪一律丢弃。因此 `origin` 既无法被其他节点冒用，签名也无法跨数据集重放。
 
 ### 3.4 快照与日志裁剪
 
 - 节点落后太多、所需区间已被裁剪时，会向对端发送 `SnapshotRequest`，对端以 `SnapshotBegin → SnapshotChunk → SnapshotEnd` 分块发送各表的当前行集；快照行同样按单元格 LWW 合并，应用幂等。
+- **快照会话状态机**：接收方仅在已主动发出 `SnapshotRequest` 后接受 `SnapshotBegin`，并用随机令牌绑定本次会话；后续 `SnapshotChunk` 与 `SnapshotEnd` 必须携带同一令牌且处于接收态，未请求、令牌不符或重复结束的快照帧一律拒收并限频告警。快照块内 `ChangeSet.origin` 必须等于提供快照的对端，行级 origin、`CellVersion.node` 必须在 `Nodes` 白名单内且 HLC 不得超前于本地窗口；`SnapshotEnd` 的 `applied` 先按白名单（成员且非本机、非 0）过滤，再于会话结束时原子写入水位。会话 30 秒无进展自动失效，允许重新请求。
 - 主服周期性计算日志裁剪水位：对每个 `origin` 取本地与所有已知节点已应用序号的最小值，裁剪该水位以下的日志，并受 `Journal.RetentionHours` / `Journal.MaxEntries` 约束。
 - 裁剪只发生在主服且要求所有节点均已上报已应用向量；未知节点不会导致日志被误删。
 
@@ -152,7 +154,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
     "HandshakeTimeoutMs": 8000,
     "MaxConcurrentHandshakes": 64,
     "HandshakeClockSkewMs": 60000,
-    "MaxHlcSkewMs": 300000,
+    "MaxHlcSkewMs": 60000,
     "Nodes": [
         { "NodeId": 1, "Address": "127.0.0.1", "Port": 24457, "PublicKey": "" }
     ],
@@ -177,12 +179,12 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | `Enabled` | `false` | 是否启用数据库同步 |
 | `NodeId` | `1` | 本节点唯一 ID，必须出现在 `Nodes` 中且非 0 |
 | `BindAddress` / `Port` | `127.0.0.1` / `24457` | 本节点监听地址与端口 |
-| `Secret` | 空 | 预共享密钥（PSK）因子，启用时至少 32 字节；所有节点必须一致。强烈建议使用 `openssl rand -hex 32` 生成的高熵随机串 |
+| `Secret` | 空 | 预共享密钥（PSK）因子，启用时至少 32 字节且需通过熵校验（不同字符 ≥10、香农熵 ≥3.5，否则拒绝启动）；所有节点必须一致。强烈建议使用 `openssl rand -hex 32` 生成的高熵随机串 |
 | `TrustOnFirstUse` | `true` | 是否允许首次连接在验证签名 + PSK 通过后自动钉住对端公钥（TOFU）；设为 `false` 时只接受 `Nodes.PublicKey` 或 `trusted_nodes.json` 中已有的公钥 |
-| `HandshakeTimeoutMs` | `8000` | 单次握手总时长预算（毫秒，最小 1000），共享截止时间不因慢速发字节而延长 |
+| `HandshakeTimeoutMs` | `8000` | 握手阶段单帧读取的停滞超时预算（毫秒，配置需 ≥1000，实际生效值取 min(该值, 800)），慢速滴漏不会延长超时 |
 | `MaxConcurrentHandshakes` | `64` | 同时处于握手阶段的连接数上限，超过立即拒绝 |
 | `HandshakeClockSkewMs` | `60000` | 握手时间戳允许的最大时钟偏差（毫秒），超窗或重放 nonce 直接拒绝 |
-| `MaxHlcSkewMs` | `300000` | 远端变更批次 HLC 墙钟相对本地时间的最大允许偏移（毫秒），超出视为时钟投毒拒绝入队（0 关闭） |
+| `MaxHlcSkewMs` | `60000` | 远端变更批次 HLC 墙钟相对本地时间的最大允许偏移（毫秒），超出视为时钟投毒拒绝入队（0 关闭） |
 | `Nodes` | `[]` | 集群静态成员列表，每项含 `NodeId`、`Address`、`Port` 及可选 `PublicKey`（对端 64 位十六进制 Ed25519 公钥）；必须包含本节点 |
 | `Datasets` | 七个内置库 | 参与同步的数据集名称：内置 SQLite 数据集为 `data:<数据库文件名去掉 .db>`（如 `data:settings`，旧配置裸名 `settings` 会自动规范化），JSON 数据集填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`（需显式添加，不在默认列表中） |
 | `PlayerShards` | `64` | 玩家租约的分片数量，按 `xuid` 哈希到分片 |
@@ -272,9 +274,17 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 
 ### 7.4 入口防 DoS 与数据面内控
 
-- **握手入口防护**：握手帧硬上限 **64 KiB**（远大于实际几百字节的握手包），接收缓冲区按**实际读到的字节分块增长**，不对声明长度提前分配内存；整次握手共享**总时长 deadline**（`HandshakeTimeoutMs`），慢速滴漏（Slowloris）无法靠逐包续命；限制并发握手数（`MaxConcurrentHandshakes`），并对来源 IP 施加令牌桶限速（突发 16、速率 8/s）和认证失败临时封禁（连续 5 次失败封禁 60 秒），IP 状态表有容量清理上限。
+- **握手入口防护**：握手帧硬上限 **64 KiB**（远大于实际几百字节的握手包），接收缓冲区按**实际读到的字节分块增长**，不对声明长度提前分配内存；单帧读取停滞超时取 `min(HandshakeTimeoutMs, 800)` 毫秒，慢速滴漏（Slowloris）无法靠逐包续命；全局并发握手数受 `MaxConcurrentHandshakes` 限制，同一来源 IP 同时最多 2 个握手（`kMaxHandshakesPerIp`），并对来源 IP 施加令牌桶限速（突发 16、速率 8/s）和认证失败临时封禁（连续 5 次失败封禁 60 秒），IP 状态表有容量清理上限。被临时封禁的 IP 不会被永久拒绝，而是进入自证通道（每 2 秒 1 个令牌）：凭有效凭据完成握手即立刻解封，共享 NAT 出口的合法节点不会被他人的失败次数连坐。
 - **线程与异常安全**：握手工作线程不再堆入只进不出的 `std::thread` 容器，采用 `detach` + 活动计数 + 条件变量回收，`stop()` 会等待所有进行中的握手退出后再销毁状态；所有握手工作线程入口均有异常兜底，任何畸形输入或系统资源异常不会触发 `std::terminate` 崩溃服务端。
 - **数据面防护**：除帧序号严格连续（`seq == mRecvSeq + 1`）与 AEAD 标签校验外，远端变更 `origin` 必须是 `Nodes` 白名单成员且不允许本机自源回流；HLC 墙钟偏离本地物理时间超过 `MaxHlcSkewMs` 的批次直接拒收，防时钟投毒锁死全库；服务端对同一连接的 `SnapshotRequest` 按数据集做最小 2 秒节流，防止快照扫库放大攻击。仍建议在防火墙/安全组层面只放通集群节点的来源 IP。
+- **长连接生命周期防护**：读帧时按 16 KiB 分块真实读取，每块施加 1.5 秒停滞超时（`kFrameStallMs`），只声明大帧却不发 body 的连接会被主动断开且不会预分配内存；写方向有 5 秒停滞超时，连接 60 秒未收到任何高层消息即被回收；所有告警经 5 秒窗口限频写入日志，避免攻击流量放大日志盘。
+
+### 7.5 控制面身份绑定
+
+- `VoteRequest` / `VoteResponse` 的 `nodeId` 必须等于该连接的认证身份 `conn->nodeId`，`Heartbeat` 的 `nodeId` 与 `leaderId` 必须同时等于连接身份；任一不符直接丢弃并限频告警，杜绝持有合法身份的对端伪造他人竞选或冒充 Leader。
+- `TreeUpdate` 只接受 Leader 自身发出（`leaderId == nodeId == conn->nodeId`），且边集必须全部落在 `Nodes` 白名单内、无自环、无重复节点、能回溯到 Leader（无环）；非法树不会改写本机的父节点与子节点。
+- 单条控制消息的 term 相对本机跃迁上限为 4（`kMaxTermJump`），超过即拒收，避免恶意节点用超大 term 反复打断合法主服。
+- `LeaseRequest` 的 `origin` 必须等于连接身份；快照与增量处理中任何依赖 `origin` 的判断都只认 `Nodes` 白名单内的节点。
 
 ## 8. 运维与排查
 
@@ -318,7 +328,7 @@ JSON 数据集不使用上述业务库内系统表，统一存放在 `data/sync/
 - `SyncProtocolTest`：`ChangeSet` / `SyncMessage` 编解码往返，`SecureSession` 篡改帧拒绝与重放拒绝；
 - `SyncStorageTest`：外层事务合并嵌套保存点与回滚丢弃、双库日志收敛与玩家认领、TimeFold 绝对值捕获与应用。
 
-`tests/common/data/sync/SyncSecurityTest.cpp` 覆盖协议 v2 安全路径：HKDF-SHA256 RFC 5869 官方向量、Ed25519 身份文件持久化与篡改拒绝、X25519 ECDH 与 PSK/签名绑定、XChaCha20-Poly1305 `SecureSession` 密文隐藏类型、epoch/密文篡改拒绝不污染接收状态、跨 Rekey 连续通信、TOFU 首次钉住持久化与重启后公钥锁定。
+`tests/common/data/sync/SyncSecurityTest.cpp` 覆盖协议 v2 安全路径：HKDF-SHA256 RFC 5869 官方向量、Ed25519 身份文件持久化与篡改拒绝、X25519 ECDH 与 PSK/签名绑定、XChaCha20-Poly1305 `SecureSession` 密文隐藏类型、epoch/密文篡改拒绝不污染接收状态、跨 Rekey 连续通信、TOFU 首次钉住持久化与重启后公钥锁定，以及变更集签名的数据集绑定与单元格/序号/行级版本篡改检测。
 
 `tests/common/data/sync/JsonSyncTest.cpp` 覆盖 JSON 同步路径：本地 diff 与日志裁剪、CDK `player` / `player_xuid` 并发并集与重复应用幂等、坏数据行跳过且不阻塞 `seq`、journal 同步后快照一致与水位单调推进、`playerdata` 暂存认领与无 xuid 回退键迁移。
 

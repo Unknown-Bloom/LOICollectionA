@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include "LOICollectionA/data/sync/Hlc.h"
+#include "LOICollectionA/data/sync/SyncCodec.h"
 #include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncProtocol.h"
 
@@ -233,4 +234,42 @@ TEST(SyncSecurityV2Test, TrustStorePinsFirstUseAndSurvivesRestart) {
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+TEST(SyncSecurityV2Test, ChangeSetSignatureBindsDatasetAndDetectsTamper) {
+    using namespace LOICollection::data::sync;
+
+    auto identity = SyncCrypto::generateIdentity();
+
+    ChangeSet changeSet;
+    changeSet.origin = 7;
+    changeSet.seq = 3;
+    changeSet.hlc.wall = 1700000000000;
+    changeSet.hlc.logic = 2;
+
+    RowChange row;
+    row.table = "records";
+    row.key = "x:1001";
+    row.kind = ChangeKind::Upsert;
+    row.cells.push_back(BlockProp{ 0, PayloadType::Text, 0, 0.0, std::string("Alice") });
+    row.origin = 7;
+    row.hlc = changeSet.hlc;
+    row.versions.push_back(CellVersion{ changeSet.hlc.wall, changeSet.hlc.logic, 7 });
+    changeSet.rows.push_back(std::move(row));
+
+    signChangeSet("data:economy", changeSet, identity);
+    EXPECT_TRUE(verifyChangeSetSignature("data:economy", changeSet, identity.publicKey));
+    EXPECT_FALSE(verifyChangeSetSignature("data:warehouse", changeSet, identity.publicKey));
+
+    auto tamperedCell = changeSet;
+    tamperedCell.rows[0].cells[0].textValue = "Mallory";
+    EXPECT_FALSE(verifyChangeSetSignature("data:economy", tamperedCell, identity.publicKey));
+
+    auto tamperedSeq = changeSet;
+    tamperedSeq.seq += 1;
+    EXPECT_FALSE(verifyChangeSetSignature("data:economy", tamperedSeq, identity.publicKey));
+
+    auto tamperedVersion = changeSet;
+    tamperedVersion.rows[0].versions[0].node = 8;
+    EXPECT_FALSE(verifyChangeSetSignature("data:economy", tamperedVersion, identity.publicKey));
 }

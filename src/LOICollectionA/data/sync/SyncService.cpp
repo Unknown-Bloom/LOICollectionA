@@ -7,9 +7,11 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -20,10 +22,6 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
-
-#if !defined(_WIN32)
-#include <poll.h>
-#endif
 
 #include <asio.hpp>
 #include <ll/api/Expected.h>
@@ -36,6 +34,7 @@
 #include "LOICollectionA/data/sync/Hlc.h"
 #include "LOICollectionA/data/sync/IdentityStore.h"
 #include "LOICollectionA/data/sync/SqliteSyncSource.h"
+#include "LOICollectionA/data/sync/SyncCodec.h"
 #include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncCapture.h"
 #include "LOICollectionA/data/sync/SyncJournal.h"
@@ -54,6 +53,18 @@ namespace LOICollection::data::sync {
         constexpr std::size_t kChangeBatchRows = 64;
         constexpr std::size_t kHandshakeMaxFrameBytes = 64u << 10;
         constexpr int kTickIntervalMs = 20;
+        constexpr int kHandshakeStallMs = 800;
+        constexpr int kFrameStallMs = 1500;
+        constexpr int kWriteStallMs = 5000;
+        constexpr int kIdleTimeoutMs = 60000;
+        constexpr int kSnapshotSessionMs = 30000;
+        constexpr int kMaxHandshakesPerIp = 2;
+        constexpr std::uint64_t kMaxTermJump = 4;
+        constexpr int kConnectTimeoutMs = 3000;
+        constexpr int kBanDurationMs = 60000;
+        constexpr int kProbationIntervalMs = 2000;
+        constexpr int kLogThrottleMs = 5000;
+        constexpr std::size_t kLogThrottleEntries = 512;
 
         int64_t steadyMs() {
             auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -112,8 +123,17 @@ namespace LOICollection::data::sync {
     using namespace service_detail;
 
     struct Connection {
-        explicit Connection(asio::io_context& io) : socket(io) {}
+        struct SnapshotSession {
+            std::uint64_t token = 0;
+            bool awaitingBegin = true;
+            bool receiving = false;
+            int64_t updatedAt = 0;
+        };
 
+        explicit Connection(std::shared_ptr<asio::io_context> context)
+            : io(std::move(context)), socket(*this->io) {}
+
+        std::shared_ptr<asio::io_context> io;
         NodeId nodeId = 0;
         asio::ip::tcp::socket socket;
         SecureSession session;
@@ -141,6 +161,7 @@ namespace LOICollection::data::sync {
         std::unordered_map<std::string, int64_t> lastSnapshotRequest;
         std::unordered_map<std::string, int64_t> lastSnapshotServe;
         std::unordered_set<std::string> blockedDatasets;
+        std::unordered_map<std::string, SnapshotSession> snapshots;
 
         void close() {
             bool expected = true;
@@ -195,7 +216,7 @@ namespace LOICollection::data::sync {
     struct SyncService::Impl {
         SyncConfig config;
         SyncRuntime& runtime;
-        asio::io_context io;
+        std::shared_ptr<asio::io_context> io;
         std::unique_ptr<asio::ip::tcp::acceptor> acceptor;
 
         std::atomic<bool> running{ false };
@@ -214,6 +235,7 @@ namespace LOICollection::data::sync {
         std::mutex workersMutex;
         std::condition_variable workersCv;
         int activeHandshakes = 0;
+        std::unordered_map<std::string, int> handshakeByIp;
 
         NodeIdentity identity{};
         std::array<std::uint8_t, 32> pskKey{};
@@ -222,6 +244,8 @@ namespace LOICollection::data::sync {
         std::unordered_map<std::string, IpRateState> ipStates;
         std::mutex nonceMutex;
         std::unordered_map<std::string, int64_t> seenNonces;
+        std::mutex logMutex;
+        std::unordered_map<std::string, int64_t> logThrottle;
 
         std::mutex connMutex;
         std::unordered_map<NodeId, std::shared_ptr<Connection>> connections;
@@ -248,150 +272,131 @@ namespace LOICollection::data::sync {
         std::mutex applyMutex;
         std::unordered_map<std::string, std::unordered_map<OriginId, std::map<Seq, ChangeSet>>> pending;
 
-        Impl(SyncConfig const& cfg, SyncRuntime& rt) : config(cfg), runtime(rt) {}
+        Impl(SyncConfig const& cfg, SyncRuntime& rt)
+            : config(cfg), runtime(rt), io(std::make_shared<asio::io_context>()) {}
+
+        bool transientError(asio::error_code const& ec) const noexcept {
+            return ec == asio::error::would_block || ec == asio::error::try_again
+                || ec == asio::error::in_progress;
+        }
+
+        bool readExactUntil(
+            asio::ip::tcp::socket& socket, char* data, std::size_t size, int64_t deadline
+        ) {
+            std::size_t got = 0;
+            while (got < size) {
+                if (steadyMs() >= deadline || this->stopping.load() || !this->running.load())
+                    return false;
+                asio::error_code ec;
+                auto count = socket.read_some(asio::buffer(data + got, size - got), ec);
+                if (!ec) {
+                    got += count;
+                    continue;
+                }
+                if (!this->transientError(ec))
+                    return false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return true;
+        }
+
+        bool readFrameImpl(
+            asio::ip::tcp::socket& socket, int64_t deadline, int stallMs, bool refresh,
+            std::size_t maxBytes, std::string& out
+        ) {
+            char header[4];
+            if (!this->readExactUntil(socket, header, 4, deadline))
+                return false;
+            std::uint32_t length = readU32(header);
+            if (length == 0 || length > maxBytes)
+                return false;
+
+            out.clear();
+            std::array<char, 16384> chunk{};
+            std::size_t remaining = length;
+            while (remaining > 0) {
+                if (refresh)
+                    deadline = steadyMs() + stallMs;
+                std::size_t step = std::min<std::size_t>(remaining, chunk.size());
+                if (!this->readExactUntil(socket, chunk.data(), step, deadline))
+                    return false;
+                out.append(chunk.data(), step);
+                remaining -= step;
+            }
+            return true;
+        }
 
         bool readFrameDeadline(
             asio::ip::tcp::socket& socket, std::chrono::steady_clock::time_point deadline,
             std::size_t maxBytes, std::string& out
         ) {
-            asio::error_code ec;
-            socket.non_blocking(true, ec);
-            if (ec)
-                return false;
-
-            auto readExact = [&](char* data, std::size_t size) -> bool {
-                std::size_t got = 0;
-                while (got < size) {
-                    if (std::chrono::steady_clock::now() >= deadline
-                        || this->stopping.load() || !this->running.load())
-                        return false;
-                    ec.clear();
-                    auto count = socket.read_some(asio::buffer(data + got, size - got), ec);
-                    if (!ec) {
-                        got += count;
-                        continue;
-                    }
-                    if (ec == asio::error::would_block || ec == asio::error::try_again) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                        continue;
-                    }
-                    return false;
-                }
-                return true;
-            };
-
-            char header[4];
-            bool ok = readExact(header, 4);
-            std::uint32_t length = ok ? readU32(header) : 0;
-            if (ok && (length == 0 || length > maxBytes))
-                ok = false;
-
-            out.clear();
-            if (ok) {
-                std::array<char, 16384> chunk{};
-                std::size_t remaining = length;
-                out.reserve(std::min<std::size_t>(length, sizeof(chunk)));
-                while (remaining > 0 && ok) {
-                    std::size_t step = std::min<std::size_t>(remaining, sizeof(chunk));
-                    ok = readExact(chunk.data(), step);
-                    if (ok)
-                        out.append(chunk.data(), step);
-                    remaining -= step;
-                }
-            }
-
-            asio::error_code ignored;
-            socket.non_blocking(false, ignored);
-            return ok;
+            auto limit = steadyMs()
+                + std::chrono::duration_cast<std::chrono::milliseconds>(
+                      deadline - std::chrono::steady_clock::now()
+                ).count();
+            return this->readFrameImpl(socket, limit, 0, false, maxBytes, out);
         }
 
-        bool readFrameTimeout(
-            asio::ip::tcp::socket& socket, int timeoutMs, std::string& out
-        ) {
-            return this->readFrameDeadline(
-                socket, std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs),
+        bool readFrameStall(asio::ip::tcp::socket& socket, std::string& out) {
+            return this->readFrameImpl(
+                socket, steadyMs() + kFrameStallMs, kFrameStallMs, true,
                 this->config.transport.maxFrameBytes, out
             );
         }
 
-        bool readFrame(asio::ip::tcp::socket& socket, std::string& out) {
-            char header[4];
-            asio::error_code ec;
-            auto got = asio::read(socket, asio::buffer(header, 4), ec);
-            if (ec || got != 4)
-                return false;
-            std::uint32_t length = readU32(header);
-            if (length == 0 || length > this->config.transport.maxFrameBytes)
-                return false;
-
-            out.resize(length);
-            got = asio::read(socket, asio::buffer(out.data(), out.size()), ec);
-            return !ec && got == out.size();
+        bool writeAll(asio::ip::tcp::socket& socket, std::string_view data) {
+            std::size_t sent = 0;
+            auto deadline = steadyMs() + kWriteStallMs;
+            while (sent < data.size()) {
+                if (steadyMs() >= deadline)
+                    return false;
+                asio::error_code ec;
+                auto count = socket.write_some(asio::buffer(data.data() + sent, data.size() - sent), ec);
+                if (!ec) {
+                    sent += count;
+                    deadline = steadyMs() + kWriteStallMs;
+                    continue;
+                }
+                if (!this->transientError(ec))
+                    return false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return true;
         }
 
         bool writeFrame(asio::ip::tcp::socket& socket, std::string_view body) {
             std::string header;
             header.reserve(4);
             putU32(header, static_cast<std::uint32_t>(body.size()));
-            asio::error_code ec;
-            asio::write(socket, asio::buffer(header.data(), header.size()), ec);
-            if (ec)
-                return false;
-            asio::write(socket, asio::buffer(body.data(), body.size()), ec);
-            return !ec;
+            return this->writeAll(socket, header) && this->writeAll(socket, body);
         }
 
-        bool connectSocket(asio::ip::tcp::socket& socket, asio::ip::tcp::endpoint const& endpoint) {
-            asio::error_code ec;
-            socket.open(endpoint.protocol(), ec);
-            if (ec)
-                return false;
-            socket.non_blocking(true, ec);
-            if (ec)
-                return false;
-            socket.connect(endpoint, ec);
-            if (!ec) {
-                socket.non_blocking(false, ec);
-                return !ec;
-            }
-            if (ec != asio::error::would_block && ec != asio::error::try_again
-                && ec != asio::error::in_progress)
-                return false;
-
-            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-            while (this->running.load() && !this->stopping.load()) {
-                if (std::chrono::steady_clock::now() >= deadline)
-                    return false;
-#if defined(_WIN32)
-                WSAPOLLFD entry{ socket.native_handle(), POLLOUT, 0 };
-                int ready = ::WSAPoll(&entry, 1, 50);
-#else
-                ::pollfd entry{ socket.native_handle(), POLLOUT, 0 };
-                int ready = ::poll(&entry, 1, 50);
-#endif
-                if (ready < 0)
-                    return false;
-                if (ready == 0)
-                    continue;
-
-                int error = 0;
-#if defined(_WIN32)
-                int length = static_cast<int>(sizeof(error));
-                if (::getsockopt(socket.native_handle(), SOL_SOCKET, SO_ERROR,
-                        reinterpret_cast<char*>(&error), &length) != 0)
-                    return false;
-#else
-                socklen_t length = sizeof(error);
-                if (::getsockopt(socket.native_handle(), SOL_SOCKET, SO_ERROR, &error, &length) != 0)
-                    return false;
-#endif
-                if (error != 0)
-                    return false;
-                ec.clear();
-                socket.non_blocking(false, ec);
-                return !ec;
-            }
-            return false;
+        std::shared_ptr<Connection> connectPeer(asio::ip::tcp::endpoint const& endpoint) {
+            auto context = std::make_shared<asio::io_context>();
+            auto conn = std::make_shared<Connection>(context);
+            asio::error_code result = asio::error::operation_aborted;
+            asio::steady_timer timer(*context);
+            timer.expires_after(std::chrono::milliseconds(kConnectTimeoutMs));
+            timer.async_wait([&](asio::error_code ec) {
+                if (ec)
+                    return;
+                asio::error_code ignored;
+                conn->socket.close(ignored);
+            });
+            conn->socket.open(endpoint.protocol(), result);
+            if (result)
+                return nullptr;
+            conn->socket.async_connect(endpoint, [&](asio::error_code ec) {
+                result = ec;
+                timer.cancel();
+            });
+            context->run();
+            if (result)
+                return nullptr;
+            conn->socket.non_blocking(true, result);
+            if (result)
+                return nullptr;
+            return conn;
         }
 
         bool sendPlain(asio::ip::tcp::socket& socket, MessageType type, std::string_view payload) {
@@ -413,7 +418,49 @@ namespace LOICollection::data::sync {
         }
 
         int handshakeTimeoutBudgetMs() const noexcept {
-            return this->config.handshakeTimeoutMs >= 1000 ? this->config.handshakeTimeoutMs : 8000;
+            int value = this->config.handshakeTimeoutMs >= 500 ? this->config.handshakeTimeoutMs : 8000;
+            return std::min(value, kHandshakeStallMs);
+        }
+
+        void warnThrottled(std::string const& key, std::string const& message) {
+            auto now = steadyMs();
+            bool emit = false;
+            {
+                std::lock_guard lock(this->logMutex);
+                if (this->logThrottle.size() > kLogThrottleEntries)
+                    this->logThrottle.clear();
+                auto it = this->logThrottle.find(key);
+                if (it == this->logThrottle.end() || now - it->second >= kLogThrottleMs) {
+                    this->logThrottle[key] = now;
+                    emit = true;
+                }
+            }
+            if (emit)
+                this->runtime.logWarn(message);
+        }
+
+        bool isAllowedNode(NodeId id) const noexcept {
+            return id != 0 && (id == this->config.nodeId || this->config.findNode(id) != nullptr);
+        }
+
+        std::optional<std::array<std::uint8_t, 32>> publicKeyFor(NodeId node) const {
+            auto const* nodeCfg = this->config.findNode(node);
+            if (nodeCfg == nullptr)
+                return std::nullopt;
+            if (!nodeCfg->publicKey.empty()) {
+                auto expected = SyncCrypto::fromHex32(nodeCfg->publicKey);
+                if (expected.has_value())
+                    return expected;
+                return std::nullopt;
+            }
+            return this->trustStore.lookup(node);
+        }
+
+        bool hlcWithinWindow(Hlc const& hlc, std::int64_t nowMs) const noexcept {
+            if (this->config.maxHlcSkewMs <= 0)
+                return true;
+            auto skew = static_cast<std::int64_t>(this->config.maxHlcSkewMs);
+            return hlc.wall >= nowMs - skew && hlc.wall <= nowMs + skew;
         }
 
         int handshakeClockSkewBudgetMs() const noexcept {
@@ -480,6 +527,14 @@ namespace LOICollection::data::sync {
             return ok;
         }
 
+        bool isIpBanned(std::string const& ip) {
+            if (ip.empty())
+                return false;
+            std::lock_guard lock(this->rateMutex);
+            auto it = this->ipStates.find(ip);
+            return it != this->ipStates.end() && it->second.banUntil > steadyMs();
+        }
+
         bool checkIngressRateLimit(std::string const& ip) {
             if (ip.empty())
                 return false;
@@ -498,12 +553,12 @@ namespace LOICollection::data::sync {
                 entry.lastRefill = now;
                 entry.tokens = 16.0;
             }
-            if (entry.banUntil > now)
-                return false;
-
+            bool banned = entry.banUntil > now;
             double elapsed = static_cast<double>(now - entry.lastRefill) / 1000.0;
             if (elapsed > 0.0) {
-                entry.tokens = std::min(16.0, entry.tokens + elapsed * 8.0);
+                double rate = banned ? 1000.0 / static_cast<double>(kProbationIntervalMs) : 8.0;
+                double cap = banned ? 1.0 : 16.0;
+                entry.tokens = std::min(cap, entry.tokens + elapsed * rate);
                 entry.lastRefill = now;
             }
             if (entry.tokens < 1.0)
@@ -522,19 +577,24 @@ namespace LOICollection::data::sync {
                 entry.lastRefill = now;
             entry.failures += 1;
             if (entry.failures >= 5) {
-                entry.banUntil = now + 60000;
                 entry.failures = 0;
+                entry.banUntil = now + kBanDurationMs;
+                entry.tokens = 1.0;
+                entry.lastRefill = now;
             }
         }
 
         void recordAuthSuccess(std::string const& ip) {
             if (ip.empty())
                 return;
+            auto now = steadyMs();
             std::lock_guard lock(this->rateMutex);
             auto it = this->ipStates.find(ip);
             if (it != this->ipStates.end()) {
                 it->second.failures = 0;
                 it->second.banUntil = 0;
+                it->second.tokens = 16.0;
+                it->second.lastRefill = now;
             }
         }
 
@@ -827,14 +887,11 @@ namespace LOICollection::data::sync {
                         : 0;
                     conn->queueCv.notify_all();
                 }
-                std::string header;
-                header.reserve(4);
-                putU32(header, static_cast<std::uint32_t>(body.size()));
-                asio::error_code ec;
-                asio::write(conn->socket, asio::buffer(header.data(), header.size()), ec);
-                if (!ec)
-                    asio::write(conn->socket, asio::buffer(body.data(), body.size()), ec);
-                if (ec) {
+                std::string frame;
+                frame.reserve(body.size() + 4);
+                putU32(frame, static_cast<std::uint32_t>(body.size()));
+                frame.append(body);
+                if (!this->writeAll(conn->socket, frame)) {
                     conn->close();
                     break;
                 }
@@ -845,7 +902,7 @@ namespace LOICollection::data::sync {
         void readerLoop(std::shared_ptr<Connection> conn) {
             while (conn->alive) {
                 std::string body;
-                if (!this->readFrame(conn->socket, body))
+                if (!this->readFrameStall(conn->socket, body))
                     break;
                 conn->lastSeen = steadyMs();
                 auto frame = conn->session.open(body);
@@ -1157,6 +1214,15 @@ namespace LOICollection::data::sync {
                 return;
             }
 
+            if (decoded->nodeId != conn->nodeId) {
+                this->warnThrottled(
+                    "sender:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected message with mismatched sender identity from node "
+                    + std::to_string(decoded->nodeId)
+                );
+                return;
+            }
+
             switch (frame.type) {
                 case MessageType::Ready: {
                     bool match = false;
@@ -1183,7 +1249,7 @@ namespace LOICollection::data::sync {
                 case MessageType::Ack: this->handleAck(conn, *decoded); break;
                 case MessageType::SchemaList: this->handleSchemaList(conn, *decoded); break;
                 case MessageType::SnapshotRequest: this->handleSnapshotRequest(conn, *decoded); break;
-                case MessageType::SnapshotBegin: break;
+                case MessageType::SnapshotBegin: this->handleSnapshotBegin(conn, *decoded); break;
                 case MessageType::SnapshotChunk: this->handleSnapshotChunk(conn, *decoded); break;
                 case MessageType::SnapshotEnd: this->handleSnapshotEnd(conn, *decoded); break;
                 case MessageType::Error:
@@ -1199,11 +1265,27 @@ namespace LOICollection::data::sync {
         }
 
         void handleVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+            if (message.nodeId != conn->nodeId) {
+                this->warnThrottled(
+                    "vote-ident:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected vote request with mismatched candidate from node "
+                    + std::to_string(conn->nodeId)
+                );
+                return;
+            }
             std::uint64_t ourSeq = this->localMaxSeq();
             SyncMessage response;
             response.nodeId = this->config.nodeId;
             {
                 std::lock_guard lock(this->controlMutex);
+                if (message.term > this->term && message.term - this->term > kMaxTermJump) {
+                    this->warnThrottled(
+                        "vote-term:" + std::to_string(conn->nodeId),
+                        "DatabaseSync rejected vote request with excessive term jump from node "
+                        + std::to_string(conn->nodeId)
+                    );
+                    return;
+                }
                 if (message.term > this->term) {
                     this->term = message.term;
                     this->isLeader = false;
@@ -1228,9 +1310,25 @@ namespace LOICollection::data::sync {
         }
 
         void handleVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+            if (message.nodeId != conn->nodeId) {
+                this->warnThrottled(
+                    "vote-resp-ident:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected vote response with mismatched identity from node "
+                    + std::to_string(conn->nodeId)
+                );
+                return;
+            }
             std::vector<Task> tasks;
             {
                 std::lock_guard lock(this->controlMutex);
+                if (message.term > this->term && message.term - this->term > kMaxTermJump) {
+                    this->warnThrottled(
+                        "vote-resp-term:" + std::to_string(conn->nodeId),
+                        "DatabaseSync rejected vote response with excessive term jump from node "
+                        + std::to_string(conn->nodeId)
+                    );
+                    return;
+                }
                 if (message.term > this->term) {
                     this->stepDownLocked(message.term);
                 } else if (!this->isLeader && message.term == this->term && message.flag
@@ -1249,24 +1347,37 @@ namespace LOICollection::data::sync {
         }
 
         void handleHeartbeat(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+            if (message.leaderId != message.nodeId || message.nodeId != conn->nodeId) {
+                this->warnThrottled(
+                    "heartbeat-leader:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected heartbeat with mismatched leader identity from node "
+                    + std::to_string(conn->nodeId)
+                );
+                return;
+            }
             SyncMessage ack;
             {
                 std::lock_guard lock(this->controlMutex);
                 if (message.term < this->term)
                     return;
-                if (message.term > this->term || message.leaderId != this->config.nodeId) {
-                    if (this->isLeader && message.nodeId != this->config.nodeId)
-                        this->isLeader = false;
-                    if (message.term > this->term) {
-                        this->term = message.term;
-                        this->votedFor = 0;
-                    }
-                    this->leaderId = message.leaderId;
-                    this->epoch = message.epoch;
-                    this->electionDeadline = this->nextElectionDeadline();
-                } else {
-                    this->electionDeadline = this->nextElectionDeadline();
+                if (message.term > this->term && message.term - this->term > kMaxTermJump) {
+                    this->warnThrottled(
+                        "heartbeat-term:" + std::to_string(conn->nodeId),
+                        "DatabaseSync rejected heartbeat with excessive term jump from node "
+                        + std::to_string(conn->nodeId)
+                    );
+                    return;
                 }
+                if (this->isLeader && message.term <= this->term)
+                    return;
+                if (message.term > this->term) {
+                    this->term = message.term;
+                    this->votedFor = 0;
+                }
+                this->isLeader = false;
+                this->leaderId = message.leaderId;
+                this->epoch = message.epoch;
+                this->electionDeadline = this->nextElectionDeadline();
                 ack.term = this->term;
                 ack.epoch = this->epoch;
                 ack.leaderId = this->leaderId;
@@ -1275,11 +1386,59 @@ namespace LOICollection::data::sync {
             this->sendMessage(conn, MessageType::HeartbeatAck, ack);
         }
 
+        bool validTreeEdgesLocked(
+            std::vector<std::pair<NodeId, NodeId>> const& edges, NodeId leader
+        ) const {
+            std::unordered_map<NodeId, NodeId> parents;
+            for (auto const& [node, parent] : edges) {
+                if (!this->isAllowedNode(node) || !this->isAllowedNode(parent))
+                    return false;
+                if (node == parent || node == leader)
+                    return false;
+                if (!parents.emplace(node, parent).second)
+                    return false;
+            }
+            for (auto const& [node, parent] : edges) {
+                NodeId current = parent;
+                std::size_t steps = 0;
+                while (current != leader) {
+                    auto it = parents.find(current);
+                    if (it == parents.end() || ++steps > parents.size())
+                        return false;
+                    current = it->second;
+                }
+            }
+            return true;
+        }
+
         void handleTreeUpdate(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-            (void)conn;
+            if (message.leaderId != message.nodeId || message.leaderId != conn->nodeId) {
+                this->warnThrottled(
+                    "tree-leader:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected tree update with mismatched leader identity from node "
+                    + std::to_string(conn->nodeId)
+                );
+                return;
+            }
             std::lock_guard lock(this->controlMutex);
             if (message.term < this->term)
                 return;
+            if (message.term > this->term && message.term - this->term > kMaxTermJump) {
+                this->warnThrottled(
+                    "tree-term:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected tree update with excessive term jump from node "
+                    + std::to_string(conn->nodeId)
+                );
+                return;
+            }
+            if (!this->validTreeEdgesLocked(message.tree, message.leaderId)) {
+                this->warnThrottled(
+                    "tree-edges:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected tree update with invalid edges from node "
+                    + std::to_string(conn->nodeId)
+                );
+                return;
+            }
             if (message.term > this->term) {
                 this->term = message.term;
                 this->votedFor = 0;
@@ -1308,6 +1467,14 @@ namespace LOICollection::data::sync {
         }
 
         void handleLeaseRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+            if (message.origin != conn->nodeId) {
+                this->warnThrottled(
+                    "lease-origin:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected lease request for foreign origin from node "
+                    + std::to_string(conn->nodeId)
+                );
+                return;
+            }
             std::uint64_t grantedEpoch = 0;
             bool leader = false;
             {
@@ -1434,23 +1601,41 @@ namespace LOICollection::data::sync {
         ) {
             if (changeSet.origin == 0 || changeSet.seq == 0)
                 return;
-            if (changeSet.origin == this->config.nodeId || this->config.findNode(changeSet.origin) == nullptr) {
-                this->runtime.logWarn(
+            if (changeSet.origin == this->config.nodeId)
+                return;
+            if (this->config.findNode(changeSet.origin) == nullptr) {
+                this->warnThrottled(
+                    "origin:" + std::to_string(changeSet.origin),
                     "DatabaseSync rejected changeset from unauthorized origin "
                     + std::to_string(changeSet.origin)
                 );
                 return;
             }
-            if (this->config.maxHlcSkewMs > 0) {
-                auto nowMs = HlcClock::nowMilliseconds();
-                auto skew = static_cast<std::int64_t>(this->config.maxHlcSkewMs);
-                if (changeSet.hlc.wall < nowMs - skew || changeSet.hlc.wall > nowMs + skew) {
-                    this->runtime.logWarn(
-                        "DatabaseSync rejected changeset with out-of-window HLC from origin "
-                        + std::to_string(changeSet.origin) + " wall " + std::to_string(changeSet.hlc.wall)
-                    );
-                    return;
-                }
+            auto publicKey = this->publicKeyFor(changeSet.origin);
+            if (!publicKey.has_value()) {
+                this->warnThrottled(
+                    "origin-key:" + std::to_string(changeSet.origin),
+                    "DatabaseSync dropped changeset without pinned key for origin "
+                    + std::to_string(changeSet.origin)
+                );
+                return;
+            }
+            if (!verifyChangeSetSignature(dataset.name, changeSet, *publicKey)) {
+                this->warnThrottled(
+                    "origin-sig:" + std::to_string(conn->nodeId) + ":" + std::to_string(changeSet.origin),
+                    "DatabaseSync rejected changeset with invalid signature from node "
+                    + std::to_string(conn->nodeId) + " claiming origin "
+                    + std::to_string(changeSet.origin)
+                );
+                return;
+            }
+            if (!this->hlcWithinWindow(changeSet.hlc, HlcClock::nowMilliseconds())) {
+                this->warnThrottled(
+                    "origin-hlc:" + std::to_string(changeSet.origin),
+                    "DatabaseSync rejected changeset with out-of-window HLC from origin "
+                    + std::to_string(changeSet.origin)
+                );
+                return;
             }
 
             auto src = this->sourceFor(dataset);
@@ -1566,6 +1751,13 @@ namespace LOICollection::data::sync {
             this->sendMessage(conn, MessageType::ChangeBatch, std::move(batch));
         }
 
+        std::uint64_t newSnapshotToken() const {
+            auto nonce = SyncCrypto::randomNonce();
+            std::uint64_t token = 0;
+            std::memcpy(&token, nonce.data(), sizeof(token));
+            return token == 0 ? 1 : token;
+        }
+
         void handleSnapshotRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
             {
                 std::lock_guard lock(conn->dataMutex);
@@ -1599,9 +1791,11 @@ namespace LOICollection::data::sync {
             if (appliedSnapshot.has_value())
                 appliedAtStart = std::move(appliedSnapshot.value());
 
+            auto token = this->newSnapshotToken();
             SyncMessage begin;
             begin.dataset = dataset->name;
             begin.nodeId = this->config.nodeId;
+            begin.valueA = token;
             begin.hlc = this->runtime.nextHlc(dataset->name);
             {
                 std::lock_guard lock(this->controlMutex);
@@ -1641,6 +1835,7 @@ namespace LOICollection::data::sync {
                 SyncMessage chunkMessage;
                 chunkMessage.dataset = dataset->name;
                 chunkMessage.nodeId = this->config.nodeId;
+                chunkMessage.valueA = token;
                 {
                     std::lock_guard lock(this->controlMutex);
                     chunkMessage.term = this->term;
@@ -1654,6 +1849,7 @@ namespace LOICollection::data::sync {
             SyncMessage end;
             end.dataset = dataset->name;
             end.nodeId = this->config.nodeId;
+            end.valueA = token;
             {
                 std::lock_guard lock(this->controlMutex);
                 end.term = this->term;
@@ -1664,10 +1860,92 @@ namespace LOICollection::data::sync {
             this->sendMessage(conn, MessageType::SnapshotEnd, std::move(end));
         }
 
+        void handleSnapshotBegin(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+            if (message.dataset.empty() || message.valueA == 0)
+                return;
+            bool rejected = false;
+            {
+                std::lock_guard lock(conn->dataMutex);
+                auto it = conn->snapshots.find(message.dataset);
+                if (it == conn->snapshots.end() || !it->second.awaitingBegin) {
+                    rejected = true;
+                } else {
+                    it->second.token = message.valueA;
+                    it->second.awaitingBegin = false;
+                    it->second.receiving = true;
+                    it->second.updatedAt = steadyMs();
+                }
+            }
+            if (rejected)
+                this->warnThrottled(
+                    "snap-begin:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected unsolicited snapshot begin from node "
+                    + std::to_string(conn->nodeId)
+                );
+        }
+
+        bool validSnapshotChunk(
+            std::shared_ptr<Connection> const& conn, SyncMessage const& message, std::int64_t nowMs
+        ) const {
+            if (message.changeSets.empty())
+                return false;
+            auto skew = static_cast<std::int64_t>(this->config.maxHlcSkewMs);
+            for (auto const& changeSet : message.changeSets) {
+                if (changeSet.origin != conn->nodeId || changeSet.seq != 0)
+                    return false;
+                if (!this->hlcWithinWindow(changeSet.hlc, nowMs))
+                    return false;
+                for (auto const& row : changeSet.rows) {
+                    if (row.origin != 0 && !this->isAllowedNode(row.origin))
+                        return false;
+                    if (row.hlc.wall != 0 && this->config.maxHlcSkewMs > 0
+                        && row.hlc.wall > nowMs + skew)
+                        return false;
+                    for (auto const& version : row.versions) {
+                        if (version.node != 0 && !this->isAllowedNode(version.node))
+                            return false;
+                        if (this->config.maxHlcSkewMs > 0 && version.wall > nowMs + skew)
+                            return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         void handleSnapshotChunk(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+            if (message.dataset.empty())
+                return;
             auto* dataset = this->runtime.dataset(message.dataset);
             if (dataset == nullptr)
                 return;
+
+            bool rejected = false;
+            {
+                std::lock_guard lock(conn->dataMutex);
+                auto it = conn->snapshots.find(message.dataset);
+                if (it == conn->snapshots.end() || !it->second.receiving
+                    || it->second.token == 0 || it->second.token != message.valueA) {
+                    rejected = true;
+                } else {
+                    it->second.updatedAt = steadyMs();
+                }
+            }
+            if (rejected) {
+                this->warnThrottled(
+                    "snap-chunk:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected snapshot chunk without active session from node "
+                    + std::to_string(conn->nodeId)
+                );
+                return;
+            }
+            if (!this->validSnapshotChunk(conn, message, HlcClock::nowMilliseconds())) {
+                this->warnThrottled(
+                    "snap-chunk-data:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected snapshot chunk with invalid origin or version from node "
+                    + std::to_string(conn->nodeId)
+                );
+                return;
+            }
 
             auto src = this->sourceFor(*dataset);
             if (!src)
@@ -1676,7 +1954,8 @@ namespace LOICollection::data::sync {
             for (auto const& changeSet : message.changeSets) {
                 auto result = src->applyBatch(*dataset, changeSet, false, false);
                 if (!result.has_value())
-                    this->runtime.logWarn(
+                    this->warnThrottled(
+                        "snap-apply:" + std::to_string(conn->nodeId),
                         "DatabaseSync snapshot chunk apply failed for " + dataset->name + ": "
                         + result.error().message()
                     );
@@ -1684,9 +1963,41 @@ namespace LOICollection::data::sync {
         }
 
         void handleSnapshotEnd(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+            if (message.dataset.empty())
+                return;
             auto* dataset = this->runtime.dataset(message.dataset);
             if (dataset == nullptr)
                 return;
+
+            bool rejected = false;
+            {
+                std::lock_guard lock(conn->dataMutex);
+                auto it = conn->snapshots.find(message.dataset);
+                if (it == conn->snapshots.end() || !it->second.receiving
+                    || it->second.token == 0 || it->second.token != message.valueA) {
+                    rejected = true;
+                } else {
+                    it->second.receiving = false;
+                    it->second.updatedAt = steadyMs();
+                }
+            }
+            if (rejected) {
+                this->warnThrottled(
+                    "snap-end:" + std::to_string(conn->nodeId),
+                    "DatabaseSync rejected snapshot end without active session from node "
+                    + std::to_string(conn->nodeId)
+                );
+                return;
+            }
+
+            std::vector<std::pair<OriginId, Seq>> accepted;
+            for (auto const& [origin, seq] : message.applied) {
+                if (origin == 0 || origin == this->config.nodeId || seq == 0)
+                    continue;
+                if (!this->isAllowedNode(origin))
+                    continue;
+                accepted.emplace_back(origin, seq);
+            }
 
             auto src = this->sourceFor(*dataset);
             if (!src)
@@ -1695,9 +2006,10 @@ namespace LOICollection::data::sync {
             {
                 std::lock_guard applyLock(this->applyMutex);
                 ApplyGuard guard;
-                auto written = src->writeAppliedBatch(*dataset, message.applied);
+                auto written = src->writeAppliedBatch(*dataset, accepted);
                 if (!written.has_value()) {
-                    this->runtime.logWarn(
+                    this->warnThrottled(
+                        "snap-finalize:" + std::to_string(conn->nodeId),
                         "DatabaseSync snapshot finalize failed: " + written.error().message()
                     );
                     return;
@@ -1734,6 +2046,8 @@ namespace LOICollection::data::sync {
                 auto& applied = conn->peerApplied[dataset.name];
                 auto& sent = conn->sentMax[dataset.name];
                 for (auto const& extent : extents.value()) {
+                    if (extent.origin == conn->nodeId)
+                        continue;
                     Seq peer = 0;
                     if (auto it = applied.find(extent.origin); it != applied.end())
                         peer = it->second;
@@ -1811,10 +2125,17 @@ namespace LOICollection::data::sync {
 
                 {
                     std::lock_guard lock(conn->dataMutex);
+                    auto& session = conn->snapshots[dataset.name];
+                    if ((session.awaitingBegin || session.receiving)
+                        && now - session.updatedAt < kSnapshotSessionMs)
+                        return;
                     auto& last = conn->lastSnapshotRequest[dataset.name];
                     if (now - last < 5000)
                         return;
                     last = now;
+                    session = Connection::SnapshotSession{};
+                    session.awaitingBegin = true;
+                    session.updatedAt = now;
                 }
 
                 SyncMessage request;
@@ -1950,6 +2271,11 @@ namespace LOICollection::data::sync {
 
         void tick() {
             int64_t now = steadyMs();
+            auto conns = this->connectionSnapshot();
+            for (auto const& conn : conns) {
+                if (conn && conn->alive && now - conn->lastSeen > kIdleTimeoutMs)
+                    conn->close();
+            }
             this->reapConnections();
 
             std::vector<Task> tasks;
@@ -2033,7 +2359,7 @@ namespace LOICollection::data::sync {
                 auto address = asio::ip::make_address(node.address, ec);
                 std::vector<asio::ip::tcp::endpoint> endpoints;
                 if (ec) {
-                    asio::ip::tcp::resolver resolver(this->io);
+                    asio::ip::tcp::resolver resolver(*this->io);
                     auto resolved = resolver.resolve(node.address, std::to_string(node.port), ec);
                     if (ec) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(1000));
@@ -2045,87 +2371,86 @@ namespace LOICollection::data::sync {
                     endpoints.emplace_back(address, node.port);
                 }
 
-                std::shared_ptr<asio::ip::tcp::socket> socket;
-                bool connected = false;
+                std::shared_ptr<Connection> conn;
                 for (auto const& endpoint : endpoints) {
                     if (!this->running.load() || this->stopping.load())
                         break;
-                    auto candidate = std::make_shared<asio::ip::tcp::socket>(this->io);
-                    if (!this->connectSocket(*candidate, endpoint))
+                    auto candidate = this->connectPeer(endpoint);
+                    if (!candidate)
                         continue;
-                    socket = std::move(candidate);
-                    connected = true;
+                    conn = std::move(candidate);
                     break;
                 }
-                if (!connected || !socket) {
+                if (!conn) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(500));
                     continue;
                 }
 
-                SecureSession session;
-                if (!this->initiatorHandshake(*socket, node.id, session)) {
+                if (!this->initiatorHandshake(conn->socket, node.id, conn->session)) {
                     asio::error_code ignored;
-                    socket->close(ignored);
+                    conn->socket.close(ignored);
                     std::this_thread::sleep_for(std::chrono::milliseconds(500));
                     continue;
                 }
 
-                auto conn = std::make_shared<Connection>(this->io);
                 conn->nodeId = node.id;
-                conn->socket = std::move(*socket);
-                conn->session = std::move(session);
                 this->attachConnection(conn);
             }
         }
 
-        void handleAccepted(asio::ip::tcp::socket socket) {
-            std::string remoteIp = socketRemoteAddress(socket);
-            SecureSession session;
+        void handleAccepted(std::string const& remoteIp, asio::ip::tcp::socket socket) {
+            auto conn = std::make_shared<Connection>(this->io);
+            conn->socket = std::move(socket);
             NodeId remote = 0;
             bool ok = false;
             try {
-                ok = this->responderHandshake(socket, remote, session);
+                ok = this->responderHandshake(conn->socket, remote, conn->session);
             } catch (...) {
                 ok = false;
             }
             if (!ok) {
                 this->recordAuthFailure(remoteIp);
                 asio::error_code ignored;
-                socket.close(ignored);
+                conn->socket.close(ignored);
                 return;
             }
 
             this->recordAuthSuccess(remoteIp);
-            auto conn = std::make_shared<Connection>(this->io);
             conn->nodeId = remote;
-            conn->socket = std::move(socket);
-            conn->session = std::move(session);
             this->attachConnection(conn);
         }
 
-        void handleAcceptedGuarded(asio::ip::tcp::socket socket) {
+        void handleAcceptedGuarded(std::string remoteIp, asio::ip::tcp::socket socket) {
             try {
-                this->handleAccepted(std::move(socket));
+                this->handleAccepted(remoteIp, std::move(socket));
             } catch (...) {
             }
             {
                 std::lock_guard lock(this->workersMutex);
                 if (this->activeHandshakes > 0)
                     this->activeHandshakes -= 1;
+                auto it = this->handshakeByIp.find(remoteIp);
+                if (it != this->handshakeByIp.end() && --it->second <= 0)
+                    this->handshakeByIp.erase(it);
             }
             this->workersCv.notify_all();
         }
 
-        bool spawnHandshakeWorker(asio::ip::tcp::socket socket) {
+        bool spawnHandshakeWorker(std::string const& ip, asio::ip::tcp::socket socket) {
             {
                 std::lock_guard lock(this->workersMutex);
-                if (this->activeHandshakes >= this->config.maxConcurrentHandshakes)
+                int limit = this->isIpBanned(ip) ? 1 : kMaxHandshakesPerIp;
+                auto it = this->handshakeByIp.find(ip);
+                int activeIp = it == this->handshakeByIp.end() ? 0 : it->second;
+                if (this->activeHandshakes >= this->config.maxConcurrentHandshakes
+                    || activeIp >= limit)
                     return false;
                 this->activeHandshakes += 1;
+                this->handshakeByIp[ip] = activeIp + 1;
             }
             try {
-                std::thread([this, socket = std::move(socket)]() mutable -> void {
-                    this->handleAcceptedGuarded(std::move(socket));
+                std::thread([this, ip, socket = std::move(socket)]() mutable -> void {
+                    this->handleAcceptedGuarded(ip, std::move(socket));
                 }).detach();
                 return true;
             } catch (...) {
@@ -2133,6 +2458,9 @@ namespace LOICollection::data::sync {
                     std::lock_guard lock(this->workersMutex);
                     if (this->activeHandshakes > 0)
                         this->activeHandshakes -= 1;
+                    auto it = this->handshakeByIp.find(ip);
+                    if (it != this->handshakeByIp.end() && --it->second <= 0)
+                        this->handshakeByIp.erase(it);
                 }
                 this->workersCv.notify_all();
                 return false;
@@ -2144,7 +2472,7 @@ namespace LOICollection::data::sync {
             this->acceptor->non_blocking(true, ec);
 
             while (this->running.load() && !this->stopping.load()) {
-                asio::ip::tcp::socket socket(this->io);
+                asio::ip::tcp::socket socket(*this->io);
                 this->acceptor->accept(socket, ec);
                 if (ec) {
                     if (this->stopping.load() || !this->running.load())
@@ -2158,13 +2486,11 @@ namespace LOICollection::data::sync {
                 }
 
                 asio::error_code ignored;
-                socket.non_blocking(false, ignored);
+                socket.non_blocking(true, ignored);
                 std::string remoteIp = socketRemoteAddress(socket);
-                if (!this->checkIngressRateLimit(remoteIp) || !this->spawnHandshakeWorker(std::move(socket))) {
-                    asio::error_code closeEc;
-                    socket.close(closeEc);
+                if (!this->checkIngressRateLimit(remoteIp)
+                    || !this->spawnHandshakeWorker(remoteIp, std::move(socket)))
                     continue;
-                }
             }
         }
 
@@ -2225,7 +2551,7 @@ namespace LOICollection::data::sync {
         if (ec)
             return ll::makeStringError("invalid database sync bind address: " + this->mImpl->config.bindAddress);
 
-        this->mImpl->acceptor = std::make_unique<asio::ip::tcp::acceptor>(this->mImpl->io);
+        this->mImpl->acceptor = std::make_unique<asio::ip::tcp::acceptor>(*this->mImpl->io);
         this->mImpl->acceptor->open(asio::ip::tcp::v4(), ec);
         if (!ec)
             ec = this->mImpl->acceptor->set_option(asio::socket_base::reuse_address(true), ec);

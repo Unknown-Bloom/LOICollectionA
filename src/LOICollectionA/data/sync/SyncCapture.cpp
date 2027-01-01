@@ -131,7 +131,7 @@ namespace LOICollection::data::sync {
                 auto identity = runtime.ensureNodeIdentity();
                 if (!identity.has_value())
                     return ll::forwardError(identity.error());
-                signChangeSet(changeSet, *identity);
+                signChangeSet(dataset.name, changeSet, *identity);
 
                 auto encoded = encodeChangeSet(changeSet);
                 if (!encoded.has_value())

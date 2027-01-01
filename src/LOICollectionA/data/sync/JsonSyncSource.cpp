@@ -1144,7 +1144,7 @@ namespace LOICollection::data::sync {
                             auto identity = SyncRuntime::getInstance().ensureNodeIdentity();
                             if (!identity.has_value())
                                 return ll::forwardError(identity.error());
-                            signChangeSet(filtered, *identity);
+                            signChangeSet(dataset.name, filtered, *identity);
                         } else {
                             filtered.signature = changeSet.signature;
                         }
@@ -1667,7 +1667,7 @@ namespace LOICollection::data::sync {
                         auto identity = SyncRuntime::getInstance().ensureNodeIdentity();
                         if (!identity.has_value())
                             return ll::forwardError(identity.error());
-                        signChangeSet(cs, *identity);
+                        signChangeSet(dataset.name, cs, *identity);
 
                         auto encoded = encodeChangeSet(cs);
                         if (!encoded.has_value())

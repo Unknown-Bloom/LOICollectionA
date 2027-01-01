@@ -92,10 +92,12 @@ Capture happens when the outermost `WriteBatch` commits, inside the same SQLite 
 - `_sync_journal(origin, seq, hlc_wall, hlc_logic, payload)` stores the originally encoded `ChangeSet`, serving both as a resend source and as the basis for a new node to catch up.
 - `_sync_applied(origin, seq)` records the largest contiguous sequence applied from each origin; changes with `seq <= applied` are dropped, making duplicate delivery and reconnects idempotent.
 - The data plane applies changes serially per origin; a node forwards a change to its children only after applying it, avoiding out-of-order propagation.
+- **ChangeSet author signature**: every `ChangeSet` carries a 64-byte Ed25519 signature over a domain-separated payload of the dataset name, `origin`, `seq`, HLC and every row (cells, row-level origin/HLC and per-cell `CellVersion`). The writer signs with its `SyncRuntime` identity, relays forward the signature untouched, and receivers verify it against the pinned public key of `ChangeSet.origin`; missing, mismatching or unpinned keys cause the batch to be dropped. An `origin` therefore cannot be impersonated by another node, and a signature cannot be replayed across datasets.
 
 ### 3.4 Snapshots and Journal Trimming
 
 - When a node is too far behind and the needed range has already been trimmed, it sends `SnapshotRequest` to a peer, which streams the current row set of each table in chunks as `SnapshotBegin -> SnapshotChunk -> SnapshotEnd`; snapshot rows are also merged by cell-level LWW and applied idempotently.
+- **Snapshot session state machine**: a receiver accepts `SnapshotBegin` only after it has issued a `SnapshotRequest`, binding the session to a random token; subsequent `SnapshotChunk` and `SnapshotEnd` frames must carry the same token while the session is receiving, otherwise they are rejected with throttled warnings. Chunk `ChangeSet.origin` must equal the serving peer, row-level origins and `CellVersion.node` must be in `Nodes`, and HLCs may not lead the local window. The `applied` vector in `SnapshotEnd` is filtered to whitelisted, non-local, non-zero origins before it is written atomically when the session completes. Sessions expire after 30 seconds without progress so a fresh request can be issued.
 - The leader periodically computes a trim watermark: for each `origin`, it takes the minimum applied sequence across itself and all known nodes, trims journal entries below that watermark, and respects `Journal.RetentionHours` / `Journal.MaxEntries`.
 - Trimming happens only on the leader and requires applied vectors from all nodes; unknown nodes never cause journal entries to be dropped by mistake.
 
@@ -153,7 +155,7 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
     "HandshakeTimeoutMs": 8000,
     "MaxConcurrentHandshakes": 64,
     "HandshakeClockSkewMs": 60000,
-    "MaxHlcSkewMs": 300000,
+    "MaxHlcSkewMs": 60000,
     "Nodes": [
         { "NodeId": 1, "Address": "127.0.0.1", "Port": 24457, "PublicKey": "" }
     ],
@@ -178,12 +180,12 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 | `Enabled` | `false` | Whether database sync is enabled |
 | `NodeId` | `1` | Unique ID of this node; must appear in `Nodes` and be non-zero |
 | `BindAddress` / `Port` | `127.0.0.1` / `24457` | Listen address and port of this node |
-| `Secret` | empty | Pre-shared key (PSK) factor; at least 32 bytes when enabled and identical on all nodes. Generate a high-entropy value with `openssl rand -hex 32` |
+| `Secret` | empty | Pre-shared key (PSK) factor; at least 32 bytes when enabled and it must pass an entropy check (at least 10 distinct characters and Shannon entropy >= 3.5, otherwise startup is refused); identical on all nodes. Generate a high-entropy value with `openssl rand -hex 32` |
 | `TrustOnFirstUse` | `true` | Allow pinning a peer's public key on first verified handshake (signature + PSK); when `false`, only keys in `Nodes.PublicKey` or `trusted_nodes.json` are accepted |
-| `HandshakeTimeoutMs` | `8000` | Total handshake time budget in ms (min 1000); shared deadline is never extended by slow trickles |
+| `HandshakeTimeoutMs` | `8000` | Per-frame stall budget during the handshake in ms (config must be >= 1000; the effective value is min(value, 800)), slow trickles cannot extend it |
 | `MaxConcurrentHandshakes` | `64` | Maximum simultaneous in-progress handshakes; excess connections are closed immediately |
 | `HandshakeClockSkewMs` | `60000` | Maximum allowed handshake timestamp skew in ms; out-of-window timestamps and replayed nonces are rejected |
-| `MaxHlcSkewMs` | `300000` | Maximum allowed wall-clock offset of remote change HLCs in ms; out-of-window batches are rejected to prevent clock poisoning (0 disables) |
+| `MaxHlcSkewMs` | `60000` | Maximum allowed wall-clock offset of remote change HLCs in ms; out-of-window batches are rejected to prevent clock poisoning (0 disables) |
 | `Nodes` | `[]` | Static cluster membership; each entry has `NodeId`, `Address`, `Port`, and optional `PublicKey` (64 hex chars of peer Ed25519 key); must include this node |
 | `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite datasets as `data:<file stem>` (e.g. `data:settings`; legacy bare names like `settings` are normalized automatically), JSON datasets as `json:cdk` / `json:notice` / `json:script` / `json:playerdata` (must be added explicitly; not in defaults) |
 | `PlayerShards` | `64` | Number of player lease shards; `xuid` is hashed into a shard |
@@ -273,9 +275,17 @@ Every connection generates a fresh ephemeral **X25519 ECDHE** keypair and wipes 
 
 ### 7.4 Ingress DoS hardening and data-plane controls
 
-- **Handshake ingress protection**: handshake frames are capped at **64 KiB** (actual handshakes are a few hundred bytes); receive buffers grow in chunks proportional to **bytes actually received** rather than pre-allocating declared lengths; one **shared handshake deadline** (`HandshakeTimeoutMs`) prevents Slowloris drip-feeds from extending timeouts; concurrent handshakes are capped (`MaxConcurrentHandshakes`), and per-source IP token-bucket rate limiting (burst 16, 8/s) plus temporary bans (60s after 5 failed handshakes) apply, with bounded state-map cleanup.
+- **Handshake ingress protection**: handshake frames are capped at **64 KiB** (actual handshakes are a few hundred bytes); receive buffers grow in chunks proportional to **bytes actually received** rather than pre-allocating declared lengths; per-frame reads stall out after `min(HandshakeTimeoutMs, 800)` ms, so Slowloris drip-feeds cannot keep a handshake alive; concurrent handshakes are capped globally (`MaxConcurrentHandshakes`) and to 2 per source IP (`kMaxHandshakesPerIp`), with per-source IP token-bucket rate limiting (burst 16, 8/s) plus temporary bans (60s after 5 failed handshakes) and bounded state-map cleanup. Banned IPs are not locked out outright: they enter a probation channel (one token every 2 seconds) and are unbanned immediately once a handshake with valid credentials succeeds, so legitimate nodes behind a shared NAT are not collateral damage.
 - **Thread and exception safety**: handshake workers use `detach` with an active-count condition variable rather than an ever-growing `std::vector<std::thread>`; `stop()` waits for in-flight handshakes to exit before tearing down state. Worker entry points catch all exceptions so malformed inputs or resource errors cannot trigger `std::terminate`.
 - **Data-plane controls**: frames require strictly contiguous `seq` and valid AEAD tags. Remote change origins must be in `Nodes` and self-origin loops from our own `nodeId` are rejected; change batches whose HLC wall clock deviates from local time by more than `MaxHlcSkewMs` are rejected to prevent clock-poisoning lockups. Server-side `SnapshotRequest` handling is throttled to at most one snapshot per dataset per 2 seconds per connection. Restricting source IPs to cluster peers via firewall/security groups is still strongly recommended.
+- **Long-lived connection lifecycle**: frames are read in real 16 KiB chunks with a 1.5-second stall timeout per chunk (`kFrameStallMs`), so a peer that declares a huge frame without sending the body is disconnected without any pre-allocation; writes stall out after 5 seconds, and connections that deliver no frame for 60 seconds are reaped; warnings are throttled to one per key per 5 seconds so attack traffic cannot flood the log disk.
+
+### 7.5 Control-plane identity binding
+
+- `VoteRequest` / `VoteResponse` must carry `nodeId` equal to the authenticated connection identity `conn->nodeId`, and `Heartbeat` must have both `nodeId` and `leaderId` equal to it; any mismatch is dropped with a throttled warning, so an authenticated peer cannot forge another node's candidacy or impersonate the leader.
+- `TreeUpdate` is accepted only from the leader itself (`leaderId == nodeId == conn->nodeId`), and every edge must stay inside the `Nodes` whitelist, be loop-free, duplicate-free, and trace back to the leader; invalid trees never rewrite the local parent or children.
+- A single control message may raise the local term by at most 4 (`kMaxTermJump`); larger jumps are rejected so a malicious node cannot disrupt a healthy leader by repeatedly forcing huge terms.
+- `LeaseRequest` must carry `origin` equal to the connection identity; every origin-based decision in snapshot and delta handling only recognises nodes inside the `Nodes` whitelist.
 
 ## 8. Operations and Troubleshooting
 
@@ -319,7 +329,7 @@ Common issues:
 - `SyncProtocolTest`: `ChangeSet` / `SyncMessage` encode-decode round trips, `SecureSession` rejection of tampered frames and replays;
 - `SyncStorageTest`: outer transaction merging nested savepoints and discarding on rollback, convergence between two databases and player claiming, absolute-value capture and application for TimeFold.
 
-`tests/common/data/sync/SyncSecurityTest.cpp` covers protocol v2 security paths: RFC 5869 HKDF-SHA256 official vector, Ed25519 identity persistence and tamper rejection, X25519 ECDH binding with PSK and signatures, XChaCha20-Poly1305 `SecureSession` hiding message types inside ciphertext, epoch/ciphertext tamper rejection without corrupting receiver state, continuous traffic across key rekeys, and TOFU first-use pinning surviving restarts with impersonation rejected.
+`tests/common/data/sync/SyncSecurityTest.cpp` covers protocol v2 security paths: RFC 5869 HKDF-SHA256 official vector, Ed25519 identity persistence and tamper rejection, X25519 ECDH binding with PSK and signatures, XChaCha20-Poly1305 `SecureSession` hiding message types inside ciphertext, epoch/ciphertext tamper rejection without corrupting receiver state, continuous traffic across key rekeys, TOFU first-use pinning surviving restarts with impersonation rejected, and ChangeSet signature dataset binding with tamper detection for cells, sequence numbers and row-level versions.
 
 `tests/common/data/sync/JsonSyncTest.cpp` covers JSON sync paths: local diff and journal trimming, CDK `player` / `player_xuid` concurrent union and idempotent replay, skipping invalid rows without blocking `seq`, journal convergence matching snapshots with monotonic watermarks, and `playerdata` stashing, claiming, and fallback-key migration.
 
