@@ -93,6 +93,7 @@ namespace LOICollection::data::sync {
             bool tomb = false;
             std::int64_t tag = 0;
             std::string val;
+            CellVersion version{};
         };
 
         BlockProp slotIntCell(std::int32_t key, std::int64_t value) {
@@ -1096,6 +1097,13 @@ namespace LOICollection::data::sync {
                         ++skipped;
                         continue;
                     }
+                    parsed->version = CellVersion{
+                        changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin
+                    };
+                    if (!row.versions.empty())
+                        parsed->version = row.versions[0];
+                    else if (row.origin != 0 && row.hlc.wall != 0)
+                        parsed->version = CellVersion{ row.hlc.wall, row.hlc.logic, row.origin };
                     if (parsed->tomb) {
                         RowChange clean;
                         clean.table = parsed->tbl;
@@ -1175,9 +1183,9 @@ namespace LOICollection::data::sync {
                         cellStmt.bind(4, slot.tomb ? 1 : 0);
                         cellStmt.bind(5, slot.tag);
                         cellStmt.bind(6, slot.val);
-                        cellStmt.bind(7, static_cast<long long>(changeSet.hlc.wall));
-                        cellStmt.bind(8, static_cast<long long>(changeSet.hlc.logic));
-                        cellStmt.bind(9, static_cast<long long>(changeSet.origin));
+                        cellStmt.bind(7, static_cast<long long>(slot.version.wall));
+                        cellStmt.bind(8, static_cast<long long>(slot.version.logic));
+                        cellStmt.bind(9, static_cast<long long>(slot.version.node));
                         int affected = cellStmt.exec();
                         if (affected > 0) {
                             anyChanged = true;
@@ -1221,7 +1229,7 @@ namespace LOICollection::data::sync {
                 return {};
             }
 
-            ll::Expected<std::vector<RowChange>> snapshot(DatasetState& dataset) {
+            ll::Expected<std::vector<RowChange>> snapshot(DatasetState& dataset, OriginId onlyOrigin) {
                 std::lock_guard lock(this->mMutex);
                 if (!this->mDb)
                     return ll::makeStringError("json sync store is not open");
@@ -1229,13 +1237,19 @@ namespace LOICollection::data::sync {
                 try {
                     SQLite::Statement q(
                         *this->mDb,
-                        "SELECT tbl,key,tomb,tag,val FROM js_cells WHERE ds=? ORDER BY tbl,key"
+                        "SELECT tbl,key,tomb,tag,val,wall,logic,node FROM js_cells"
+                        " WHERE ds=? AND node=? ORDER BY tbl,key"
                     );
                     q.bind(1, dataset.name);
+                    q.bind(2, static_cast<long long>(onlyOrigin));
                     while (q.executeStep()) {
                         RowChange row;
                         row.table = q.getColumn(0).getString();
                         row.key = q.getColumn(1).getString();
+                        row.origin = static_cast<OriginId>(q.getColumn(7).getInt64());
+                        row.hlc.wall = q.getColumn(5).getInt64();
+                        row.hlc.logic = static_cast<std::uint32_t>(q.getColumn(6).getInt64());
+                        CellVersion version{ row.hlc.wall, row.hlc.logic, row.origin };
                         bool tomb = q.getColumn(2).getInt() != 0;
                         std::int64_t tag = q.getColumn(3).getInt64();
                         std::string val = q.getColumn(4).getString();
@@ -1245,6 +1259,7 @@ namespace LOICollection::data::sync {
                             row.kind = ChangeKind::Upsert;
                             row.cells.push_back(slotIntCell(0, tag));
                             row.cells.push_back(slotTextCell(1, tag <= kTagSetMember ? std::move(val) : std::string{}));
+                            row.versions.assign(row.cells.size(), version);
                         }
                         out.push_back(std::move(row));
                     }
@@ -2129,10 +2144,12 @@ namespace LOICollection::data::sync {
         return this->mEngine->applyBatch(dataset, changeSet, writeJournal, updateApplied);
     }
 
-    ll::Expected<std::vector<RowChange>> JsonSyncSource::snapshot(DatasetState& dataset) {
+    ll::Expected<std::vector<RowChange>> JsonSyncSource::snapshot(
+        DatasetState& dataset, OriginId onlyOrigin
+    ) {
         if (!this->mEngine)
             return ll::makeStringError("json sync engine is not open");
-        return this->mEngine->snapshot(dataset);
+        return this->mEngine->snapshot(dataset, onlyOrigin);
     }
 
     namespace json_sync_detail {

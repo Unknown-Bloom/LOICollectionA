@@ -56,7 +56,7 @@ namespace LOICollection::data::sync {
             bool writeJournal, bool updateApplied
         );
         LOICOLLECTION_A_NDAPI virtual ll::Expected<std::vector<RowChange>> snapshot(
-            DatasetState& dataset
+            DatasetState& dataset, OriginId onlyOrigin
         );
     };
 

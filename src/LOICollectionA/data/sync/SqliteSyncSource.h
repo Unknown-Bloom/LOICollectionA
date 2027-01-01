@@ -46,7 +46,7 @@ namespace LOICollection::data::sync {
             bool writeJournal, bool updateApplied
         ) override;
         LOICOLLECTION_A_NDAPI ll::Expected<std::vector<RowChange>> snapshot(
-            DatasetState& dataset
+            DatasetState& dataset, OriginId onlyOrigin
         ) override;
     };
 
@@ -70,7 +70,7 @@ namespace LOICollection::data::sync {
         );
 
         LOICOLLECTION_A_NDAPI ll::Expected<std::vector<RowChange>> snapshotTable(
-            DatasetState& dataset, std::string const& table
+            DatasetState& dataset, std::string const& table, OriginId onlyOrigin = 0
         );
     }
 }

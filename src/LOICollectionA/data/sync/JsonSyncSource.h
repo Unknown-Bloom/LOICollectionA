@@ -69,7 +69,7 @@ namespace LOICollection::data::sync {
             bool writeJournal, bool updateApplied
         ) override;
         LOICOLLECTION_A_NDAPI ll::Expected<std::vector<RowChange>> snapshot(
-            DatasetState& dataset
+            DatasetState& dataset, OriginId onlyOrigin
         ) override;
 
     private:

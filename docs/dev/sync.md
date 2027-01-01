@@ -95,10 +95,10 @@
 
 ### 3.4 快照与日志裁剪
 
-- 节点落后太多、所需区间已被裁剪时，会向对端发送 `SnapshotRequest`，对端以 `SnapshotBegin → SnapshotChunk → SnapshotEnd` 分块发送各表的当前行集；快照行同样按单元格 LWW 合并，应用幂等。
-- **快照会话状态机**：接收方仅在已主动发出 `SnapshotRequest` 后接受 `SnapshotBegin`，并用随机令牌绑定本次会话；后续 `SnapshotChunk` 与 `SnapshotEnd` 必须携带同一令牌且处于接收态，未请求、令牌不符或重复结束的快照帧一律拒收并限频告警。快照块内 `ChangeSet.origin` 必须等于提供快照的对端，行级 origin、`CellVersion.node` 必须在 `Nodes` 白名单内且 HLC 不得超前于本地窗口；`SnapshotEnd` 的 `applied` 先按白名单（成员且非本机、非 0）过滤，且每一项都必须附带对应 `origin` 的签名 `ChangeSet`（同数据集、`origin`、`seq`）作为水位证明，才会在会话结束时原子写入水位；无法出示证明的水位项被忽略并限频告警。会话 30 秒无进展自动失效，允许重新请求。
-- **快照块签名**：每个 `SnapshotChunk` 的 `ChangeSet` 由快照提供方按其节点身份私钥签名（域分离载荷含数据集名、`origin`、HLC 与全部行），接收方用 `conn->nodeId` 的钉住公钥逐块验签；未签名、签名不符或公钥未钉住的块整块拒收并限频告警。该签名证明快照块确由该对端签发且内容未被篡改；被请求的快照源仍被视为该数据集的快照权威，因此仅应向可信上游节点发起快照请求。
-- **快照水位证明**：`SnapshotEnd.changeSets` 携带每个 `applied` 项对应的最新签名 `ChangeSet`（各 `origin` 私钥签发），接收方用该 `origin` 的钉住公钥验签并核对 `origin`/`seq`，通过后把该 `ChangeSet` 记入本地日志再推进水位。提供方无法伪造其他 `origin` 的签名，也无法凭空抬高序号，因此单个恶意节点不能借 `SnapshotEnd` 永久压制其他来源的增量与水位；提供方自身日志被裁剪时，以自己的身份为最新水位补签一条空行 `ChangeSet`。
+- 节点落后太多、所需区间已被裁剪时，按缺口 `origin` 找到对应节点的直连连接，仅向该节点发送 `SnapshotRequest`（`origin` 指明请求的 origin），该节点以 `SnapshotBegin → SnapshotChunk → SnapshotEnd` 分块发送**仅属于自己 `origin`** 的当前单元格；快照行同样按单元格 LWW 合并，应用幂等。离线 origin 的缺口等其上线后再补齐。
+- **快照会话状态机与来源归属**：接收方仅在已主动向缺口 `origin` 节点发出 `SnapshotRequest`（`origin` 必须等于对端身份）后接受 `SnapshotBegin`，并用随机令牌绑定本次会话；后续 `SnapshotChunk` 与 `SnapshotEnd` 必须携带同一令牌、同一 `origin` 且处于接收态，未请求、令牌/来源不符或重复结束的快照帧一律拒收并限频告警。快照块内 `ChangeSet.origin`、行级 `origin`、每个单元格的 `CellVersion.node` 都必须等于提供快照的对端节点 `conn->nodeId`；Upsert 行的 `versions` 数量必须与 `cells` 一致，删除行不得携带单元格或版本，HLC 不得超前于本地窗口；`SnapshotEnd` 的 `applied` 仅接受 `origin` 等于对端身份的项，且每一项都必须附带对应 `origin` 的签名 `ChangeSet`（同数据集、`origin`、`seq`）作为水位证明，才会在会话结束时原子写入水位；无法出示证明的水位项被忽略并限频告警。会话 30 秒无进展自动失效，允许重新请求。
+- **快照块签名与自身 origin 限定**：每个 `SnapshotChunk` 的 `ChangeSet` 由快照提供方按其节点身份私钥签名（域分离载荷含数据集名、`origin`、HLC 与全部行），接收方用 `conn->nodeId` 的钉住公钥逐块验签；未签名、签名不符或公钥未钉住的块整块拒收并限频告警。每个节点只为其自身 `origin` 导出快照（`SnapshotRequest.origin` 不等于自身身份直接拒绝），因此哪怕恶意节点用自己的合法私钥签发快照块，接收方也会因单元格/行的 `origin`、`CellVersion.node` 不属于提供方而整块拒收，无法在快照中伪造其他 `origin` 的单元格或行内容。
+- **快照水位证明**：`SnapshotEnd.changeSets` 携带每个 `applied` 项对应的最新签名 `ChangeSet`（由该 `origin` 私钥签发），接收方用该 `origin` 的钉住公钥验签并核对 `origin`/`seq`，通过后把该 `ChangeSet` 记入本地日志再推进水位；`applied` 中 `origin` 不等于对端身份的项直接忽略。提供方无法伪造其他 `origin` 的签名，也无法凭空抬高序号，因此单个恶意节点不能借 `SnapshotEnd` 永久压制其他来源的增量与水位；提供方自身日志被裁剪时，以自己的身份为最新水位补签一条空行 `ChangeSet`。
 - 主服周期性计算日志裁剪水位：对每个 `origin` 取本地与所有已知节点已应用序号的最小值，裁剪该水位以下但至少保留最新一条日志（作为快照水位证明与增量衔接锚点），并受 `Journal.RetentionHours` / `Journal.MaxEntries` 约束。
 - 裁剪只发生在主服且要求所有节点均已上报已应用向量；未知节点不会导致日志被误删。
 
@@ -334,7 +334,7 @@ JSON 数据集不使用上述业务库内系统表，统一存放在 `data/sync/
 
 `tests/common/data/sync/SyncSecurityTest.cpp` 覆盖协议 v2 安全路径（握手 v3）：HKDF-SHA256 RFC 5869 官方向量、Ed25519 身份文件持久化与篡改拒绝、X25519 ECDH 与 PSK/签名绑定（含 `authProof` / 响应方签名载荷不依赖 `masterKey`、发起方 `pskProof` 绑定 `masterKey`、旧握手版本拒绝）、XChaCha20-Poly1305 `SecureSession` 密文隐藏类型、epoch/密文篡改拒绝不污染接收状态、跨 Rekey 连续通信、TOFU 首次钉住持久化与重启后公钥锁定，以及变更集签名的数据集绑定与单元格/序号/行级版本篡改检测。
 
-`tests/common/data/sync/JsonSyncTest.cpp` 覆盖 JSON 同步路径：本地 diff 与日志裁剪、CDK `player` / `player_xuid` 并发并集与重复应用幂等、坏数据行跳过且不阻塞 `seq`、journal 同步后快照一致与水位单调推进、`playerdata` 暂存认领与无 xuid 回退键迁移。
+`tests/common/data/sync/JsonSyncTest.cpp` 覆盖 JSON 同步路径：本地 diff 与日志裁剪、CDK `player` / `player_xuid` 并发并集与重复应用幂等、坏数据行跳过且不阻塞 `seq`、journal 同步后快照一致与水位单调推进、快照按 `origin` 过滤且行版本归属随行输出、`playerdata` 暂存认领与无 xuid 回退键迁移。
 
 按 [测试指南](./testing.md) 以 debug 模式构建服务端目标后，测试会随服务器启动自动运行：
 

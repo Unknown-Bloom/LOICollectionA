@@ -127,6 +127,7 @@ namespace LOICollection::data::sync {
     struct Connection {
         struct SnapshotSession {
             std::uint64_t token = 0;
+            OriginId origin = 0;
             bool awaitingBegin = true;
             bool receiving = false;
             int64_t updatedAt = 0;
@@ -1993,6 +1994,15 @@ namespace LOICollection::data::sync {
                 return;
             }
 
+            if (message.origin != this->config.nodeId) {
+                SyncMessage error;
+                error.dataset = message.dataset;
+                error.nodeId = this->config.nodeId;
+                error.text = "snapshot origin mismatch";
+                this->sendMessage(conn, MessageType::Error, error);
+                return;
+            }
+
             auto src = this->sourceFor(*dataset);
             if (!src)
                 return;
@@ -2002,7 +2012,7 @@ namespace LOICollection::data::sync {
             auto appliedSnapshot = src->listApplied(*dataset);
             if (appliedSnapshot.has_value()) {
                 for (auto const& [origin, seq] : appliedSnapshot.value()) {
-                    if (origin == 0 || seq == 0)
+                    if (origin != this->config.nodeId || seq == 0)
                         continue;
                     auto entries = src->readJournal(*dataset, origin, seq, seq, 1);
                     if (entries.has_value() && !entries->empty()
@@ -2011,8 +2021,6 @@ namespace LOICollection::data::sync {
                         appliedAtStart.emplace_back(origin, seq);
                         continue;
                     }
-                    if (origin != this->config.nodeId)
-                        continue;
                     ChangeSet checkpoint;
                     checkpoint.origin = origin;
                     checkpoint.seq = seq;
@@ -2027,6 +2035,7 @@ namespace LOICollection::data::sync {
             SyncMessage begin;
             begin.dataset = dataset->name;
             begin.nodeId = this->config.nodeId;
+            begin.origin = this->config.nodeId;
             begin.valueA = token;
             begin.hlc = this->runtime.nextHlc(dataset->name);
             {
@@ -2041,7 +2050,7 @@ namespace LOICollection::data::sync {
                 + "' to node " + std::to_string(conn->nodeId)
             );
 
-            auto rows = src->snapshot(*dataset);
+            auto rows = src->snapshot(*dataset, this->config.nodeId);
             if (!rows.has_value()) {
                 this->runtime.logWarn(
                     "DatabaseSync snapshot for '" + dataset->name + "' failed: " + rows.error().message()
@@ -2068,6 +2077,7 @@ namespace LOICollection::data::sync {
                 SyncMessage chunkMessage;
                 chunkMessage.dataset = dataset->name;
                 chunkMessage.nodeId = this->config.nodeId;
+                chunkMessage.origin = this->config.nodeId;
                 chunkMessage.valueA = token;
                 {
                     std::lock_guard lock(this->controlMutex);
@@ -2082,6 +2092,7 @@ namespace LOICollection::data::sync {
             SyncMessage end;
             end.dataset = dataset->name;
             end.nodeId = this->config.nodeId;
+            end.origin = this->config.nodeId;
             end.valueA = token;
             {
                 std::lock_guard lock(this->controlMutex);
@@ -2095,13 +2106,14 @@ namespace LOICollection::data::sync {
         }
 
         void handleSnapshotBegin(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-            if (message.dataset.empty() || message.valueA == 0)
+            if (message.dataset.empty() || message.valueA == 0 || message.origin != conn->nodeId)
                 return;
             bool rejected = false;
             {
                 std::lock_guard lock(conn->dataMutex);
                 auto it = conn->snapshots.find(message.dataset);
-                if (it == conn->snapshots.end() || !it->second.awaitingBegin) {
+                if (it == conn->snapshots.end() || !it->second.awaitingBegin
+                    || it->second.origin != message.origin) {
                     rejected = true;
                 } else {
                     it->second.token = message.valueA;
@@ -2130,13 +2142,19 @@ namespace LOICollection::data::sync {
                 if (!this->hlcWithinWindow(changeSet.hlc, nowMs))
                     return false;
                 for (auto const& row : changeSet.rows) {
-                    if (row.origin != 0 && !this->isAllowedNode(row.origin))
+                    if (row.origin != 0 && row.origin != conn->nodeId)
                         return false;
                     if (row.hlc.wall != 0 && this->config.maxHlcSkewMs > 0
                         && row.hlc.wall > nowMs + skew)
                         return false;
+                    if (row.kind == ChangeKind::Upsert) {
+                        if (row.cells.empty() || row.versions.size() != row.cells.size())
+                            return false;
+                    } else if (!row.cells.empty() || !row.versions.empty()) {
+                        return false;
+                    }
                     for (auto const& version : row.versions) {
-                        if (version.node != 0 && !this->isAllowedNode(version.node))
+                        if (version.node != conn->nodeId)
                             return false;
                         if (this->config.maxHlcSkewMs > 0 && version.wall > nowMs + skew)
                             return false;
@@ -2158,7 +2176,8 @@ namespace LOICollection::data::sync {
                 std::lock_guard lock(conn->dataMutex);
                 auto it = conn->snapshots.find(message.dataset);
                 if (it == conn->snapshots.end() || !it->second.receiving
-                    || it->second.token == 0 || it->second.token != message.valueA) {
+                    || it->second.token == 0 || it->second.token != message.valueA
+                    || it->second.origin != conn->nodeId || message.origin != conn->nodeId) {
                     rejected = true;
                 } else {
                     it->second.updatedAt = steadyMs();
@@ -2227,7 +2246,8 @@ namespace LOICollection::data::sync {
                 std::lock_guard lock(conn->dataMutex);
                 auto it = conn->snapshots.find(message.dataset);
                 if (it == conn->snapshots.end() || !it->second.receiving
-                    || it->second.token == 0 || it->second.token != message.valueA) {
+                    || it->second.token == 0 || it->second.token != message.valueA
+                    || it->second.origin != conn->nodeId || message.origin != conn->nodeId) {
                     rejected = true;
                 } else {
                     it->second.receiving = false;
@@ -2245,7 +2265,7 @@ namespace LOICollection::data::sync {
 
             std::set<std::pair<OriginId, Seq>> wanted;
             for (auto const& [origin, seq] : message.applied) {
-                if (origin == 0 || origin == this->config.nodeId || seq == 0)
+                if (origin == 0 || origin != conn->nodeId || seq == 0)
                     continue;
                 if (!this->isAllowedNode(origin))
                     continue;
@@ -2377,20 +2397,7 @@ namespace LOICollection::data::sync {
             }
         }
 
-        void checkSnapshotNeed(
-            std::shared_ptr<Connection> const& conn, DatasetState& dataset, int64_t now
-        ) {
-            std::vector<VectorExtent> extents;
-            {
-                std::lock_guard lock(conn->dataMutex);
-                auto it = conn->peerExtents.find(dataset.name);
-                if (it == conn->peerExtents.end())
-                    return;
-                extents = it->second;
-            }
-            if (extents.empty())
-                return;
-
+        void checkSnapshotNeed(DatasetState& dataset, int64_t now) {
             auto src = this->sourceFor(dataset);
             if (!src)
                 return;
@@ -2401,26 +2408,51 @@ namespace LOICollection::data::sync {
             for (auto const& [origin, seq] : appliedList.value())
                 applied[origin] = seq;
 
-            for (auto const& extent : extents) {
-                if (!extent.hasData || extent.maxSeq == 0)
+            std::vector<OriginId> missing;
+            for (auto const& conn : this->connectionSnapshot()) {
+                if (!conn || !conn->alive || !conn->ready)
                     continue;
-                Seq ours = 0;
-                if (auto it = applied.find(extent.origin); it != applied.end())
-                    ours = it->second;
-                if (extent.minSeq <= ours + 1 || ours >= extent.maxSeq)
-                    continue;
-
+                std::vector<VectorExtent> extents;
                 {
                     std::lock_guard lock(conn->dataMutex);
-                    auto& session = conn->snapshots[dataset.name];
+                    auto it = conn->peerExtents.find(dataset.name);
+                    if (it == conn->peerExtents.end())
+                        continue;
+                    extents = it->second;
+                }
+                for (auto const& extent : extents) {
+                    if (!extent.hasData || extent.maxSeq == 0)
+                        continue;
+                    if (extent.origin == 0 || extent.origin == this->config.nodeId)
+                        continue;
+                    if (!this->isAllowedNode(extent.origin))
+                        continue;
+                    Seq ours = 0;
+                    if (auto it = applied.find(extent.origin); it != applied.end())
+                        ours = it->second;
+                    if (extent.minSeq <= ours + 1 || ours >= extent.maxSeq)
+                        continue;
+                    if (std::find(missing.begin(), missing.end(), extent.origin) == missing.end())
+                        missing.push_back(extent.origin);
+                }
+            }
+
+            for (OriginId origin : missing) {
+                auto target = this->connectionFor(origin);
+                if (!target || !target->alive || !target->ready)
+                    continue;
+                {
+                    std::lock_guard lock(target->dataMutex);
+                    auto& session = target->snapshots[dataset.name];
                     if ((session.awaitingBegin || session.receiving)
-                        && now - session.updatedAt < kSnapshotSessionMs)
-                        return;
-                    auto& last = conn->lastSnapshotRequest[dataset.name];
+                        && session.origin == origin && now - session.updatedAt < kSnapshotSessionMs)
+                        continue;
+                    auto& last = target->lastSnapshotRequest[dataset.name];
                     if (now - last < 5000)
-                        return;
+                        continue;
                     last = now;
                     session = Connection::SnapshotSession{};
+                    session.origin = origin;
                     session.awaitingBegin = true;
                     session.updatedAt = now;
                 }
@@ -2428,14 +2460,14 @@ namespace LOICollection::data::sync {
                 SyncMessage request;
                 request.dataset = dataset.name;
                 request.nodeId = this->config.nodeId;
+                request.origin = origin;
                 {
                     std::lock_guard lock(this->controlMutex);
                     request.term = this->term;
                     request.epoch = this->epoch;
                     request.leaderId = this->leaderId;
                 }
-                this->sendMessage(conn, MessageType::SnapshotRequest, request);
-                return;
+                this->sendMessage(target, MessageType::SnapshotRequest, request);
             }
         }
 
@@ -2467,9 +2499,6 @@ namespace LOICollection::data::sync {
                 if (it != byNode.end() && it->second && it->second->alive && it->second->ready)
                     targets.push_back(it->second);
             }
-            if (targets.empty())
-                return;
-
             for (auto* dataset : this->runtime.datasets()) {
                 if (dataset == nullptr)
                     continue;
@@ -2488,8 +2517,8 @@ namespace LOICollection::data::sync {
                         this->sendVectors(conn, *dataset);
 
                     this->pushDelta(conn, *dataset);
-                    this->checkSnapshotNeed(conn, *dataset, now);
                 }
+                this->checkSnapshotNeed(*dataset, now);
             }
         }
 

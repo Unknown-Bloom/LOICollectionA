@@ -212,7 +212,7 @@ TEST(JsonDatasetSyncTest, CdkLocalDiffAndJournalTrim) {
     ASSERT_FALSE(extents->empty());
     EXPECT_EQ((*extents)[0].origin, 1u);
 
-    auto snap = env.source->snapshot(*ds);
+    auto snap = env.source->snapshot(*ds, 1);
     ASSERT_TRUE(snap.has_value());
     bool foundTombstone = false;
     for (auto const& row : *snap)
@@ -322,6 +322,52 @@ TEST(JsonDatasetSyncTest, InvalidRowsSkippedWithoutBlockingSeq) {
     EXPECT_EQ(applied2.value(), 2u);
 }
 
+TEST(JsonDatasetSyncTest, SnapshotServesOnlyRequestedOriginWithVersions) {
+    using namespace LOICollection::data::sync;
+    using namespace json_sync_test_support;
+
+    JsonSyncEnv env("snapshot-origin", 1);
+    ASSERT_TRUE(env.source != nullptr) << env.error;
+    auto* ds = env.dataset("json:notice");
+    ASSERT_NE(ds, nullptr);
+
+    auto firstSet = jsMakeChangeSet(1, 1, 5000, {
+        jsUpsertRow("notice.json", "/one", 0, nlohmann::ordered_json(1).dump())
+    });
+    ASSERT_TRUE(env.source->applyBatch(*ds, firstSet, false, true).has_value());
+    auto secondSet = jsMakeChangeSet(2, 1, 5001, {
+        jsUpsertRow("notice.json", "/two", 0, nlohmann::ordered_json(2).dump())
+    });
+    ASSERT_TRUE(env.source->applyBatch(*ds, secondSet, false, true).has_value());
+
+    auto first = env.source->snapshot(*ds, 1);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_EQ(first->size(), 1u);
+    EXPECT_EQ((*first)[0].key, "/one");
+    EXPECT_EQ((*first)[0].origin, 1u);
+    EXPECT_EQ((*first)[0].hlc.wall, 5000);
+    ASSERT_EQ((*first)[0].versions.size(), (*first)[0].cells.size());
+    for (auto const& version : (*first)[0].versions) {
+        EXPECT_EQ(version.node, 1u);
+        EXPECT_EQ(version.wall, 5000);
+    }
+
+    auto second = env.source->snapshot(*ds, 2);
+    ASSERT_TRUE(second.has_value());
+    ASSERT_EQ(second->size(), 1u);
+    EXPECT_EQ((*second)[0].key, "/two");
+    EXPECT_EQ((*second)[0].origin, 2u);
+    ASSERT_EQ((*second)[0].versions.size(), (*second)[0].cells.size());
+    for (auto const& version : (*second)[0].versions) {
+        EXPECT_EQ(version.node, 2u);
+        EXPECT_EQ(version.wall, 5001);
+    }
+
+    auto none = env.source->snapshot(*ds, 3);
+    ASSERT_TRUE(none.has_value());
+    EXPECT_TRUE(none->empty());
+}
+
 TEST(JsonDatasetSyncTest, SnapshotAndAppliedWatermarksConverge) {
     using namespace LOICollection::data::sync;
     using namespace json_sync_test_support;
@@ -356,8 +402,8 @@ TEST(JsonDatasetSyncTest, SnapshotAndAppliedWatermarksConverge) {
     for (auto const& cs : localJournal.value())
         ASSERT_TRUE(replica.applyBatch(dsReplica, cs, true, true).has_value());
 
-    auto snapA = env.source->snapshot(*ds);
-    auto snapB = replica.snapshot(dsReplica);
+    auto snapA = env.source->snapshot(*ds, 1);
+    auto snapB = replica.snapshot(dsReplica, 1);
     ASSERT_TRUE(snapA.has_value());
     ASSERT_TRUE(snapB.has_value());
     EXPECT_EQ(snapA->size(), snapB->size());
@@ -451,7 +497,7 @@ TEST(JsonDatasetSyncTest, PlayerDataStashClaimAndFallbackMigration) {
     SyncRuntime::getInstance().claimPlayer("67890", uuid2);
 
     EXPECT_EQ(storage2->get<int>("score").value_or(0), 7);
-    auto snap = env.source->snapshot(*ds);
+    auto snap = env.source->snapshot(*ds, 1);
     ASSERT_TRUE(snap.has_value());
     bool foundCanonicalM = false;
     for (auto const& row : *snap) {

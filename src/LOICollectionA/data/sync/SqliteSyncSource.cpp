@@ -712,7 +712,9 @@ namespace LOICollection::data::sync {
         return source::applyChangeSet(dataset, changeSet, writeJournal, updateApplied);
     }
 
-    ll::Expected<std::vector<RowChange>> SqliteSyncSource::snapshot(DatasetState& dataset) {
+    ll::Expected<std::vector<RowChange>> SqliteSyncSource::snapshot(
+        DatasetState& dataset, OriginId onlyOrigin
+    ) {
         std::vector<RowChange> out;
         if (dataset.store == nullptr)
             return ll::makeStringError("sync dataset store is missing");
@@ -729,7 +731,7 @@ namespace LOICollection::data::sync {
         }
 
         for (auto const& tableName : tableNames) {
-            auto rows = source::snapshotTable(dataset, tableName);
+            auto rows = source::snapshotTable(dataset, tableName, onlyOrigin);
             if (!rows.has_value()) {
                 SyncRuntime::getInstance().logWarn(
                     "DatabaseSync snapshot table '" + tableName + "' failed: " + rows.error().message()
@@ -1005,7 +1007,7 @@ namespace LOICollection::data::sync {
         }
 
         ll::Expected<std::vector<RowChange>> snapshotTable(
-            DatasetState& dataset, std::string const& table
+            DatasetState& dataset, std::string const& table, OriginId onlyOrigin
         ) {
             std::vector<RowChange> out;
             auto entry = ensureTable(dataset, table);
@@ -1036,17 +1038,52 @@ namespace LOICollection::data::sync {
                     change.table = table;
                     change.key = record.name;
                     change.kind = ChangeKind::Upsert;
+                    change.origin = 0;
                     for (auto const& prop : record.props) {
                         for (std::size_t slot = 0; slot < 5; ++slot) {
-                            if (prop.key == keys[slot]) {
-                                change.cells.push_back(intCell(static_cast<PropKey>(slot), prop.intValue));
+                            if (prop.key != keys[slot])
+                                continue;
+
+                            CellVersion cv;
+                            auto v = journal::cellVersion(
+                                *dataset.store, table, change.key, static_cast<std::int32_t>(slot)
+                            );
+                            if (v.has_value() && v->has_value())
+                                cv = **v;
+                            if (onlyOrigin != 0 && cv.node != onlyOrigin)
                                 break;
+
+                            change.cells.push_back(intCell(static_cast<PropKey>(slot), prop.intValue));
+                            change.versions.push_back(cv);
+                            if (cv.wall > change.hlc.wall
+                                || (cv.wall == change.hlc.wall && cv.logic > change.hlc.logic)) {
+                                change.hlc.wall = cv.wall;
+                                change.hlc.logic = cv.logic;
+                                change.origin = cv.node;
                             }
+                            break;
                         }
                     }
-                    std::sort(change.cells.begin(), change.cells.end(), [](BlockProp const& a, BlockProp const& b) {
-                        return a.key < b.key;
+                    if (onlyOrigin != 0 && change.cells.empty())
+                        continue;
+                    std::vector<std::size_t> order(change.cells.size());
+                    for (std::size_t i = 0; i < order.size(); ++i)
+                        order[i] = i;
+                    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                        return change.cells[a].key < change.cells[b].key;
                     });
+                    std::vector<BlockProp> cells;
+                    std::vector<CellVersion> versions;
+                    cells.reserve(order.size());
+                    versions.reserve(order.size());
+                    for (std::size_t index : order) {
+                        cells.push_back(std::move(change.cells[index]));
+                        versions.push_back(change.versions[index]);
+                    }
+                    change.cells = std::move(cells);
+                    change.versions = std::move(versions);
+                    if (onlyOrigin != 0)
+                        change.origin = onlyOrigin;
                     out.push_back(std::move(change));
                 }
                 return out;
@@ -1080,16 +1117,6 @@ namespace LOICollection::data::sync {
                         xuid = *known;
                 }
 
-                for (std::size_t slot = 0; slot < schema.columns.size(); ++slot) {
-                    auto it = data->find(schema.columns[slot].name);
-                    if (it == data->end())
-                        continue;
-                    auto cell = normalizeCell(
-                        textCell(static_cast<PropKey>(slot), it->second), schema.columns[slot].affinity
-                    );
-                    change.cells.push_back(std::move(cell));
-                }
-
                 if (schema.rowXuidSlot().has_value()) {
                     if (!xuid.empty())
                         change.key = IdentityStore::canonicalKey(xuid);
@@ -1102,22 +1129,34 @@ namespace LOICollection::data::sync {
                 }
 
                 change.origin = 0;
-                for (auto const& cell : change.cells) {
+                for (std::size_t slot = 0; slot < schema.columns.size(); ++slot) {
+                    auto it = data->find(schema.columns[slot].name);
+                    if (it == data->end())
+                        continue;
+                    auto cell = normalizeCell(
+                        textCell(static_cast<PropKey>(slot), it->second), schema.columns[slot].affinity
+                    );
                     CellVersion cv;
                     auto v = journal::cellVersion(
                         *dataset.store, table, change.key, static_cast<std::int32_t>(cell.key)
                     );
-                    if (v.has_value() && v->has_value()) {
+                    if (v.has_value() && v->has_value())
                         cv = **v;
-                        if (cv.wall > change.hlc.wall
-                            || (cv.wall == change.hlc.wall && cv.logic > change.hlc.logic)) {
-                            change.hlc.wall = cv.wall;
-                            change.hlc.logic = cv.logic;
-                            change.origin = cv.node;
-                        }
+                    if (onlyOrigin != 0 && cv.node != onlyOrigin)
+                        continue;
+                    if (cv.wall > change.hlc.wall
+                        || (cv.wall == change.hlc.wall && cv.logic > change.hlc.logic)) {
+                        change.hlc.wall = cv.wall;
+                        change.hlc.logic = cv.logic;
+                        change.origin = cv.node;
                     }
+                    change.cells.push_back(std::move(cell));
                     change.versions.push_back(cv);
                 }
+                if (onlyOrigin != 0 && change.cells.empty())
+                    continue;
+                if (onlyOrigin != 0)
+                    change.origin = onlyOrigin;
 
                 out.push_back(std::move(change));
             }
