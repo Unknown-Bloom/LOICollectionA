@@ -152,7 +152,7 @@ namespace LOICollection::data::sync::source {
         }
 
         std::optional<Hlc> retentionHlcOf(DatasetState& dataset) {
-            if (dataset.store == nullptr)
+            if (!dataset.store)
                 return std::nullopt;
             auto applied = journal::listApplied(*dataset.store);
             if (!applied.has_value())
@@ -455,7 +455,7 @@ namespace LOICollection::data::sync::source {
         }
 
         ll::Expected<std::size_t> gcCells(DatasetState& dataset) {
-            if (dataset.store == nullptr)
+            if (!dataset.store)
                 return std::size_t{ 0 };
             auto retention = retentionHlcOf(dataset);
             if (!retention.has_value())
@@ -733,23 +733,27 @@ namespace LOICollection::data::sync::source {
             if (!wins(incoming, tombstone))
                 return false;
 
-            std::vector<std::pair<std::size_t, BlockProp>> winning;
-            for (auto const& raw : row.cells) {
+            std::vector<std::tuple<std::size_t, BlockProp, CellVersion>> winning;
+            for (std::size_t ci = 0; ci < row.cells.size(); ++ci) {
+                auto const& raw = row.cells[ci];
                 auto slot = static_cast<std::size_t>(raw.key);
                 if (slot >= schema.columns.size())
                     continue;
 
+                CellVersion cellVersion = incoming;
+                if (ci < row.versions.size())
+                    cellVersion = row.versions[ci];
                 auto existing = findVersion(versions, static_cast<std::int32_t>(slot));
-                if (existing.has_value() && !wins(incoming, existing))
+                if (existing.has_value() && !wins(cellVersion, existing))
                     continue;
                 if (!existing.has_value() && retention.has_value()
-                    && Hlc{ incoming.wall, incoming.logic } < *retention) {
+                    && Hlc{ cellVersion.wall, cellVersion.logic } < *retention) {
                     dataset.staleRejected.fetch_add(1);
                     SyncRuntime::getInstance().recordStaleRejected();
                     continue;
                 }
 
-                winning.emplace_back(slot, normalizeCell(raw, schema.columns[slot].affinity));
+                winning.emplace_back(slot, normalizeCell(raw, schema.columns[slot].affinity), cellVersion);
             }
 
             if (winning.empty())
@@ -760,17 +764,17 @@ namespace LOICollection::data::sync::source {
                 return ll::forwardError(id.error());
 
             PropKey keys[] = { columns->bucket, columns->count, columns->sum, columns->min, columns->max };
-            for (auto const& [slot, cell] : winning) {
+            for (auto const& [slot, cell, version] : winning) {
                 auto set = batch.setProp(*id, keys[slot], cell.intValue);
                 if (!set.has_value())
                     return ll::forwardError(set.error());
 
                 auto versioned = journal::writeCellVersion(
-                    conn, row.table, row.key, static_cast<std::int32_t>(slot), incoming
+                    conn, row.table, row.key, static_cast<std::int32_t>(slot), version
                 );
                 if (!versioned.has_value())
                     return ll::forwardError(versioned.error());
-                rememberVersion(versions, static_cast<std::int32_t>(slot), incoming);
+                rememberVersion(versions, static_cast<std::int32_t>(slot), version);
             }
 
             return true;
@@ -808,20 +812,20 @@ namespace LOICollection::data::sync {
     ll::Expected<std::vector<std::string>> SqliteSyncSource::datasets() {
         std::vector<std::string> out;
         for (auto* dataset : SyncRuntime::getInstance().datasets())
-            if (dataset != nullptr && dataset->store != nullptr)
+            if (dataset && dataset->store)
                 out.push_back(dataset->name);
         return out;
     }
 
     ll::Expected<void> SqliteSyncSource::apply(std::string_view datasetName, ChangeSet const& changeSet) {
         auto* dataset = SyncRuntime::getInstance().dataset(datasetName);
-        if (dataset == nullptr)
+        if (!dataset)
             return ll::makeStringError("sync dataset is not mounted: " + std::string(datasetName));
         return source::applyChangeSet(*dataset, changeSet, true, true);
     }
 
     ll::Expected<Seq> SqliteSyncSource::readApplied(DatasetState& dataset, OriginId origin) {
-        if (dataset.store == nullptr)
+        if (!dataset.store)
             return ll::makeStringError("sync dataset store is missing");
         return journal::readApplied(*dataset.store, origin);
     }
@@ -829,7 +833,7 @@ namespace LOICollection::data::sync {
     ll::Expected<std::vector<std::pair<OriginId, Seq>>> SqliteSyncSource::listApplied(
         DatasetState& dataset
     ) {
-        if (dataset.store == nullptr)
+        if (!dataset.store)
             return ll::makeStringError("sync dataset store is missing");
         return journal::listApplied(*dataset.store);
     }
@@ -837,7 +841,7 @@ namespace LOICollection::data::sync {
     ll::Expected<void> SqliteSyncSource::writeAppliedBatch(
         DatasetState& dataset, std::vector<std::pair<OriginId, Seq>> const& applied
     ) {
-        if (dataset.store == nullptr)
+        if (!dataset.store)
             return ll::makeStringError("sync dataset store is missing");
         auto batch = WriteBatch::begin(*dataset.store);
         if (!batch.has_value())
@@ -859,7 +863,7 @@ namespace LOICollection::data::sync {
     ll::Expected<std::vector<ChangeSet>> SqliteSyncSource::readJournal(
         DatasetState& dataset, OriginId origin, Seq fromSeq, Seq toSeq, std::size_t limit
     ) {
-        if (dataset.store == nullptr)
+        if (!dataset.store)
             return ll::makeStringError("sync dataset store is missing");
         return journal::readJournal(*dataset.store, origin, fromSeq, toSeq, limit);
     }
@@ -867,7 +871,7 @@ namespace LOICollection::data::sync {
     ll::Expected<std::vector<JournalExtent>> SqliteSyncSource::journalExtents(
         DatasetState& dataset
     ) {
-        if (dataset.store == nullptr)
+        if (!dataset.store)
             return ll::makeStringError("sync dataset store is missing");
         return journal::journalExtents(*dataset.store);
     }
@@ -875,7 +879,7 @@ namespace LOICollection::data::sync {
     ll::Expected<Seq> SqliteSyncSource::journalCountCutoff(
         DatasetState& dataset, OriginId origin, std::size_t keep
     ) {
-        if (dataset.store == nullptr)
+        if (!dataset.store)
             return ll::makeStringError("sync dataset store is missing");
         return journal::journalCountCutoff(*dataset.store, origin, keep);
     }
@@ -883,7 +887,7 @@ namespace LOICollection::data::sync {
     ll::Expected<Seq> SqliteSyncSource::journalWallCutoff(
         DatasetState& dataset, OriginId origin, std::int64_t wallCutoff
     ) {
-        if (dataset.store == nullptr)
+        if (!dataset.store)
             return ll::makeStringError("sync dataset store is missing");
         return journal::journalWallCutoff(*dataset.store, origin, wallCutoff);
     }
@@ -891,7 +895,7 @@ namespace LOICollection::data::sync {
     ll::Expected<std::optional<CompactionFloor>> SqliteSyncSource::trimJournal(
         DatasetState& dataset, OriginId origin, Seq upTo
     ) {
-        if (dataset.store == nullptr)
+        if (!dataset.store)
             return ll::makeStringError("sync dataset store is missing");
         std::uint64_t removed = 0;
         {
@@ -950,7 +954,7 @@ namespace LOICollection::data::sync {
     }
 
     ll::Expected<std::uint64_t> SqliteSyncSource::cellCount(DatasetState& dataset) {
-        if (dataset.store == nullptr)
+        if (!dataset.store)
             return ll::makeStringError("sync dataset store is missing");
         std::uint64_t count = 0;
         auto queried = dataset.store->withQuery(
@@ -969,7 +973,7 @@ namespace LOICollection::data::sync {
     ll::Expected<RowExplanation> SqliteSyncSource::explainRow(
         DatasetState& dataset, std::string_view tableName, std::string_view key
     ) {
-        if (dataset.store == nullptr)
+        if (!dataset.store)
             return ll::makeStringError("sync dataset store is missing");
         std::string table(tableName);
         auto entry = ensureTable(dataset, table);
@@ -1104,7 +1108,7 @@ namespace LOICollection::data::sync {
             if (!written.has_value())
                 return ll::forwardError(written.error());
 
-            if (auto* state = SyncRuntime::getInstance().dataset(dataset); state != nullptr) {
+            if (auto* state = SyncRuntime::getInstance().dataset(dataset); state) {
                 std::lock_guard lock(state->mutex);
                 auto& entry = state->tables[table];
                 if (entry.schema.name.empty()) {
@@ -1118,7 +1122,7 @@ namespace LOICollection::data::sync {
         ll::Expected<void> applyChangeSet(
             DatasetState& dataset, ChangeSet const& changeSet, bool writeJournal, bool updateApplied
         ) {
-            if (dataset.store == nullptr)
+            if (!dataset.store)
                 return ll::makeStringError("sync dataset store is missing");
 
             if (changeSet.rows.empty() && !writeJournal && !updateApplied)
@@ -1872,7 +1876,7 @@ namespace LOICollection::data::sync {
             std::string const& afterKey, std::size_t limit
         ) {
             SnapshotPage page;
-            if (dataset.store == nullptr)
+            if (!dataset.store)
                 return ll::makeStringError("sync dataset store is missing");
             if (limit == 0)
                 return page;

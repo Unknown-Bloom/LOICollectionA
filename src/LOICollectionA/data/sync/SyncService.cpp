@@ -12,6 +12,7 @@
 
 #include <ll/api/Expected.h>
 
+#include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sync/SyncCodec.h"
 #include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
@@ -106,7 +107,7 @@ namespace LOICollection::data::sync {
     };
 
     SyncService::SyncService(SyncConfig const& config, SyncRuntime& runtime)
-        : mImpl(std::make_unique<Impl>(config, runtime)) {}
+        : mImpl(makeOwned<Impl>(config, runtime)) {}
 
     SyncService::~SyncService() {
         this->stop();

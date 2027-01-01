@@ -9,6 +9,7 @@
 
 #include <asio.hpp>
 
+#include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncProtocol.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
@@ -31,8 +32,9 @@ namespace LOICollection::data::sync::service_detail {
         if (ec)
             return ll::makeStringError("invalid database sync bind address: " + this->mCore.config.bindAddress);
 
-        this->mAcceptor = std::make_unique<asio::ip::tcp::acceptor>(*this->mCore.io);
-        this->mAcceptor->open(asio::ip::tcp::v4(), ec);
+        this->mAcceptor = makeOwned<asio::ip::tcp::acceptor>(*this->mCore.io);
+        auto protocol = address.is_v6() ? asio::ip::tcp::v6() : asio::ip::tcp::v4();
+        this->mAcceptor->open(protocol, ec);
         if (!ec)
             ec = this->mAcceptor->set_option(asio::socket_base::reuse_address(true), ec);
         if (!ec)
@@ -87,6 +89,15 @@ namespace LOICollection::data::sync::service_detail {
                 return this->mActiveHandshakes <= 0;
             });
         }
+        this->reapHandshakeWorkers();
+        std::vector<HandshakeWorker> workers;
+        {
+            std::lock_guard lock(this->mWorkersMutex);
+            workers.swap(this->mHandshakeWorkers);
+        }
+        for (auto& worker : workers)
+            if (worker.thread.joinable())
+                worker.thread.join();
 
         for (auto& conn : conns)
             if (conn)
@@ -197,8 +208,8 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     std::shared_ptr<Connection> SyncLink::connectPeer(asio::ip::tcp::endpoint const& endpoint) {
-        auto context = std::make_shared<asio::io_context>();
-        auto conn = std::make_shared<Connection>(context);
+        auto context = makeShared<asio::io_context>();
+        auto conn = makeShared<Connection>(context);
         asio::error_code result = asio::error::operation_aborted;
         asio::steady_timer timer(*context);
         timer.expires_after(std::chrono::milliseconds(kConnectTimeoutMs));
@@ -210,17 +221,17 @@ namespace LOICollection::data::sync::service_detail {
         });
         conn->socket.open(endpoint.protocol(), result);
         if (result)
-            return nullptr;
+            return {};
         conn->socket.async_connect(endpoint, [&](asio::error_code ec) {
             result = ec;
             timer.cancel();
         });
         context->run();
         if (result)
-            return nullptr;
+            return {};
         conn->socket.non_blocking(true, result);
         if (result)
-            return nullptr;
+            return {};
         return conn;
     }
 
@@ -269,8 +280,8 @@ namespace LOICollection::data::sync::service_detail {
     bool SyncLink::checkPeerIdentityAllowed(NodeId peerId, std::array<std::uint8_t, 32> const& publicKey) {
         if (peerId == 0 || peerId == this->mCore.config.nodeId)
             return false;
-        auto const* nodeCfg = this->mCore.config.findNode(peerId);
-        if (nodeCfg == nullptr)
+        auto nodeCfg = this->mCore.config.findNode(peerId);
+        if (!nodeCfg)
             return false;
         if (!nodeCfg->publicKey.empty()) {
             auto expected = SyncCrypto::fromHex32(nodeCfg->publicKey);
@@ -284,8 +295,8 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     bool SyncLink::confirmPeerIdentity(NodeId peerId, std::array<std::uint8_t, 32> const& publicKey) {
-        auto const* nodeCfg = this->mCore.config.findNode(peerId);
-        if (nodeCfg == nullptr)
+        auto nodeCfg = this->mCore.config.findNode(peerId);
+        if (!nodeCfg)
             return false;
         if (!nodeCfg->publicKey.empty())
             return this->checkPeerIdentityAllowed(peerId, publicKey);
@@ -386,7 +397,7 @@ namespace LOICollection::data::sync::service_detail {
             return false;
         auto remoteHello = std::move(*decodedHello);
         if (remoteHello.peer.nodeId == this->mCore.config.nodeId
-            || this->mCore.config.findNode(remoteHello.peer.nodeId) == nullptr
+            || !this->mCore.config.findNode(remoteHello.peer.nodeId)
             || !this->mCore.timestampFresh(remoteHello.peer.timestampMs))
             return false;
         if (!this->markNonceUsed(remoteHello.peer.nonce))
@@ -616,7 +627,7 @@ namespace LOICollection::data::sync::service_detail {
         std::lock_guard lock(this->mConnMutex);
         auto it = this->mConnections.find(node);
         if (it == this->mConnections.end() || !it->second || !it->second->alive)
-            return nullptr;
+            return {};
         return it->second;
     }
 
@@ -714,7 +725,11 @@ namespace LOICollection::data::sync::service_detail {
                 );
                 break;
             }
-            this->dispatch(conn, *frame);
+            try {
+                this->dispatch(conn, *frame);
+            } catch (...) {
+                break;
+            }
             this->mCore.notify();
         }
         conn->close();
@@ -722,6 +737,10 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncLink::attachConnection(std::shared_ptr<Connection> conn) {
+        if (this->mCore.stopping.load() || !this->mCore.running.load()) {
+            conn->close();
+            return;
+        }
         conn->ready = true;
         conn->lastSeen = steadyMs();
         {
@@ -813,7 +832,7 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncLink::handleAccepted(std::string const& remoteIp, asio::ip::tcp::socket socket) {
-        auto conn = std::make_shared<Connection>(this->mCore.io);
+        auto conn = makeShared<Connection>(this->mCore.io);
         conn->socket = std::move(socket);
         NodeId remote = 0;
         bool ok = false;
@@ -851,34 +870,49 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     bool SyncLink::spawnHandshakeWorker(std::string const& ip, asio::ip::tcp::socket socket) {
-        {
-            std::lock_guard lock(this->mWorkersMutex);
-            int limit = this->isIpBanned(ip) ? 1 : kMaxHandshakesPerIp;
-            auto it = this->mHandshakeByIp.find(ip);
-            int activeIp = it == this->mHandshakeByIp.end() ? 0 : it->second;
-            if (this->mActiveHandshakes >= this->mCore.config.maxConcurrentHandshakes
-                || activeIp >= limit)
-                return false;
-            this->mActiveHandshakes += 1;
-            this->mHandshakeByIp[ip] = activeIp + 1;
-        }
+        std::lock_guard lock(this->mWorkersMutex);
+        int limit = this->isIpBanned(ip) ? 1 : kMaxHandshakesPerIp;
+        auto it = this->mHandshakeByIp.find(ip);
+        int activeIp = it == this->mHandshakeByIp.end() ? 0 : it->second;
+        if (this->mActiveHandshakes >= this->mCore.config.maxConcurrentHandshakes
+            || activeIp >= limit)
+            return false;
+
+        auto done = makeShared<std::atomic<bool>>(false);
+        this->mHandshakeWorkers.push_back(HandshakeWorker{ std::thread{}, done });
         try {
-            std::thread([this, ip, socket = std::move(socket)]() mutable -> void {
-                this->handleAcceptedGuarded(ip, std::move(socket));
-            }).detach();
-            return true;
+            this->mHandshakeWorkers.back().thread = std::thread(
+                [this, ip, socket = std::move(socket), done]() mutable -> void {
+                    this->handleAcceptedGuarded(ip, std::move(socket));
+                    done->store(true);
+                }
+            );
         } catch (...) {
-            {
-                std::lock_guard lock(this->mWorkersMutex);
-                if (this->mActiveHandshakes > 0)
-                    this->mActiveHandshakes -= 1;
-                auto it = this->mHandshakeByIp.find(ip);
-                if (it != this->mHandshakeByIp.end() && --it->second <= 0)
-                    this->mHandshakeByIp.erase(it);
-            }
+            this->mHandshakeWorkers.pop_back();
             this->mWorkersCv.notify_all();
             return false;
         }
+        this->mActiveHandshakes += 1;
+        this->mHandshakeByIp[ip] = activeIp + 1;
+        return true;
+    }
+
+    void SyncLink::reapHandshakeWorkers() {
+        std::vector<HandshakeWorker> finished;
+        {
+            std::lock_guard lock(this->mWorkersMutex);
+            for (auto it = this->mHandshakeWorkers.begin(); it != this->mHandshakeWorkers.end();) {
+                if (it->done && it->done->load()) {
+                    finished.push_back(std::move(*it));
+                    it = this->mHandshakeWorkers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& worker : finished)
+            if (worker.thread.joinable())
+                worker.thread.join();
     }
 
     void SyncLink::acceptLoop() {
@@ -886,6 +920,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mAcceptor->non_blocking(true, ec);
 
         while (this->mCore.running.load() && !this->mCore.stopping.load()) {
+            this->reapHandshakeWorkers();
             asio::ip::tcp::socket socket(*this->mCore.io);
             this->mAcceptor->accept(socket, ec);
             if (ec) {

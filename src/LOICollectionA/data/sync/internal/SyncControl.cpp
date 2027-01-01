@@ -83,7 +83,7 @@ namespace LOICollection::data::sync::service_detail {
 
     std::unordered_set<NodeId> SyncControl::liveNodes() {
         std::unordered_set<NodeId> live;
-        if (this->mLink != nullptr) {
+        if (this->mLink) {
             for (auto const& conn : this->mLink->connectionSnapshot())
                 if (conn && conn->alive && conn->ready)
                     live.insert(conn->nodeId);
@@ -193,12 +193,12 @@ namespace LOICollection::data::sync::service_detail {
             if (now - this->mLastHeartbeat >= this->mCore.config.election.heartbeatMs) {
                 this->mLastHeartbeat = now;
                 this->mLastLeaderContact = now;
-                tasks.push_back(Task{ nullptr, MessageType::Heartbeat, this->heartbeatMessageLocked() });
+                tasks.push_back(Task{ {}, MessageType::Heartbeat, this->heartbeatMessageLocked() });
             }
             if (now - this->mLastTreeBroadcast >= this->mCore.config.election.leaseTtlMs) {
                 this->mLastTreeBroadcast = now;
                 this->buildTreeLocked(live);
-                tasks.push_back(Task{ nullptr, MessageType::TreeUpdate, this->treeMessageLocked() });
+                tasks.push_back(Task{ {}, MessageType::TreeUpdate, this->treeMessageLocked() });
             }
         } else if (now >= this->mElectionDeadline) {
             this->mTerm += 1;
@@ -213,15 +213,15 @@ namespace LOICollection::data::sync::service_detail {
 
             if (this->mCore.config.quorum(this->mVotes.size())) {
                 this->becomeLeaderLocked(live);
-                tasks.push_back(Task{ nullptr, MessageType::TreeUpdate, this->treeMessageLocked() });
-                tasks.push_back(Task{ nullptr, MessageType::Heartbeat, this->heartbeatMessageLocked() });
+                tasks.push_back(Task{ {}, MessageType::TreeUpdate, this->treeMessageLocked() });
+                tasks.push_back(Task{ {}, MessageType::Heartbeat, this->heartbeatMessageLocked() });
             } else {
                 SyncMessage request;
                 request.term = this->mTerm;
                 request.nodeId = this->mCore.config.nodeId;
                 request.leaderId = 0;
                 request.valueA = this->localMaxSeq();
-                tasks.push_back(Task{ nullptr, MessageType::VoteRequest, request });
+                tasks.push_back(Task{ {}, MessageType::VoteRequest, request });
             }
         }
         return tasks;
@@ -276,9 +276,9 @@ namespace LOICollection::data::sync::service_detail {
         std::vector<Task> tasks;
         std::lock_guard lock(this->mControlMutex);
         if (this->mIsLeader) {
-            tasks.push_back(Task{ nullptr, MessageType::Heartbeat, this->heartbeatMessageLocked() });
+            tasks.push_back(Task{ {}, MessageType::Heartbeat, this->heartbeatMessageLocked() });
             if (!this->mTree.empty())
-                tasks.push_back(Task{ nullptr, MessageType::TreeUpdate, this->treeMessageLocked() });
+                tasks.push_back(Task{ {}, MessageType::TreeUpdate, this->treeMessageLocked() });
         }
         return tasks;
     }
@@ -358,12 +358,12 @@ namespace LOICollection::data::sync::service_detail {
             );
             return;
         }
-        std::uint64_t ourSeq = this->localMaxSeq();
         SyncMessage response;
         response.nodeId = this->mCore.config.nodeId;
         bool granted = false;
         {
             std::lock_guard lock(this->mControlMutex);
+            std::uint64_t ourSeq = this->localMaxSeq();
             auto now = steadyMs();
             auto protectedWindow = static_cast<std::int64_t>(this->mCore.config.election.electionTimeoutMinMs);
             if (this->mIsLeader || (this->mLastLeaderContact != 0
@@ -404,12 +404,12 @@ namespace LOICollection::data::sync::service_detail {
                 }
             }
             response.leaderId = this->mLeaderId;
+            response.valueA = ourSeq;
         }
         if (granted)
             response.proofs.push_back(VoteProof{
                 this->mCore.config.nodeId, signVote(response.term, message.nodeId, this->mCore.identity)
             });
-        response.valueA = ourSeq;
         this->mLink->sendMessage(conn, MessageType::VoteResponse, response);
     }
 
@@ -457,14 +457,14 @@ namespace LOICollection::data::sync::service_detail {
                 return;
             }
             if (!this->mIsLeader && message.flag
-                && this->mCore.config.findNode(conn->nodeId) != nullptr
+                && this->mCore.config.findNode(conn->nodeId)
                 && conn->nodeId != this->mCore.config.nodeId) {
                 this->mVotes.insert(conn->nodeId);
                 this->mVoteProofs[conn->nodeId] = voteSignature;
                 if (this->mCore.config.quorum(this->mVotes.size())) {
                     this->becomeLeaderLocked(live);
-                    tasks.push_back(Task{ nullptr, MessageType::TreeUpdate, this->treeMessageLocked() });
-                    tasks.push_back(Task{ nullptr, MessageType::Heartbeat, this->heartbeatMessageLocked() });
+                    tasks.push_back(Task{ {}, MessageType::TreeUpdate, this->treeMessageLocked() });
+                    tasks.push_back(Task{ {}, MessageType::Heartbeat, this->heartbeatMessageLocked() });
                 }
             }
         }
@@ -504,7 +504,7 @@ namespace LOICollection::data::sync::service_detail {
                 );
                 return;
             }
-            if (this->mIsLeader && message.term <= this->mTerm)
+            if (this->mIsLeader && message.term == this->mTerm)
                 return;
             previousLeader = this->mLeaderId;
             if (message.term > this->mTerm) {

@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sync/internal/SyncCore.h"
 #include "LOICollectionA/data/sync/internal/SyncFrame.h"
 
@@ -79,7 +80,7 @@ namespace LOICollection::data::sync::service_detail {
         SyncMessage treeMessageLocked() const;
 
         SyncCore& mCore;
-        SyncLink* mLink = nullptr;
+        observer<SyncLink> mLink{};
 
         std::mutex mControlMutex;
         std::uint64_t mTerm = 0;

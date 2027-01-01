@@ -14,6 +14,7 @@
 #include <asio.hpp>
 #include <ll/api/Expected.h>
 
+#include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sync/SyncConfig.h"
 #include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncTypes.h"
@@ -30,6 +31,7 @@ namespace LOICollection::data::sync::service_detail {
     constexpr std::size_t kSnapshotPageSize = 256;
     constexpr std::size_t kSnapshotChunkBytes = 180u << 10;
     constexpr std::size_t kChangeBatchRows = 64;
+    constexpr std::size_t kMaxPendingPerOrigin = 512;
     constexpr std::size_t kHandshakeMaxFrameBytes = 64u << 10;
     constexpr int kHandshakeStallMs = 800;
     constexpr int kFrameStallMs = 1500;

@@ -54,8 +54,8 @@ namespace LOICollection::data::sync {
             return std::nullopt;
         std::array<std::uint8_t, 32> out{};
         size_t binLen = 0;
-        char const* end = nullptr;
-        if (sodium_hex2bin(out.data(), out.size(), hex.data(), hex.size(), nullptr, &binLen, &end) != 0)
+        char const* end{};
+        if (sodium_hex2bin(out.data(), out.size(), hex.data(), hex.size(), {}, &binLen, &end) != 0)
             return std::nullopt;
         if (binLen != 32 || end != hex.data() + hex.size())
             return std::nullopt;
@@ -68,7 +68,7 @@ namespace LOICollection::data::sync {
         crypto_generichash(
             out.data(), out.size(),
             reinterpret_cast<unsigned char const*>(message.data()), static_cast<unsigned long long>(message.size()),
-            nullptr, 0
+            {}, 0
         );
         return out;
     }
@@ -157,7 +157,7 @@ namespace LOICollection::data::sync {
 
     void SyncCrypto::wipe(void* data, std::size_t size) {
         ensureInitialized();
-        if (data != nullptr && size > 0)
+        if (data && size > 0)
             sodium_memzero(data, size);
     }
 

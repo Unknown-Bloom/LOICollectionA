@@ -163,6 +163,8 @@ namespace LOICollection::data::sync::detail {
                 return false;
             if (kind > static_cast<std::uint8_t>(ChangeKind::Clear) || cellCount > kMaxCells)
                 return false;
+            if (cellCount > this->mData.size() / 25)
+                return false;
 
             row.kind = static_cast<ChangeKind>(kind);
             row.cells.clear();
@@ -185,6 +187,8 @@ namespace LOICollection::data::sync::detail {
                 return false;
             if (versionCount > kMaxCells || (versionCount != 0 && versionCount != cellCount))
                 return false;
+            if (versionCount > this->mData.size() / 20)
+                return false;
 
             row.versions.clear();
             row.versions.reserve(versionCount);
@@ -206,6 +210,8 @@ namespace LOICollection::data::sync::detail {
                 return false;
             if (count > kMaxRows)
                 return false;
+            if (count > this->mData.size() / 37)
+                return false;
 
             changeSet.rows.clear();
             changeSet.rows.reserve(count);
@@ -219,6 +225,7 @@ namespace LOICollection::data::sync::detail {
         }
 
         std::string_view remaining() const noexcept { return this->mData; }
+        std::size_t remainingBytes() const noexcept { return this->mData.size(); }
         bool done() const noexcept { return this->mData.empty(); }
 
     private:
@@ -325,6 +332,8 @@ namespace LOICollection::data::sync {
 
         if (count > kMaxCells)
             return ll::makeStringError("schema column count exceeds limit");
+        if (count > reader.remainingBytes() / 6)
+            return ll::makeStringError("truncated schema columns");
 
         schema.columns.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
@@ -365,6 +374,8 @@ namespace LOICollection::data::sync {
         std::uint32_t count = 0;
         if (!reader.u32(count) || count > kMaxRows)
             return ll::makeStringError("invalid changeset list header");
+        if (count > reader.remainingBytes() / 100)
+            return ll::makeStringError("truncated changeset list");
 
         std::vector<ChangeSet> out;
         out.reserve(count);

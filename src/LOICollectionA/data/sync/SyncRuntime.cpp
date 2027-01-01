@@ -103,7 +103,7 @@ namespace LOICollection::data::sync {
 
         std::shared_ptr<JsonSyncSource> jsonSource;
         if (!jsonDatasets.empty()) {
-            jsonSource = std::make_shared<JsonSyncSource>();
+            jsonSource = makeShared<JsonSyncSource>();
             auto opened = jsonSource->open(dataDir / "sync" / "json_sync.db");
             if (!opened.has_value()) {
                 this->logError("Failed to open json sync store: " + opened.error().message());
@@ -131,7 +131,7 @@ namespace LOICollection::data::sync {
         }
 
         SyncSourceRegistry::getInstance().registerSource(
-            "sqlite", std::make_shared<SqliteSyncSource>()
+            "sqlite", makeShared<SqliteSyncSource>()
         );
         if (jsonSource)
             SyncSourceRegistry::getInstance().registerSource("json", jsonSource);
@@ -139,15 +139,15 @@ namespace LOICollection::data::sync {
         std::vector<std::unique_ptr<DatasetState>> jsonStates;
         if (jsonSource) {
             for (auto const& item : jsonDatasets) {
-                auto state = std::make_unique<DatasetState>();
+                auto state = makeOwned<DatasetState>();
                 state->name = item;
                 state->kind = "json";
-                state->store = nullptr;
                 jsonSource->prepareDataset(*state);
                 jsonStates.push_back(std::move(state));
             }
         }
 
+        auto nodeCount = effective.nodes.size();
         {
             std::lock_guard lock(this->mMutex);
             this->mConfig = std::move(effective);
@@ -163,10 +163,10 @@ namespace LOICollection::data::sync {
         for (auto const& item : config.tablePolicies)
             this->setTablePolicy(item.dataset, item.table, item.policy);
 
-        if (this->mConfig.nodes.size() % 2 == 0)
+        if (nodeCount % 2 == 0)
             detail::syncLogger()->warn(
                 "DatabaseSync has an even number of voters ({}), majority requires {}",
-                this->mConfig.nodes.size(), this->mConfig.nodes.size() / 2 + 1
+                nodeCount, nodeCount / 2 + 1
             );
 
         auto ensured = this->ensureNodeIdentity();
@@ -209,7 +209,7 @@ namespace LOICollection::data::sync {
     }
 
     void SyncRuntime::shutdown() {
-        std::unique_ptr<SyncService> service;
+        std::shared_ptr<SyncService> service;
         {
             std::lock_guard lock(this->mMutex);
             service = std::move(this->mService);
@@ -232,10 +232,9 @@ namespace LOICollection::data::sync {
             std::lock_guard lock(this->mIdentityMutex);
             this->mIdentity.reset();
         }
-        for (auto& [name, dataset] : datasets) {
+        for (auto& [name, dataset] : datasets)
             if (dataset && dataset->store)
                 dataset->store->setSyncEnabled(false);
-        }
         datasets.clear();
 
         {
@@ -271,7 +270,14 @@ namespace LOICollection::data::sync {
     }
 
     void SyncRuntime::mountDataset(std::string_view dataset, BlockStore& store) {
-        if (!this->enabled() || !this->mConfig.hasDataset(dataset))
+        SyncConfig config;
+        {
+            std::lock_guard lock(this->mMutex);
+            if (!this->mConfigured || !this->mConfig.enabled)
+                return;
+            config = this->mConfig;
+        }
+        if (!config.hasDataset(dataset))
             return;
 
         auto ensured = journal::ensureTables(store);
@@ -281,7 +287,7 @@ namespace LOICollection::data::sync {
             return;
         }
 
-        auto state = std::make_unique<DatasetState>();
+        auto state = makeOwned<DatasetState>();
         state->name = std::string(dataset);
         state->store = &store;
 
@@ -289,7 +295,7 @@ namespace LOICollection::data::sync {
         if (hlc.has_value() && hlc->has_value())
             state->hlc.reset(**hlc);
 
-        auto applied = journal::readApplied(store, this->mConfig.nodeId);
+        auto applied = journal::readApplied(store, config.nodeId);
         if (applied.has_value())
             state->lastSeq = applied.value();
 
@@ -308,8 +314,8 @@ namespace LOICollection::data::sync {
         if (!store.syncEnabled())
             return;
 
-        auto* dataset = this->dataset(store.dataset());
-        if (dataset == nullptr)
+        auto dataset = this->dataset(store.dataset());
+        if (!dataset)
             return;
 
         auto schema = detail::schemaOfCore(store, core);
@@ -339,10 +345,10 @@ namespace LOICollection::data::sync {
         if (!this->enabled() || xuid.empty() || localUuid.empty())
             return;
 
-        for (auto* dataset : this->datasets()) {
-            if (dataset == nullptr)
+        for (auto dataset : this->datasets()) {
+            if (!dataset)
                 continue;
-            if (dataset->store == nullptr) {
+            if (!dataset->store) {
                 if (auto src = SyncSourceRegistry::getInstance().source(dataset->kind)) {
                     if (auto claimed = src->claim(*dataset, xuid, localUuid); !claimed.has_value())
                         this->logWarn("Failed to claim json dataset '" + dataset->name + "': " + claimed.error().message());
@@ -366,19 +372,25 @@ namespace LOICollection::data::sync {
             }
         }
 
-        std::lock_guard lock(this->mMutex);
-        if (this->mService)
-            this->mService->requestLease();
+        std::shared_ptr<SyncService> service;
+        {
+            std::lock_guard lock(this->mMutex);
+            service = this->mService;
+        }
+        if (service)
+            service->requestLease();
     }
 
-    DatasetState* SyncRuntime::dataset(std::string_view name) noexcept {
+    observer<DatasetState> SyncRuntime::dataset(std::string_view name) noexcept {
         std::lock_guard lock(this->mMutex);
         auto it = this->mDatasets.find(std::string(name));
-        return it == this->mDatasets.end() ? nullptr : it->second.get();
+        if (it == this->mDatasets.end())
+            return {};
+        return it->second.get();
     }
 
-    std::vector<DatasetState*> SyncRuntime::datasets() {
-        std::vector<DatasetState*> out;
+    std::vector<observer<DatasetState>> SyncRuntime::datasets() {
+        std::vector<observer<DatasetState>> out;
         std::lock_guard lock(this->mMutex);
         out.reserve(this->mDatasets.size());
         for (auto const& [name, dataset] : this->mDatasets)
@@ -394,10 +406,11 @@ namespace LOICollection::data::sync {
         if (it == this->mDatasets.end())
             return std::nullopt;
 
-        auto& dataset = *it->second;
-        std::lock_guard tableLock(dataset.mutex);
-        auto tableIt = dataset.tables.find(std::string(table));
-        if (tableIt == dataset.tables.end())
+        if (!it->second)
+            return std::nullopt;
+        std::lock_guard tableLock(it->second->mutex);
+        auto tableIt = it->second->tables.find(std::string(table));
+        if (tableIt == it->second->tables.end())
             return std::nullopt;
         return tableIt->second.schema;
     }
@@ -410,10 +423,11 @@ namespace LOICollection::data::sync {
         if (it == this->mDatasets.end())
             return std::nullopt;
 
-        auto& dataset = *it->second;
-        std::lock_guard tableLock(dataset.mutex);
-        auto tableIt = dataset.tables.find(std::string(table));
-        if (tableIt == dataset.tables.end() || !tableIt->second.core.has_value())
+        if (!it->second)
+            return std::nullopt;
+        std::lock_guard tableLock(it->second->mutex);
+        auto tableIt = it->second->tables.find(std::string(table));
+        if (tableIt == it->second->tables.end() || !tableIt->second.core.has_value())
             return std::nullopt;
         return tableIt->second.core;
     }
@@ -424,20 +438,19 @@ namespace LOICollection::data::sync {
         std::vector<std::pair<std::string, TableSchema>> out;
         std::lock_guard lock(this->mMutex);
         auto it = this->mDatasets.find(std::string(datasetName));
-        if (it == this->mDatasets.end())
+        if (it == this->mDatasets.end() || !it->second)
             return out;
 
-        auto& dataset = *it->second;
-        std::lock_guard tableLock(dataset.mutex);
-        out.reserve(dataset.tables.size());
-        for (auto const& [name, entry] : dataset.tables)
+        std::lock_guard tableLock(it->second->mutex);
+        out.reserve(it->second->tables.size());
+        for (auto const& [name, entry] : it->second->tables)
             out.emplace_back(name, entry.schema);
         return out;
     }
 
     Seq SyncRuntime::peekNextSeq(std::string_view datasetName) {
-        auto* dataset = this->dataset(datasetName);
-        if (dataset == nullptr)
+        auto dataset = this->dataset(datasetName);
+        if (!dataset)
             return 0;
 
         std::lock_guard lock(dataset->mutex);
@@ -445,8 +458,8 @@ namespace LOICollection::data::sync {
     }
 
     void SyncRuntime::markSeqCommitted(std::string_view datasetName, Seq seq) {
-        auto* dataset = this->dataset(datasetName);
-        if (dataset == nullptr)
+        auto dataset = this->dataset(datasetName);
+        if (!dataset)
             return;
 
         std::lock_guard lock(dataset->mutex);
@@ -455,34 +468,37 @@ namespace LOICollection::data::sync {
     }
 
     Hlc SyncRuntime::nextHlc(std::string_view datasetName) {
-        auto* dataset = this->dataset(datasetName);
-        if (dataset == nullptr)
+        auto dataset = this->dataset(datasetName);
+        if (!dataset)
             return Hlc{HlcClock::nowMilliseconds(), 0};
         return dataset->hlc.next();
     }
 
     void SyncRuntime::observeHlc(std::string_view datasetName, Hlc hlc) {
-        auto* dataset = this->dataset(datasetName);
-        if (dataset != nullptr)
+        auto dataset = this->dataset(datasetName);
+        if (dataset)
             (void)dataset->hlc.observe(hlc);
     }
 
     void SyncRuntime::onLocalCommitted(std::string_view datasetName, ChangeSet const& changeSet) {
         this->markSeqCommitted(datasetName, changeSet.seq);
-
-        std::lock_guard lock(this->mMutex);
-        if (this->mService)
-            this->mService->onLocalChange(datasetName, changeSet);
+        std::shared_ptr<SyncService> service;
+        {
+            std::lock_guard lock(this->mMutex);
+            service = this->mService;
+        }
+        if (service)
+            service->onLocalChange(datasetName, changeSet);
     }
 
     ll::Expected<void> SyncRuntime::start() {
         if (!this->enabled())
             return {};
 
-        for (auto* dataset : this->datasets()) {
-            if (dataset == nullptr)
+        for (auto dataset : this->datasets()) {
+            if (!dataset)
                 continue;
-            if (dataset->store == nullptr) {
+            if (!dataset->store) {
                 if (auto src = SyncSourceRegistry::getInstance().source(dataset->kind)) {
                     auto initialized = src->initialize(*dataset);
                     if (!initialized.has_value())
@@ -505,21 +521,36 @@ namespace LOICollection::data::sync {
             }
         }
 
-        std::lock_guard lock(this->mMutex);
-        if (this->mService)
-            return {};
+        SyncConfig config;
+        {
+            std::lock_guard lock(this->mMutex);
+            if (this->mService)
+                return {};
+            if (!this->mConfigured || !this->mConfig.enabled)
+                return {};
+            config = this->mConfig;
+        }
 
-        auto service = std::make_unique<SyncService>(this->mConfig, *this);
+        auto service = makeShared<SyncService>(config, *this);
         auto started = service->start();
         if (!started.has_value())
             return ll::forwardError(started.error());
 
-        this->mService = std::move(service);
+        bool installed = false;
+        {
+            std::lock_guard lock(this->mMutex);
+            if (this->mConfigured && this->mConfig.enabled && !this->mService) {
+                this->mService = std::move(service);
+                installed = true;
+            }
+        }
+        if (!installed)
+            service->stop();
         return {};
     }
 
     void SyncRuntime::stop() {
-        std::unique_ptr<SyncService> service;
+        std::shared_ptr<SyncService> service;
         {
             std::lock_guard lock(this->mMutex);
             service = std::move(this->mService);
@@ -535,7 +566,7 @@ namespace LOICollection::data::sync {
         return this->mService && this->mService->running();
     }
 
-    SyncService* SyncRuntime::service() const noexcept {
+    observer<SyncService> SyncRuntime::service() const noexcept {
         std::lock_guard lock(this->mMutex);
         return this->mService.get();
     }
@@ -566,7 +597,7 @@ namespace LOICollection::data::sync {
         out.rateLimited = this->mRateLimited.load();
         out.lastApplyLagMs = this->mLastApplyLagMs.load();
 
-        std::vector<DatasetState*> states;
+        std::vector<observer<DatasetState>> states;
         {
             std::lock_guard lock(this->mMutex);
             states.reserve(this->mDatasets.size());
@@ -575,7 +606,7 @@ namespace LOICollection::data::sync {
                     states.push_back(dataset.get());
         }
         auto& registry = SyncSourceRegistry::getInstance();
-        for (auto* dataset : states) {
+        for (auto dataset : states) {
             DatasetMetrics item;
             item.name = dataset->name;
             auto src = registry.source(dataset->kind.empty() ? std::string_view("sqlite") : std::string_view(dataset->kind));
@@ -620,7 +651,7 @@ namespace LOICollection::data::sync {
             + " rateLimited=" + std::to_string(snapshot.rateLimited)
             + " lastApplyLagMs=" + std::to_string(snapshot.lastApplyLagMs);
 
-        std::vector<DatasetState*> states;
+        std::vector<observer<DatasetState>> states;
         {
             std::lock_guard lock(this->mMutex);
             for (auto const& [name, dataset] : this->mDatasets)
@@ -628,7 +659,7 @@ namespace LOICollection::data::sync {
                     states.push_back(dataset.get());
         }
         auto& registry = SyncSourceRegistry::getInstance();
-        for (auto* dataset : states) {
+        for (auto dataset : states) {
             out += "\ndataset " + dataset->name;
             for (auto const& item : snapshot.datasets)
                 if (item.name == dataset->name) {
@@ -672,14 +703,14 @@ namespace LOICollection::data::sync {
     ll::Expected<RowExplanation> SyncRuntime::explainRow(
         std::string_view datasetName, std::string_view table, std::string_view key
     ) const {
-        DatasetState* state = nullptr;
+        observer<DatasetState> state{};
         {
             std::lock_guard lock(this->mMutex);
             auto it = this->mDatasets.find(std::string(datasetName));
             if (it != this->mDatasets.end())
                 state = it->second.get();
         }
-        if (state == nullptr)
+        if (!state)
             return ll::makeStringError("sync dataset is not mounted: " + std::string(datasetName));
         auto src = SyncSourceRegistry::getInstance().source(
             state->kind.empty() ? std::string_view("sqlite") : std::string_view(state->kind)
@@ -723,9 +754,7 @@ namespace LOICollection::data::sync {
 
     NodeId SyncRuntime::tableOwner(std::string_view) const {
         std::lock_guard lock(this->mMutex);
-        if (!this->mConfig.nodes.empty())
-            return this->mConfig.nodes.front().id;
-        return this->mConfig.nodeId;
+        return this->mConfig.nodes.empty() ? this->mConfig.nodeId : this->mConfig.nodes.front().id;
     }
 
     void SyncRuntime::recordApplyRows(std::uint64_t count) {

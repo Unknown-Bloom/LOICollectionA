@@ -216,24 +216,25 @@ namespace LOICollection::data::sync::journal {
         if (!journal.has_value())
             return ll::forwardError(journal.error());
 
-        CellVersion version{ changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin };
         for (auto const& row : changeSet.rows) {
-            if (row.kind == ChangeKind::Delete) {
-                auto written = writeCellVersion(conn, row.table, row.key, -1, version);
+            CellVersion base{ changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin };
+            if (row.origin != 0)
+                base.node = row.origin;
+            if (row.hlc.wall != 0) {
+                base.wall = row.hlc.wall;
+                base.logic = row.hlc.logic;
+            }
+
+            if (row.kind == ChangeKind::Delete || row.kind == ChangeKind::Clear) {
+                auto written = writeCellVersion(conn, row.table, row.key, -1, base);
                 if (!written.has_value())
                     return ll::forwardError(written.error());
                 continue;
             }
 
-            if (row.kind == ChangeKind::Clear) {
-                auto written = writeCellVersion(conn, row.table, row.key, -1, version);
-                if (!written.has_value())
-                    return ll::forwardError(written.error());
-                continue;
-            }
-
-            for (auto const& cell : row.cells) {
-                auto written = writeCellVersion(conn, row.table, row.key, cell.key, version);
+            for (std::size_t i = 0; i < row.cells.size(); ++i) {
+                auto version = i < row.versions.size() ? row.versions[i] : base;
+                auto written = writeCellVersion(conn, row.table, row.key, row.cells[i].key, version);
                 if (!written.has_value())
                     return ll::forwardError(written.error());
             }
@@ -479,11 +480,11 @@ namespace LOICollection::data::sync::journal {
                 auto const& blob = statement.getColumn(0);
                 auto size = static_cast<std::size_t>(blob.getBytes());
                 auto const* data = static_cast<char const*>(blob.getBlob());
-                if (data == nullptr && size != 0) {
+                if (!data && size != 0) {
                     error = "journal payload is null";
                     return;
                 }
-                auto decoded = decodeChangeSet(std::string_view(data == nullptr ? "" : data, size));
+                auto decoded = decodeChangeSet(std::string_view(data ? data : "", size));
                 if (!decoded.has_value()) {
                     error = decoded.error().message();
                     return;
@@ -741,7 +742,7 @@ namespace LOICollection::data::sync::journal {
                 auto const* data = static_cast<char const*>(blob.getBlob());
                 auto size = static_cast<std::size_t>(blob.getBytes());
                 auto decoded = decodeTableSchema(
-                    std::string_view(data == nullptr ? "" : data, size)
+                    std::string_view(data ? data : "", size)
                 );
                 if (!decoded.has_value()) {
                     error = decoded.error().message();
@@ -772,7 +773,7 @@ namespace LOICollection::data::sync::journal {
                 auto const* data = static_cast<char const*>(blob.getBlob());
                 auto size = static_cast<std::size_t>(blob.getBytes());
                 auto decoded = decodeTableSchema(
-                    std::string_view(data == nullptr ? "" : data, size)
+                    std::string_view(data ? data : "", size)
                 );
                 if (!decoded.has_value()) {
                     error = decoded.error().message();

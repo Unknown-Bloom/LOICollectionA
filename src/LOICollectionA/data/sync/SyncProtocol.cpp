@@ -92,6 +92,7 @@ namespace LOICollection::data::sync::detail {
             return true;
         }
 
+        std::size_t remainingBytes() const noexcept { return this->mData.size(); }
         bool done() const noexcept { return this->mData.empty(); }
 
     private:
@@ -397,7 +398,8 @@ namespace LOICollection::data::sync {
         message.flag = flag != 0;
 
         std::uint32_t count = 0;
-        if (!reader.u32(count) || count > detail::kMaxVectorItems)
+        if (!reader.u32(count) || count > detail::kMaxVectorItems
+            || count > reader.remainingBytes() / 16)
             return ll::makeStringError("invalid applied vector");
         message.applied.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
@@ -408,7 +410,8 @@ namespace LOICollection::data::sync {
             message.applied.emplace_back(origin, seq);
         }
 
-        if (!reader.u32(count) || count > detail::kMaxVectorItems)
+        if (!reader.u32(count) || count > detail::kMaxVectorItems
+            || count > reader.remainingBytes() / 33)
             return ll::makeStringError("invalid extents vector");
         message.extents.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
@@ -422,7 +425,8 @@ namespace LOICollection::data::sync {
             message.extents.push_back(extent);
         }
 
-        if (!reader.u32(count) || count > detail::kMaxVectorItems)
+        if (!reader.u32(count) || count > detail::kMaxVectorItems
+            || count > reader.remainingBytes() / 16)
             return ll::makeStringError("invalid tree vector");
         message.tree.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
@@ -433,7 +437,8 @@ namespace LOICollection::data::sync {
             message.tree.emplace_back(node, parent);
         }
 
-        if (!reader.u32(count) || count > detail::kMaxVectorItems)
+        if (!reader.u32(count) || count > detail::kMaxVectorItems
+            || count > reader.remainingBytes() / 100)
             return ll::makeStringError("invalid changeset vector");
         message.changeSets.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
@@ -446,7 +451,8 @@ namespace LOICollection::data::sync {
             message.changeSets.push_back(std::move(*decoded));
         }
 
-        if (!reader.u32(count) || count > detail::kMaxVectorItems)
+        if (!reader.u32(count) || count > detail::kMaxVectorItems
+            || count > reader.remainingBytes() / 25)
             return ll::makeStringError("invalid schema vector");
         message.schemas.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
@@ -459,7 +465,8 @@ namespace LOICollection::data::sync {
             message.schemas.push_back(std::move(*decoded));
         }
 
-        if (!reader.u32(count) || count > detail::kMaxVectorItems)
+        if (!reader.u32(count) || count > detail::kMaxVectorItems
+            || count > reader.remainingBytes() / 76)
             return ll::makeStringError("invalid proof vector");
         message.proofs.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
@@ -625,7 +632,7 @@ namespace LOICollection::data::sync {
             reinterpret_cast<unsigned char*>(cipher.data()), mac.data(), &macLen,
             reinterpret_cast<unsigned char const*>(plain.data()), static_cast<unsigned long long>(plain.size()),
             reinterpret_cast<unsigned char const*>(header.data()), 12,
-            nullptr, nonce.data(), this->mSendKey.data()
+            {}, nonce.data(), this->mSendKey.data()
         );
         SyncCrypto::wipe(plain.data(), plain.size());
         if (rc != 0 || macLen != mac.size())
@@ -673,7 +680,7 @@ namespace LOICollection::data::sync {
         std::size_t cipherLen = body.size() - 12 - 16;
         std::string plain(cipherLen, '\0');
         int rc = crypto_aead_xchacha20poly1305_ietf_decrypt_detached(
-            reinterpret_cast<unsigned char*>(plain.data()), nullptr,
+            reinterpret_cast<unsigned char*>(plain.data()), {},
             reinterpret_cast<unsigned char const*>(body.data()) + 12, static_cast<unsigned long long>(cipherLen),
             reinterpret_cast<unsigned char const*>(body.data()) + 12 + cipherLen,
             reinterpret_cast<unsigned char const*>(body.data()), 12,

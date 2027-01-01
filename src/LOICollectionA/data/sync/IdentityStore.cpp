@@ -8,6 +8,7 @@
 
 #include <SQLiteCpp/SQLiteCpp.h>
 
+#include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/utils/core/SystemUtils.h"
 
 #include "LOICollectionA/data/sync/IdentityStore.h"
@@ -29,7 +30,7 @@ namespace LOICollection::data::sync {
             std::filesystem::create_directories(path.parent_path(), ec);
 
         try {
-            this->mDatabase = std::make_unique<SQLite::Database>(
+            this->mDatabase = makeOwned<SQLite::Database>(
                 path.string().c_str(), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE
             );
             this->mDatabase->setBusyTimeout(5000);
@@ -85,7 +86,7 @@ namespace LOICollection::data::sync {
 
     bool IdentityStore::opened() const noexcept {
         std::lock_guard lock(this->mDbMutex);
-        return this->mDatabase != nullptr;
+        return static_cast<bool>(this->mDatabase);
     }
 
     void IdentityStore::record(

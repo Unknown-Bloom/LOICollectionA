@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -58,7 +59,9 @@ namespace LOICollection::data::sync::service_detail {
     void SyncData::sendSchemas(std::shared_ptr<Connection> const& conn) {
         SyncMessage message;
         message.nodeId = this->mCore.config.nodeId;
-        for (auto* dataset : this->mCore.runtime.datasets()) {
+        for (auto dataset : this->mCore.runtime.datasets()) {
+            if (!dataset)
+                continue;
             for (auto const& [name, schema] : this->mCore.runtime.tableList(dataset->name))
                 message.schemas.push_back(schema);
         }
@@ -98,8 +101,9 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncData::sendAllVectors(std::shared_ptr<Connection> const& conn) {
-        for (auto* dataset : this->mCore.runtime.datasets())
-            this->sendVectors(conn, *dataset);
+        for (auto dataset : this->mCore.runtime.datasets())
+            if (dataset)
+                this->sendVectors(conn, *dataset);
     }
 
     void SyncData::sendAck(std::shared_ptr<Connection> const& conn, DatasetState& dataset) {
@@ -139,8 +143,8 @@ namespace LOICollection::data::sync::service_detail {
                 continue;
             }
 
-            auto* dataset = this->mCore.runtime.dataset(schema.dataset);
-            if (dataset == nullptr || dataset->store == nullptr || dataset->kind != "sqlite")
+            auto dataset = this->mCore.runtime.dataset(schema.dataset);
+            if (!dataset || !dataset->store || dataset->kind != "sqlite")
                 continue;
             auto written = journal::writeSchema(*dataset->store, schema);
             if (!written.has_value())
@@ -196,8 +200,8 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncData::handleChangeBatch(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-        auto* dataset = this->mCore.runtime.dataset(message.dataset);
-        if (dataset == nullptr)
+        auto dataset = this->mCore.runtime.dataset(message.dataset);
+        if (!dataset)
             return;
         {
             std::lock_guard lock(conn->dataMutex);
@@ -217,7 +221,7 @@ namespace LOICollection::data::sync::service_detail {
             return;
         if (changeSet.origin == this->mCore.config.nodeId)
             return;
-        if (this->mCore.config.findNode(changeSet.origin) == nullptr) {
+        if (!this->mCore.config.findNode(changeSet.origin)) {
             this->mCore.warnThrottled(
                 "origin:" + std::to_string(changeSet.origin),
                 "DatabaseSync rejected changeset from unauthorized origin "
@@ -286,12 +290,10 @@ namespace LOICollection::data::sync::service_detail {
                 this->drainPending(dataset, changeSet.origin, changeSet.seq);
                 appliedNow = true;
             } else {
-                auto& slot = this->mPending[dataset.name][changeSet.origin][changeSet.seq];
-                slot = changeSet;
-                if (this->mPending[dataset.name][changeSet.origin].size() > 512)
-                    this->mPending[dataset.name][changeSet.origin].erase(
-                        this->mPending[dataset.name][changeSet.origin].begin()
-                    );
+                auto& pending = this->mPending[dataset.name][changeSet.origin];
+                pending.insert_or_assign(changeSet.seq, changeSet);
+                while (pending.size() > kMaxPendingPerOrigin)
+                    pending.erase(std::prev(pending.end()));
 
                 SyncMessage pendingRequest;
                 pendingRequest.dataset = dataset.name;
@@ -347,8 +349,8 @@ namespace LOICollection::data::sync::service_detail {
     void SyncData::handleRequestRange(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.dataset.empty() || message.origin == 0)
             return;
-        auto* dataset = this->mCore.runtime.dataset(message.dataset);
-        if (dataset == nullptr)
+        auto dataset = this->mCore.runtime.dataset(message.dataset);
+        if (!dataset)
             return;
 
         Seq from = message.fromSeq;
@@ -402,8 +404,8 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncData::handleSnapshotRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-        auto* dataset = this->mCore.runtime.dataset(message.dataset);
-        if (dataset == nullptr) {
+        auto dataset = this->mCore.runtime.dataset(message.dataset);
+        if (!dataset) {
             SyncMessage error;
             error.dataset = message.dataset;
             error.nodeId = this->mCore.config.nodeId;
@@ -594,8 +596,8 @@ namespace LOICollection::data::sync::service_detail {
     void SyncData::handleSnapshotChunk(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.dataset.empty())
             return;
-        auto* dataset = this->mCore.runtime.dataset(message.dataset);
-        if (dataset == nullptr)
+        auto dataset = this->mCore.runtime.dataset(message.dataset);
+        if (!dataset)
             return;
 
         bool rejected = false;
@@ -669,8 +671,8 @@ namespace LOICollection::data::sync::service_detail {
     void SyncData::handleSnapshotEnd(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.dataset.empty())
             return;
-        auto* dataset = this->mCore.runtime.dataset(message.dataset);
-        if (dataset == nullptr)
+        auto dataset = this->mCore.runtime.dataset(message.dataset);
+        if (!dataset)
             return;
 
         bool rejected = false;
@@ -733,11 +735,6 @@ namespace LOICollection::data::sync::service_detail {
                 + std::to_string(conn->nodeId)
             );
         }
-        std::vector<std::pair<std::pair<OriginId, Seq>, ChangeSet>> verified;
-        verified.reserve(proofs.size());
-        for (auto& [origin, proof] : proofs)
-            verified.emplace_back(std::pair{ origin, proof.seq }, std::move(proof));
-
         auto src = this->mCore.sourceFor(*dataset);
         if (!src)
             return;
@@ -745,28 +742,42 @@ namespace LOICollection::data::sync::service_detail {
         {
             std::lock_guard applyLock(this->mApplyMutex);
             std::vector<std::pair<OriginId, Seq>> accepted;
-            for (auto const& [entry, proof] : verified) {
-                auto stored = src->applyBatch(*dataset, proof, true, false);
-                if (!stored.has_value()) {
+            accepted.reserve(proofs.size());
+            for (auto const& [origin, proof] : proofs)
+                accepted.emplace_back(origin, proof.seq);
+            if (!accepted.empty()) {
+                ApplyGuard guard;
+                auto written = src->writeAppliedBatch(*dataset, accepted);
+                if (!written.has_value()) {
                     this->mCore.warnThrottled(
-                        "snap-proof:" + std::to_string(conn->nodeId),
-                        "DatabaseSync snapshot proof store failed: " + stored.error().message()
+                        "snap-finalize:" + std::to_string(conn->nodeId),
+                        "DatabaseSync snapshot finalize failed: " + written.error().message()
                     );
-                    continue;
+                    return;
                 }
-                accepted.push_back(entry);
-            }
-            ApplyGuard guard;
-            auto written = src->writeAppliedBatch(*dataset, accepted);
-            if (!written.has_value()) {
-                this->mCore.warnThrottled(
-                    "snap-finalize:" + std::to_string(conn->nodeId),
-                    "DatabaseSync snapshot finalize failed: " + written.error().message()
-                );
-                return;
             }
 
-            this->mPending.erase(dataset->name);
+            Seq proofWatermark = 0;
+            for (auto const& [origin, seq] : accepted)
+                if (origin == conn->nodeId && seq > proofWatermark)
+                    proofWatermark = seq;
+            if (proofWatermark > 0) {
+                auto pendingIt = this->mPending.find(dataset->name);
+                if (pendingIt != this->mPending.end()) {
+                    auto originIt = pendingIt->second.find(conn->nodeId);
+                    if (originIt != pendingIt->second.end()) {
+                        auto& pending = originIt->second;
+                        for (auto it = pending.begin(); it != pending.end();) {
+                            if (it->first <= proofWatermark)
+                                it = pending.erase(it);
+                            else
+                                ++it;
+                        }
+                        if (pending.empty())
+                            pendingIt->second.erase(originIt);
+                    }
+                }
+            }
             bumpTypedTableRevision();
         }
 
@@ -1008,8 +1019,8 @@ namespace LOICollection::data::sync::service_detail {
         };
 
         if (periodic) {
-            for (auto* dataset : this->mCore.runtime.datasets()) {
-                if (dataset == nullptr)
+            for (auto dataset : this->mCore.runtime.datasets()) {
+                if (!dataset)
                     continue;
                 auto extents = loadExtents(*dataset);
                 for (auto const& conn : targets) {
@@ -1034,8 +1045,8 @@ namespace LOICollection::data::sync::service_detail {
         }
 
         for (auto const& name : dirtySets) {
-            auto* dataset = this->mCore.runtime.dataset(name);
-            if (dataset == nullptr)
+            auto dataset = this->mCore.runtime.dataset(name);
+            if (!dataset)
                 continue;
             auto extents = loadExtents(*dataset);
             if (extents.empty())
@@ -1053,8 +1064,8 @@ namespace LOICollection::data::sync::service_detail {
             if (it == byNode.end())
                 continue;
             auto const& conn = it->second;
-            for (auto* dataset : this->mCore.runtime.datasets()) {
-                if (dataset == nullptr)
+            for (auto dataset : this->mCore.runtime.datasets()) {
+                if (!dataset)
                     continue;
                 auto key = keyOf(node, dataset->name);
                 if (!processed.insert(key).second)
@@ -1086,8 +1097,8 @@ namespace LOICollection::data::sync::service_detail {
         std::int64_t timeCutoffMs = wallNow
             - static_cast<std::int64_t>(this->mCore.config.journal.retentionHours) * 3600000;
 
-        for (auto* dataset : this->mCore.runtime.datasets()) {
-            if (dataset == nullptr)
+        for (auto dataset : this->mCore.runtime.datasets()) {
+            if (!dataset)
                 continue;
 
             auto src = this->mCore.sourceFor(*dataset);

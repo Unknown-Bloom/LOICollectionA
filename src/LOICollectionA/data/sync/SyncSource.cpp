@@ -100,6 +100,8 @@ namespace LOICollection::data::sync {
     std::shared_ptr<ISyncSource> SyncSourceRegistry::source(std::string_view kind) const {
         std::lock_guard lock(this->mMutex);
         auto it = this->mSources.find(std::string(kind));
-        return it == this->mSources.end() ? nullptr : it->second;
+        if (it == this->mSources.end())
+            return {};
+        return it->second;
     }
 }

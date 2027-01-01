@@ -26,6 +26,7 @@
 
 #include <ll/api/Expected.h>
 
+#include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/json/JsonStorage.h"
 #include "LOICollectionA/data/sqlite/block/BlockStore.h"
 #include "LOICollectionA/data/sqlite/block/TypedTable.h"
@@ -230,13 +231,13 @@ namespace LOICollection::data::sync {
             return true;
         }
 
-        bool validEncSegment(std::string_view enc, std::string* decodedOut = nullptr) {
+        bool validEncSegment(std::string_view enc, std::string* decodedOut = {}) {
             if (enc.empty() || enc.size() > 384)
                 return false;
             auto decoded = decodeComp(enc);
             if (!decoded.has_value() || !validIdText(*decoded))
                 return false;
-            if (decodedOut != nullptr)
+            if (decodedOut)
                 *decodedOut = std::move(*decoded);
             return true;
         }
@@ -265,7 +266,7 @@ namespace LOICollection::data::sync {
                 std::string xuid;
                 if (!validEncSegment(owner.substr(2), &xuid))
                     return false;
-                if (xuidOut != nullptr)
+                if (xuidOut)
                     *xuidOut = std::move(xuid);
                 return true;
             }
@@ -281,7 +282,7 @@ namespace LOICollection::data::sync {
                 std::string uuid;
                 if (!validEncSegment(rest.substr(dash + 1), &uuid))
                     return false;
-                if (uuidOut != nullptr)
+                if (uuidOut)
                     *uuidOut = std::move(uuid);
                 return true;
             }
@@ -309,7 +310,7 @@ namespace LOICollection::data::sync {
                 std::string enc;
                 if (!extractScriptEnc(rest.substr(slash + 1), enc))
                     return false;
-                return validOwnerSegment(rest.substr(0, slash), nullptr, nullptr);
+                return validOwnerSegment(rest.substr(0, slash), {}, {});
             }
             return false;
         }
@@ -439,7 +440,7 @@ namespace LOICollection::data::sync {
         std::optional<nlohmann::ordered_json> parseJsonText(std::string const& text) {
             if (text.empty() || text.size() > kMaxSlotValueBytes)
                 return std::nullopt;
-            auto parsed = nlohmann::ordered_json::parse(text, nullptr, false);
+            auto parsed = nlohmann::ordered_json::parse(text, {}, false);
             if (parsed.is_discarded())
                 return std::nullopt;
             return parsed;
@@ -518,12 +519,12 @@ namespace LOICollection::data::sync {
         std::optional<nlohmann::ordered_json> evalNode(
             MatNode const& node, std::optional<CellVersion> const& parentBarrier
         ) {
-            MatRow const* selfRow = nullptr;
+            MatRow const* selfRow{};
             if (node.self.has_value() && (!parentBarrier.has_value() || node.self->version > *parentBarrier))
                 selfRow = &*node.self;
 
             std::optional<CellVersion> barrier = parentBarrier;
-            bool selfLeafish = selfRow != nullptr && (selfRow->tomb || selfRow->tag <= kTagSetMember);
+            bool selfLeafish = selfRow && (selfRow->tomb || selfRow->tag <= kTagSetMember);
             if (selfLeafish)
                 barrier = selfRow->version;
 
@@ -544,7 +545,7 @@ namespace LOICollection::data::sync {
                 return parseJsonText(selfRow->val);
             }
 
-            if (selfRow != nullptr && !selfLeafish && selfRow->tag >= kTagObject)
+            if (selfRow && !selfLeafish && selfRow->tag >= kTagObject)
                 return assembleContainer(selfRow->tag, kids);
 
             if (kids.empty())
@@ -716,7 +717,7 @@ namespace LOICollection::data::sync {
                 try {
                     std::error_code ec;
                     std::filesystem::create_directories(dbPath.parent_path(), ec);
-                    this->mDb = std::make_unique<SQLite::Database>(
+                    this->mDb = makeOwned<SQLite::Database>(
                         dbPath.string().c_str(), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE
                     );
                     this->mDb->setBusyTimeout(5000);
@@ -984,7 +985,7 @@ namespace LOICollection::data::sync {
 
                     auto instances = slot->instances;
                     for (auto* inst : instances) {
-                        if (inst == nullptr)
+                        if (!inst)
                             continue;
                         auto w = inst->writeSynced(merged);
                         if (!w.has_value())
@@ -1093,7 +1094,7 @@ namespace LOICollection::data::sync {
                         auto const& col = q.getColumn(0);
                         auto size = static_cast<std::size_t>(col.getBytes());
                         auto const* data = static_cast<char const*>(col.getBlob());
-                        auto decoded = decodeChangeSet(std::string_view(data == nullptr ? "" : data, size));
+                        auto decoded = decodeChangeSet(std::string_view(data ? data : "", size));
                         if (!decoded.has_value())
                             return ll::makeStringError("json journal decode failed: " + decoded.error().message());
                         out.push_back(std::move(*decoded));
@@ -1596,7 +1597,7 @@ namespace LOICollection::data::sync {
             }
 
             void trackFile(JsonStorage* storage, std::string_view dataset, std::string_view logical) {
-                if (storage == nullptr || !isSupportedDatasetName(dataset))
+                if (!storage || !isSupportedDatasetName(dataset))
                     return;
                 std::string logicalStr(logical);
                 std::string localRel = logicalStr;
@@ -1637,7 +1638,7 @@ namespace LOICollection::data::sync {
             }
 
             void trackScript(JsonStorage* storage, std::string_view relative) {
-                if (storage == nullptr)
+                if (!storage)
                     return;
                 std::string rel(relative);
                 if (rel.starts_with("storage/") && validLogicalFile("json:script", rel)) {
@@ -1651,7 +1652,7 @@ namespace LOICollection::data::sync {
             }
 
             void onLoad(JsonStorage* storage) {
-                if (storage == nullptr)
+                if (!storage)
                     return;
                 std::lock_guard lock(this->mMutex);
                 if (!this->mDb)
@@ -1696,7 +1697,7 @@ namespace LOICollection::data::sync {
             }
 
             void onDestroy(JsonStorage* storage) {
-                if (storage == nullptr)
+                if (!storage)
                     return;
                 std::lock_guard lock(this->mMutex);
                 auto it = this->mBindings.find(storage);
@@ -1716,7 +1717,7 @@ namespace LOICollection::data::sync {
                     return {};
                 auto slot = it->second;
                 auto stateIt = this->mStates.find(slot->dataset);
-                if (stateIt == this->mStates.end() || stateIt->second == nullptr)
+                if (stateIt == this->mStates.end() || !stateIt->second)
                     return {};
                 DatasetState& dataset = *stateIt->second;
 
@@ -1833,13 +1834,13 @@ namespace LOICollection::data::sync {
                 if (row.kind != ChangeKind::Upsert)
                     return false;
 
-                BlockProp const* tagCell = nullptr;
-                BlockProp const* valCell = nullptr;
+                BlockProp const* tagCell{};
+                BlockProp const* valCell{};
                 for (auto const& cell : row.cells) {
                     if (cell.key == 0) tagCell = &cell;
                     else if (cell.key == 1) valCell = &cell;
                 }
-                if (tagCell == nullptr || tagCell->type != PayloadType::Int)
+                if (!tagCell || tagCell->type != PayloadType::Int)
                     return false;
                 if (tagCell->intValue < kTagLeaf || tagCell->intValue > kTagSet)
                     return false;
@@ -1847,7 +1848,7 @@ namespace LOICollection::data::sync {
                 std::int64_t tag = tagCell->intValue;
                 std::string val;
                 if (tag <= kTagSetMember) {
-                    if (valCell == nullptr || valCell->type != PayloadType::Text)
+                    if (!valCell || valCell->type != PayloadType::Text)
                         return false;
                     if (valCell->textValue.empty() || valCell->textValue.size() > kMaxSlotValueBytes)
                         return false;
@@ -2102,7 +2103,7 @@ namespace LOICollection::data::sync {
                 if (it != this->mSlots.end())
                     return it->second;
 
-                auto slot = std::make_shared<JsonSlot>();
+                auto slot = makeShared<JsonSlot>();
                 slot->dataset = dataset;
                 slot->localRel = localRel;
                 slot->isPlayer = dataset == "json:playerdata";
@@ -2329,7 +2330,7 @@ namespace LOICollection::data::sync {
                 auto instances = slot->instances;
                 if (!instances.empty()) {
                     for (auto* inst : instances) {
-                        if (inst == nullptr)
+                        if (!inst)
                             continue;
                         auto w = inst->writeSynced(json);
                         if (!w.has_value())
@@ -2383,13 +2384,13 @@ namespace LOICollection::data::sync {
 
     ll::Expected<void> JsonSyncSource::apply(std::string_view dataset, ChangeSet const& changeSet) {
         auto* state = SyncRuntime::getInstance().dataset(dataset);
-        if (state == nullptr || state->kind != "json")
+        if (!state || state->kind != "json")
             return ll::makeStringError("json sync dataset is not registered: " + std::string(dataset));
         return this->applyBatch(*state, changeSet, true, true);
     }
 
     ll::Expected<void> JsonSyncSource::open(std::filesystem::path const& dbPath) {
-        auto engine = std::make_shared<json_sync_detail::JsonSyncEngine>();
+        auto engine = makeShared<json_sync_detail::JsonSyncEngine>();
         auto opened = engine->open(dbPath, dbPath.parent_path().parent_path());
         if (!opened.has_value())
             return ll::forwardError(opened.error());
@@ -2520,15 +2521,15 @@ namespace LOICollection::data::sync {
             if (!dataset.empty()) {
                 auto& runtime = SyncRuntime::getInstance();
                 if (!runtime.enabled() || !runtime.config().hasDataset(dataset))
-                    return nullptr;
+                    return {};
             } else {
                 auto& runtime = SyncRuntime::getInstance();
                 if (!runtime.enabled())
-                    return nullptr;
+                    return {};
             }
             auto src = std::static_pointer_cast<JsonSyncSource>(SyncSourceRegistry::getInstance().source("json"));
             if (!src)
-                return nullptr;
+                return {};
             return src->engine();
         }
     }

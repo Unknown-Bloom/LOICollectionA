@@ -13,6 +13,7 @@
 #include <ll/api/Expected.h>
 
 #include "LOICollectionA/base/Macro.h"
+#include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sqlite/block/TypedTable.h"
 #include "LOICollectionA/data/sync/Hlc.h"
 #include "LOICollectionA/data/sync/SyncConfig.h"
@@ -34,7 +35,7 @@ namespace LOICollection::data::sync {
     struct DatasetState {
         std::string name;
         std::string kind = "sqlite";
-        BlockStore* store = nullptr;
+        observer<BlockStore> store{};
         HlcClock hlc;
         Seq lastSeq = 0;
         bool baselineReady = false;
@@ -86,8 +87,8 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_API void registerTimeFold(BlockStore& store, std::string_view name);
         LOICOLLECTION_A_API void claimPlayer(std::string const& xuid, std::string const& localUuid);
 
-        LOICOLLECTION_A_NDAPI DatasetState* dataset(std::string_view name) noexcept;
-        LOICOLLECTION_A_NDAPI std::vector<DatasetState*> datasets();
+        LOICOLLECTION_A_NDAPI observer<DatasetState> dataset(std::string_view name) noexcept;
+        LOICOLLECTION_A_NDAPI std::vector<observer<DatasetState>> datasets();
         LOICOLLECTION_A_NDAPI std::optional<TableSchema> findTableSchema(
             std::string_view dataset, std::string_view table
         ) const;
@@ -133,7 +134,7 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_NDAPI ll::Expected<void> start();
         LOICOLLECTION_A_API void stop();
         LOICOLLECTION_A_NDAPI bool running() const noexcept;
-        LOICOLLECTION_A_NDAPI SyncService* service() const noexcept;
+        LOICOLLECTION_A_NDAPI observer<SyncService> service() const noexcept;
         LOICOLLECTION_A_NDAPI std::optional<NodeIdentity> nodeIdentity() const;
         LOICOLLECTION_A_API ll::Expected<NodeIdentity> ensureNodeIdentity();
 
@@ -150,7 +151,7 @@ namespace LOICollection::data::sync {
         std::filesystem::path mDataDir;
         bool mConfigured = false;
         std::unordered_map<std::string, std::unique_ptr<DatasetState>> mDatasets;
-        std::unique_ptr<SyncService> mService;
+        std::shared_ptr<SyncService> mService;
         mutable std::mutex mIdentityMutex;
         std::optional<NodeIdentity> mIdentity;
 

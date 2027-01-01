@@ -2,6 +2,7 @@
 #include <string>
 #include <utility>
 
+#include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sync/internal/SyncCore.h"
 
 #include "LOICollectionA/data/sync/SyncRuntime.h"
@@ -14,7 +15,7 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     SyncCore::SyncCore(SyncConfig const& cfg, SyncRuntime& rt)
-        : config(cfg), runtime(rt), io(std::make_shared<asio::io_context>()) {}
+        : config(cfg), runtime(rt), io(makeShared<asio::io_context>()) {}
 
     void SyncCore::notify() {
         {
@@ -34,12 +35,12 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     bool SyncCore::isAllowedNode(NodeId id) const noexcept {
-        return id != 0 && (id == this->config.nodeId || this->config.findNode(id) != nullptr);
+        return id != 0 && (id == this->config.nodeId || this->config.findNode(id));
     }
 
     std::optional<std::array<std::uint8_t, 32>> SyncCore::publicKeyFor(NodeId node) const {
-        auto const* nodeCfg = this->config.findNode(node);
-        if (nodeCfg == nullptr)
+        auto nodeCfg = this->config.findNode(node);
+        if (!nodeCfg)
             return std::nullopt;
         if (!nodeCfg->publicKey.empty()) {
             auto expected = SyncCrypto::fromHex32(nodeCfg->publicKey);

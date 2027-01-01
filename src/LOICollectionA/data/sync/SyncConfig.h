@@ -8,6 +8,7 @@
 #include <ll/api/Expected.h>
 
 #include "LOICollectionA/base/Macro.h"
+#include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sync/SyncTypes.h"
 
 namespace LOICollection::data::sync {
@@ -86,11 +87,11 @@ namespace LOICollection::data::sync {
             return false;
         }
 
-        [[nodiscard]] SyncNodeConfig const* findNode(NodeId id) const noexcept {
+        [[nodiscard]] observer<SyncNodeConfig const> findNode(NodeId id) const noexcept {
             for (auto const& node : this->nodes)
                 if (node.id == id)
                     return &node;
-            return nullptr;
+            return {};
         }
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> validate() const;

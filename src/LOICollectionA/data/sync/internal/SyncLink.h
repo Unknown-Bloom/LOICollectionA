@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -14,6 +15,7 @@
 #include <asio.hpp>
 #include <ll/api/Expected.h>
 
+#include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sync/internal/SyncCore.h"
 #include "LOICollectionA/data/sync/internal/SyncFrame.h"
 
@@ -87,6 +89,7 @@ namespace LOICollection::data::sync::service_detail {
         void handleAccepted(std::string const& remoteIp, asio::ip::tcp::socket socket);
         void handleAcceptedGuarded(std::string remoteIp, asio::ip::tcp::socket socket);
         bool spawnHandshakeWorker(std::string const& ip, asio::ip::tcp::socket socket);
+        void reapHandshakeWorkers();
         void acceptLoop();
         void dispatch(std::shared_ptr<Connection> const& conn, FrameData const& frame);
 
@@ -97,9 +100,14 @@ namespace LOICollection::data::sync::service_detail {
             std::int64_t banUntil = 0;
         };
 
+        struct HandshakeWorker {
+            std::thread thread;
+            std::shared_ptr<std::atomic<bool>> done;
+        };
+
         SyncCore& mCore;
-        SyncControl* mControl = nullptr;
-        SyncData* mData = nullptr;
+        observer<SyncControl> mControl{};
+        observer<SyncData> mData{};
         std::unique_ptr<asio::ip::tcp::acceptor> mAcceptor;
         std::thread mAcceptThread;
         std::vector<std::thread> mDialThreads;
@@ -107,6 +115,7 @@ namespace LOICollection::data::sync::service_detail {
         std::condition_variable mWorkersCv;
         int mActiveHandshakes = 0;
         std::unordered_map<std::string, int> mHandshakeByIp;
+        std::vector<HandshakeWorker> mHandshakeWorkers;
         std::mutex mRateMutex;
         std::unordered_map<std::string, IpRateState> mIpStates;
         std::mutex mNonceMutex;

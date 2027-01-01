@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sqlite/block/BlockStore.h"
 #include "LOICollectionA/data/sqlite/connection/PreparedStatements.h"
 
@@ -36,8 +37,8 @@ namespace LOICollection::data::sync {
         };
 
         struct CaptureContext {
-            BlockStore* store = nullptr;
-            DatasetState* dataset = nullptr;
+            observer<BlockStore> store{};
+            observer<DatasetState> dataset{};
             std::string datasetName;
             std::vector<RowChange> rows;
             std::unordered_map<std::string, std::size_t, TransparentHash, std::equal_to<>> rowIndex;
@@ -45,7 +46,7 @@ namespace LOICollection::data::sync {
                 schemas;
         };
 
-        thread_local CaptureContext* gContext = nullptr;
+        thread_local observer<CaptureContext> gContext{};
 
         std::string rowIndexKey(std::string_view table, std::string_view key) {
             std::string out;
@@ -130,7 +131,7 @@ namespace LOICollection::data::sync {
         class OuterScope final : public CaptureScope {
         public:
             OuterScope(BlockStore& store, DatasetState& dataset)
-                : mContext(std::make_unique<CaptureContext>()) {
+                : mContext(makeOwned<CaptureContext>()) {
                 this->mContext->store = &store;
                 this->mContext->dataset = &dataset;
                 this->mContext->datasetName = dataset.name;
@@ -139,7 +140,7 @@ namespace LOICollection::data::sync {
 
             ~OuterScope() override {
                 if (gContext == this->mContext.get())
-                    gContext = nullptr;
+                    gContext = {};
             }
 
             ll::Expected<void> prepare(SQLiteConnection& conn) override {
@@ -149,17 +150,17 @@ namespace LOICollection::data::sync {
                     return {};
 
                 auto& runtime = SyncRuntime::getInstance();
-                auto& dataset = *this->mContext->dataset;
+                auto const& datasetName = this->mContext->datasetName;
                 ChangeSet changeSet;
                 changeSet.origin = runtime.config().nodeId;
-                changeSet.seq = runtime.peekNextSeq(dataset.name);
-                changeSet.hlc = runtime.nextHlc(dataset.name);
+                changeSet.seq = runtime.peekNextSeq(datasetName);
+                changeSet.hlc = runtime.nextHlc(datasetName);
                 changeSet.rows = std::move(this->mContext->rows);
 
                 auto identity = runtime.ensureNodeIdentity();
                 if (!identity.has_value())
                     return ll::forwardError(identity.error());
-                signChangeSet(dataset.name, changeSet, *identity);
+                signChangeSet(datasetName, changeSet, *identity);
 
                 auto encoded = encodeChangeSet(changeSet);
                 if (!encoded.has_value())
@@ -226,7 +227,7 @@ namespace LOICollection::data::sync {
             }
 
         private:
-            CaptureContext* mContext = nullptr;
+            observer<CaptureContext> mContext{};
             std::vector<RowChange> mSnapshot;
             std::unordered_map<std::string, std::size_t, TransparentHash, std::equal_to<>> mIndex;
             bool mFinished = false;
@@ -249,19 +250,19 @@ namespace LOICollection::data::sync {
 
     std::unique_ptr<CaptureScope> beginWriteScope(BlockStore& store, bool nested) {
         if (!store.syncEnabled() || applying())
-            return nullptr;
+            return {};
 
         if (nested) {
-            if (gContext == nullptr || gContext->store != &store)
-                return nullptr;
-            return std::make_unique<NestedScope>(*gContext);
+            if (!gContext || gContext->store != &store)
+                return {};
+            return makeOwned<NestedScope>(*gContext);
         }
 
-        auto* dataset = SyncRuntime::getInstance().dataset(store.dataset());
-        if (dataset == nullptr)
-            return nullptr;
+        auto dataset = SyncRuntime::getInstance().dataset(store.dataset());
+        if (!dataset)
+            return {};
 
-        return std::make_unique<OuterScope>(store, *dataset);
+        return makeOwned<OuterScope>(store, *dataset);
     }
 
     void recordRow(
@@ -270,12 +271,12 @@ namespace LOICollection::data::sync {
     ) {
         if (!store.syncEnabled() || applying())
             return;
-        if (gContext == nullptr || gContext->store != &store)
+        if (!gContext || gContext->store != &store)
             return;
 
         auto& context = *gContext;
-        if (SyncRuntime::getInstance().tablePolicy(context.datasetName, table)
-            == SyncTablePolicy::LocalOnly)
+        auto& runtime = SyncRuntime::getInstance();
+        if (runtime.tablePolicy(context.datasetName, table) == SyncTablePolicy::LocalOnly)
             return;
         auto cached = context.schemas.find(table);
         if (cached == context.schemas.end()) {
@@ -298,9 +299,7 @@ namespace LOICollection::data::sync {
             row.cells.assign(cells.begin(), cells.end());
 
         if (cached->second.has_value())
-            row.key = canonicalKey(
-                SyncRuntime::getInstance(), *context.dataset, *cached->second, rowKey, row.cells
-            );
+            row.key = canonicalKey(runtime, *context.dataset, *cached->second, rowKey, row.cells);
 
         mergeRow(context, std::move(row));
     }
