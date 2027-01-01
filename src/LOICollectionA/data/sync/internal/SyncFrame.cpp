@@ -171,9 +171,9 @@ namespace LOICollection::data::sync::service_detail {
         asio::post(this->strand, [self]() -> void {
             asio::error_code ec;
             if (self->readTimer)
-                self->readTimer->cancel(ec);
+                self->readTimer->cancel();
             if (self->writeTimer)
-                self->writeTimer->cancel(ec);
+                self->writeTimer->cancel();
             self->socket.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
             self->socket.close(ec);
         });

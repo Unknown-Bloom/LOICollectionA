@@ -139,7 +139,6 @@ namespace LOICollection::data::sync::service_detail {
         std::mutex mConnMutex;
         std::unordered_map<NodeId, std::shared_ptr<Connection>> mConnections;
         std::unordered_set<NodeId> mDialing;
-        std::int64_t mLastParentDial = 0;
         std::int64_t mParentMissingSince = 0;
 
         std::mutex mHandshakeMutex;

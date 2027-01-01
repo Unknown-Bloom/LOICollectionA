@@ -102,7 +102,7 @@ namespace LOICollection::data::sync {
         }
 
         std::string canonicalKey(
-            SyncRuntime& runtime, DatasetState& dataset, TableSchema const& schema,
+            SyncRuntime& runtime, DatasetState&, TableSchema const& schema,
             std::string_view rowKey, std::vector<BlockProp> const& cells
         ) {
             auto rowSlot = schema.rowXuidSlot();

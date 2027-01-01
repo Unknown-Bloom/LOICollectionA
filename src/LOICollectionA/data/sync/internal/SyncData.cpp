@@ -1229,7 +1229,7 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncData::handleSnapshotManifest(
-        std::shared_ptr<Connection> const& conn, SyncMessage const& message
+        std::shared_ptr<Connection> const&, SyncMessage const& message
     ) {
         auto manifest = manifestFromMessage(message);
         if (manifest.dataset.empty() || manifest.origin == 0)

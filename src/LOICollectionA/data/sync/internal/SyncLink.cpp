@@ -367,7 +367,7 @@ namespace LOICollection::data::sync::service_detail {
         auto socket = makeShared<asio::ip::tcp::socket>(*this->mCore.io);
         auto timer = makeShared<asio::steady_timer>(*this->mCore.io);
         asio::error_code ec;
-        auto address = asio::ip::make_address(node->address, ec);
+        [[maybe_unused]] auto address = asio::ip::make_address(node->address, ec);
         if (!ec) {
             this->beginConnect(target, socket, timer);
             return;
@@ -422,7 +422,7 @@ namespace LOICollection::data::sync::service_detail {
             }
         }
         timer->expires_after(std::chrono::milliseconds(kConnectTimeoutMs));
-        timer->async_wait([socket, target, this](asio::error_code waitEc) -> void {
+        timer->async_wait([socket, target](asio::error_code waitEc) -> void {
             (void)target;
             if (!waitEc) {
                 asio::error_code closeEc;

@@ -44,7 +44,7 @@ namespace LOICollection::data::sync::service_detail {
         void handleRequestRange(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
         void handlePack(std::shared_ptr<Connection> const& conn, std::string const& payload);
         void handleSnapshotManifestRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleSnapshotManifest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleSnapshotManifest(std::shared_ptr<Connection> const&, SyncMessage const& message);
         void handleSnapshotPageRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
         void handleSnapshotPage(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
         void handleDigestSummary(std::shared_ptr<Connection> const& conn, SyncMessage const& message);

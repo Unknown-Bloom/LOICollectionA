@@ -1368,7 +1368,7 @@ namespace LOICollection::data::sync {
                     valid.push_back(std::move(*parsed));
                 }
 
-                Hlc mergedHlc = dataset.hlc.observe(changeSet.hlc);
+                dataset.hlc.observe(changeSet.hlc);
                 bool anyChanged = false;
                 std::set<std::string> changedTables;
 
