@@ -1,0 +1,86 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+#include <asio.hpp>
+#include <ll/api/Expected.h>
+
+#include "LOICollectionA/data/sync/SyncConfig.h"
+#include "LOICollectionA/data/sync/SyncCrypto.h"
+#include "LOICollectionA/data/sync/SyncTypes.h"
+
+namespace LOICollection::data::sync {
+    class SyncRuntime;
+    class ISyncSource;
+    struct DatasetState;
+}
+
+namespace LOICollection::data::sync::service_detail {
+    constexpr std::size_t kMaxQueueBytes = 8u << 20;
+    constexpr std::size_t kSnapshotRowsPerChunk = 256;
+    constexpr std::size_t kSnapshotPageSize = 256;
+    constexpr std::size_t kSnapshotChunkBytes = 180u << 10;
+    constexpr std::size_t kChangeBatchRows = 64;
+    constexpr std::size_t kHandshakeMaxFrameBytes = 64u << 10;
+    constexpr int kHandshakeStallMs = 800;
+    constexpr int kFrameStallMs = 1500;
+    constexpr int kWriteStallMs = 5000;
+    constexpr int kIdleTimeoutMs = 60000;
+    constexpr int kSnapshotSessionMs = 30000;
+    constexpr int kMaxHandshakesPerIp = 2;
+    constexpr std::uint64_t kMaxTermJump = 4;
+    constexpr int kConnectTimeoutMs = 3000;
+    constexpr int kBanDurationMs = 60000;
+    constexpr int kProbationIntervalMs = 2000;
+    constexpr int kLogThrottleMs = 5000;
+    constexpr std::size_t kLogThrottleEntries = 512;
+    constexpr int kProbeSummaryMs = 2000;
+    constexpr int kProbeLeaderWaitMs = 3000;
+    constexpr int kVectorIntervalMs = 1000;
+    constexpr int kTrimIntervalMs = 30000;
+
+    std::int64_t steadyMs();
+
+    struct SyncCore {
+        SyncConfig config;
+        SyncRuntime& runtime;
+        NodeIdentity identity{};
+        std::array<std::uint8_t, 32> pskKey{};
+        TrustStore trustStore;
+        std::shared_ptr<asio::io_context> io;
+
+        std::atomic<bool> running{ false };
+        std::atomic<bool> stopping{ false };
+
+        std::mutex logMutex;
+        std::unordered_map<std::string, std::int64_t> logThrottle;
+
+        std::mutex wakeMutex;
+        std::condition_variable wake;
+        bool wakeFlag = false;
+
+        SyncCore(SyncConfig const& cfg, SyncRuntime& rt);
+
+        void notify();
+        void waitDelay(std::int64_t ms);
+
+        [[nodiscard]] bool isAllowedNode(NodeId id) const noexcept;
+        [[nodiscard]] std::optional<std::array<std::uint8_t, 32>> publicKeyFor(NodeId node) const;
+        [[nodiscard]] bool wallAhead(std::int64_t wall, std::int64_t nowMs) const noexcept;
+        [[nodiscard]] bool hlcWithinWindow(Hlc const& hlc, std::int64_t nowMs) const noexcept;
+        [[nodiscard]] bool validChangeSetRows(ChangeSet const& changeSet, std::int64_t nowMs) const noexcept;
+        [[nodiscard]] int handshakeClockSkewBudgetMs() const noexcept;
+        [[nodiscard]] bool timestampFresh(std::int64_t timestampMs) const noexcept;
+        void warnThrottled(std::string const& key, std::string const& message);
+        [[nodiscard]] std::shared_ptr<ISyncSource> sourceFor(DatasetState const& dataset);
+    };
+}

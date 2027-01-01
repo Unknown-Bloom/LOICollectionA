@@ -590,6 +590,7 @@ namespace LOICollection::data::sync::source {
                 if (!tombstone.has_value() && retention.has_value()
                     && Hlc{ incomingVersion.wall, incomingVersion.logic } < *retention) {
                     dataset.staleRejected.fetch_add(1);
+                    SyncRuntime::getInstance().recordStaleRejected();
                     return false;
                 }
 
@@ -640,6 +641,7 @@ namespace LOICollection::data::sync::source {
                 if (!existing.has_value() && retention.has_value()
                     && Hlc{ cellVersion.wall, cellVersion.logic } < *retention) {
                     dataset.staleRejected.fetch_add(1);
+                    SyncRuntime::getInstance().recordStaleRejected();
                     continue;
                 }
 
@@ -696,6 +698,7 @@ namespace LOICollection::data::sync::source {
                 if (!tombstone.has_value() && retention.has_value()
                     && Hlc{ incoming.wall, incoming.logic } < *retention) {
                     dataset.staleRejected.fetch_add(1);
+                    SyncRuntime::getInstance().recordStaleRejected();
                     return false;
                 }
 
@@ -742,6 +745,7 @@ namespace LOICollection::data::sync::source {
                 if (!existing.has_value() && retention.has_value()
                     && Hlc{ incoming.wall, incoming.logic } < *retention) {
                     dataset.staleRejected.fetch_add(1);
+                    SyncRuntime::getInstance().recordStaleRejected();
                     continue;
                 }
 
@@ -889,6 +893,23 @@ namespace LOICollection::data::sync {
     ) {
         if (dataset.store == nullptr)
             return ll::makeStringError("sync dataset store is missing");
+        std::uint64_t removed = 0;
+        {
+            BlockProp params[] = {
+                intCell(0, static_cast<std::int64_t>(origin)),
+                intCell(0, static_cast<std::int64_t>(upTo))
+            };
+            auto counted = dataset.store->withQuery(
+                "syncJournalTrimCount",
+                "SELECT COUNT(*) FROM _sync_journal WHERE origin=? AND seq<=?",
+                params,
+                [&](SQLite::Statement& statement) {
+                    removed = static_cast<std::uint64_t>(statement.getColumn(0).getInt64());
+                }
+            );
+            if (!counted.has_value())
+                return ll::forwardError(counted.error());
+        }
         auto batch = WriteBatch::begin(*dataset.store);
         if (!batch.has_value())
             return ll::forwardError(batch.error());
@@ -901,11 +922,15 @@ namespace LOICollection::data::sync {
         if (!committed.has_value())
             return ll::forwardError(committed.error());
         if (trimmed->has_value()) {
+            if (removed > 0)
+                SyncRuntime::getInstance().recordJournalTrimmed(removed);
             auto gc = source::detail::gcCells(dataset);
             if (!gc.has_value())
                 SyncRuntime::getInstance().logWarn(
                     "DatabaseSync cell gc failed: " + gc.error().message()
                 );
+            else if (*gc > 0)
+                SyncRuntime::getInstance().recordCellGcRows(*gc);
         }
         return trimmed;
     }
@@ -922,6 +947,135 @@ namespace LOICollection::data::sync {
         std::string const& afterKey, std::size_t limit
     ) {
         return source::snapshotPage(dataset, onlyOrigin, afterKey, limit);
+    }
+
+    ll::Expected<std::uint64_t> SqliteSyncSource::cellCount(DatasetState& dataset) {
+        if (dataset.store == nullptr)
+            return ll::makeStringError("sync dataset store is missing");
+        std::uint64_t count = 0;
+        auto queried = dataset.store->withQuery(
+            "syncCellCount",
+            "SELECT COUNT(*) FROM _sync_cells",
+            std::span<const BlockProp>(),
+            [&](SQLite::Statement& statement) {
+                count = static_cast<std::uint64_t>(statement.getColumn(0).getInt64());
+            }
+        );
+        if (!queried.has_value())
+            return ll::forwardError(queried.error());
+        return count;
+    }
+
+    ll::Expected<RowExplanation> SqliteSyncSource::explainRow(
+        DatasetState& dataset, std::string_view tableName, std::string_view key
+    ) {
+        if (dataset.store == nullptr)
+            return ll::makeStringError("sync dataset store is missing");
+        std::string table(tableName);
+        auto entry = ensureTable(dataset, table);
+        if (!entry.has_value())
+            return ll::forwardError(entry.error());
+
+        std::string keyStr(key);
+        std::vector<std::string> keys{ keyStr };
+        auto versions = journal::readCellVersionsBatch(
+            *dataset.store, table, std::span<const std::string>(keys)
+        );
+        if (!versions.has_value())
+            return ll::forwardError(versions.error());
+
+        std::vector<std::pair<std::int32_t, CellVersion>> none;
+        auto found = versions->find(keyStr);
+        auto const& versionsForKey = found == versions->end() ? none : found->second;
+
+        RowExplanation out;
+        RowAccessor rowMap;
+        std::string physical = resolvePhysicalKey(entry->schema, keyStr);
+        if (entry->timeFold) {
+            auto root = dataset.store->idOf(0, timeFoldRootName(table));
+            if (!root.has_value())
+                return ll::forwardError(root.error());
+            if (root->has_value()) {
+                auto id = dataset.store->idOf(**root, keyStr);
+                if (!id.has_value())
+                    return ll::forwardError(id.error());
+                if (id->has_value()) {
+                    auto state = dataset.store->stateOf(**id);
+                    if (!state.has_value())
+                        return ll::forwardError(state.error());
+                    if (*state != BlockLifecycle::Deleted) {
+                        auto record = dataset.store->load(**id);
+                        if (!record.has_value())
+                            return ll::forwardError(record.error());
+                        auto columns = timeFoldColumns(*dataset.store);
+                        if (!columns.has_value())
+                            return ll::forwardError(columns.error());
+                        for (auto const& prop : record->props) {
+                            std::string name;
+                            if (prop.key == columns->bucket) name = "bucket";
+                            else if (prop.key == columns->count) name = "count";
+                            else if (prop.key == columns->sum) name = "sum";
+                            else if (prop.key == columns->min) name = "min";
+                            else if (prop.key == columns->max) name = "max";
+                            if (!name.empty())
+                                rowMap[name] = std::to_string(prop.intValue);
+                        }
+                    }
+                }
+            }
+        } else if (entry->core.has_value()) {
+            auto core = *entry->core;
+            auto id = dataset.store->idOf(core.root(), physical);
+            if (!id.has_value())
+                return ll::forwardError(id.error());
+            if (id->has_value()) {
+                auto state = dataset.store->stateOf(**id);
+                if (!state.has_value())
+                    return ll::forwardError(state.error());
+                if (*state != BlockLifecycle::Deleted) {
+                    auto data = core.getRowMap(physical);
+                    if (!data.has_value())
+                        return ll::forwardError(data.error());
+                    rowMap = std::move(*data);
+                }
+            }
+        }
+
+        auto const& schema = entry->schema;
+        for (std::size_t slot = 0; slot < schema.columns.size(); ++slot) {
+            auto version = findVersion(versionsForKey, static_cast<std::int32_t>(slot));
+            auto valueIt = rowMap.find(schema.columns[slot].name);
+            bool hasValue = valueIt != rowMap.end();
+            if (!hasValue && !version.has_value())
+                continue;
+            ColumnExplanation column;
+            column.column = schema.columns[slot].name;
+            if (hasValue)
+                column.value = valueIt->second;
+            column.hasVersion = version.has_value();
+            if (version.has_value())
+                column.version = *version;
+            out.columns.push_back(std::move(column));
+        }
+
+        auto tombstone = findVersion(versionsForKey, -1);
+        if (tombstone.has_value()) {
+            out.tombstoneVersion = *tombstone;
+            bool active = true;
+            for (auto const& [slot, version] : versionsForKey) {
+                if (slot < 0)
+                    continue;
+                if (*tombstone < version) {
+                    active = false;
+                    break;
+                }
+            }
+            out.tombstone = active;
+        }
+        out.dataset = dataset.name;
+        out.table = table;
+        out.key = keyStr;
+        return out;
     }
 
     namespace source {
@@ -1038,14 +1192,26 @@ namespace LOICollection::data::sync {
                 if (row.origin != 0)
                     incoming.node = row.origin;
 
+                auto policy = SyncRuntime::getInstance().tablePolicy(dataset.name, row.table);
+                if (policy == SyncTablePolicy::LocalOnly
+                    || (policy == SyncTablePolicy::SingleWriter
+                        && incoming.node != SyncRuntime::getInstance().tableOwner(dataset.name))) {
+                    SyncRuntime::getInstance().recordPolicyRejected();
+                    continue;
+                }
+
                 auto& versions = versionsByTable[row.table];
                 ll::Expected<bool> applied = entry->timeFold
                     ? applyTimeFoldRow(**batch, conn, dataset, *entry, row, incoming, retention, versions)
                     : applyNormalRow(**batch, conn, dataset, *entry, row, incoming, retention, versions);
                 if (!applied.has_value())
                     return ll::forwardError(applied.error());
-                if (applied.value())
+                if (applied.value()) {
                     changed = true;
+                    SyncRuntime::getInstance().recordApplyRows();
+                } else {
+                    SyncRuntime::getInstance().recordApplySkipped();
+                }
             }
 
             if (updateApplied) {

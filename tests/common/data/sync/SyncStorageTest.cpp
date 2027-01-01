@@ -1055,3 +1055,307 @@ TEST(SyncStorageTest, BatchVersionPreloadAppliesMultipleTimeFoldRows) {
     ASSERT_TRUE(afterStaleH.has_value());
     EXPECT_EQ(afterStaleH->sum, 70);
 }
+
+TEST(SyncStorageTest, PolicyLocalOnlySkipsCaptureAndRejectsRemote) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
+    sync_test_support::Env env("policy-local", 1, 2);
+    ASSERT_TRUE(env.repo != nullptr) << env.error;
+    auto& store = env.repo->store();
+    auto* dataset = SyncRuntime::getInstance().dataset("testds");
+    ASSERT_NE(dataset, nullptr);
+    auto table = Table::open(store, "Players");
+    ASSERT_TRUE(table.has_value()) << table.error().message();
+    auto& runtime = SyncRuntime::getInstance();
+    runtime.setTablePolicy("testds", "Players", SyncTablePolicy::LocalOnly);
+    EXPECT_EQ(runtime.tablePolicy("testds", "Players"), SyncTablePolicy::LocalOnly);
+
+    IdentityStore::getInstance().record("uuid-local", "7001", "Local", true);
+    ASSERT_TRUE(table->set("uuid-local", Col::name, std::string("Local")).has_value());
+    auto extents = journal::journalExtents(store);
+    ASSERT_TRUE(extents.has_value());
+    EXPECT_TRUE(extents->empty());
+    auto cells = journal::listCellVersions(store, "Players");
+    ASSERT_TRUE(cells.has_value());
+    EXPECT_TRUE(cells->empty());
+
+    auto before = runtime.metrics();
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(2, 1, 5000, {
+            upsertRow("Players", "x:1", { textCell(0, "Remote"), textCell(2, "1") })
+        }),
+        true, true
+    ).has_value());
+    auto after = runtime.metrics();
+    EXPECT_EQ(after.policyRejected, before.policyRejected + 1);
+    EXPECT_EQ(after.applyRows, before.applyRows);
+    auto present = table->has("x:1");
+    ASSERT_TRUE(present.has_value());
+    EXPECT_FALSE(present.value());
+}
+
+TEST(SyncStorageTest, PolicySingleWriterRejectsNonOwnerAndExplainRow) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
+    sync_test_support::Env env("policy-single", 1, 2);
+    ASSERT_TRUE(env.repo != nullptr) << env.error;
+    auto& store = env.repo->store();
+    auto* dataset = SyncRuntime::getInstance().dataset("testds");
+    ASSERT_NE(dataset, nullptr);
+    auto table = Table::open(store, "Players");
+    ASSERT_TRUE(table.has_value()) << table.error().message();
+    auto& runtime = SyncRuntime::getInstance();
+    runtime.setTablePolicy("testds", "Players", SyncTablePolicy::SingleWriter);
+    EXPECT_EQ(runtime.tableOwner("testds"), 1u);
+
+    auto beforeRejected = runtime.metrics();
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(2, 1, 5000, {
+            upsertRow("Players", "x:2", { textCell(0, "Remote"), textCell(2, "2") })
+        }),
+        true, true
+    ).has_value());
+    auto afterRejected = runtime.metrics();
+    EXPECT_EQ(afterRejected.policyRejected, beforeRejected.policyRejected + 1);
+    EXPECT_EQ(afterRejected.applyRows, beforeRejected.applyRows);
+    auto rejectedRow = table->has("x:2");
+    ASSERT_TRUE(rejectedRow.has_value());
+    EXPECT_FALSE(rejectedRow.value());
+
+    auto beforeOwner = runtime.metrics();
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(1, 1, 5100, {
+            upsertRow("Players", "x:1", { textCell(0, "Owner"), textCell(2, "1") })
+        }),
+        true, true
+    ).has_value());
+    auto afterOwner = runtime.metrics();
+    EXPECT_EQ(afterOwner.applyRows, beforeOwner.applyRows + 1);
+    auto ownerRow = table->getRow("x:1");
+    ASSERT_TRUE(ownerRow.has_value());
+    EXPECT_EQ(ownerRow->at("name"), "Owner");
+
+    auto explained = runtime.explainRow("testds", "Players", "x:1");
+    ASSERT_TRUE(explained.has_value()) << explained.error().message();
+    EXPECT_FALSE(explained->tombstone);
+    bool foundName = false;
+    for (auto const& column : explained->columns) {
+        if (column.column != "name")
+            continue;
+        foundName = true;
+        EXPECT_EQ(column.value, "Owner");
+        EXPECT_TRUE(column.hasVersion);
+        EXPECT_EQ(column.version.wall, 5100);
+        EXPECT_EQ(column.version.node, 1u);
+    }
+    EXPECT_TRUE(foundName);
+
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(1, 2, 5200, { deleteRow("Players", "x:1") }),
+        true, true
+    ).has_value());
+    auto tomb = runtime.explainRow("testds", "Players", "x:1");
+    ASSERT_TRUE(tomb.has_value()) << tomb.error().message();
+    EXPECT_TRUE(tomb->tombstone);
+    ASSERT_TRUE(tomb->tombstoneVersion.has_value());
+    EXPECT_EQ(tomb->tombstoneVersion->wall, 5200);
+
+    auto metrics = runtime.metrics();
+    ASSERT_FALSE(metrics.datasets.empty());
+    auto const& item = metrics.datasets.front();
+    EXPECT_EQ(item.name, "testds");
+    EXPECT_GT(item.cellRows, 0u);
+    EXPECT_GT(item.journalEntries, 0u);
+    auto text = runtime.diagnostics();
+    EXPECT_NE(text.find("applyRows="), std::string::npos);
+    EXPECT_NE(text.find("dataset testds"), std::string::npos);
+}
+
+TEST(SyncStorageTest, SyncConfigValidationChecksDiagnosticsAndPolicies) {
+    using namespace LOICollection::data::sync;
+
+    SyncConfig config;
+    config.enabled = true;
+    config.nodeId = 1;
+    config.bindAddress = "127.0.0.1";
+    config.port = 24457;
+    config.secret = "0123456789abcdef0123456789abcdef";
+    config.nodes.push_back(SyncNodeConfig{ 1, "127.0.0.1", 24457 });
+    ASSERT_TRUE(config.validate().has_value());
+    config.diagnostics.intervalSeconds = 0;
+    EXPECT_FALSE(config.validate().has_value());
+    config.diagnostics.intervalSeconds = 60;
+    config.diagnostics.alertThrottleSeconds = -1;
+    EXPECT_FALSE(config.validate().has_value());
+    config.diagnostics.alertThrottleSeconds = 300;
+    config.tablePolicies.push_back(SyncTablePolicyConfig{ "", "Players", SyncTablePolicy::Lww });
+    EXPECT_FALSE(config.validate().has_value());
+    config.tablePolicies.clear();
+    config.tablePolicies.push_back(SyncTablePolicyConfig{ "testds", "Players", SyncTablePolicy::SingleWriter });
+    EXPECT_TRUE(config.validate().has_value());
+}
+
+TEST(SyncStorageTest, ServiceStartStopJoinsAndTwoNodeTwoDatasetConverges) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+    namespace fs = std::filesystem;
+
+    auto root = fs::temp_directory_path() / "loicollectiona-sync-two-node";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    auto makeConfig = [&](NodeId id) {
+        SyncConfig config;
+        config.enabled = true;
+        config.nodeId = id;
+        config.bindAddress = "127.0.0.1";
+        config.port = static_cast<std::uint16_t>(24600 + id);
+        config.secret = "0123456789abcdef0123456789abcdef";
+        config.nodes = {
+            SyncNodeConfig{ 1, "127.0.0.1", 24601 },
+            SyncNodeConfig{ 2, "127.0.0.1", 24602 }
+        };
+        config.datasets = { "alpha", "beta" };
+        config.diagnostics.intervalSeconds = 60;
+        return config;
+    };
+
+    std::vector<ChangeSet> alphaFrom1;
+    std::vector<ChangeSet> betaFrom1;
+    {
+        auto& runtime = SyncRuntime::getInstance();
+        runtime.shutdown();
+        ASSERT_TRUE(runtime.configure(makeConfig(1), root / "node1").has_value());
+        auto openedA = BlockRepository::open((root / "node1" / "alpha.db").string(), 2);
+        ASSERT_TRUE(openedA.has_value()) << openedA.error().message();
+        auto repoA = std::move(*openedA);
+        auto openedB = BlockRepository::open((root / "node1" / "beta.db").string(), 2);
+        ASSERT_TRUE(openedB.has_value()) << openedB.error().message();
+        auto repoB = std::move(*openedB);
+        auto tableA = Table::open(repoA->store(), "Players");
+        ASSERT_TRUE(tableA.has_value()) << tableA.error().message();
+        auto tableB = Table::open(repoB->store(), "Records");
+        ASSERT_TRUE(tableB.has_value()) << tableB.error().message();
+        auto started = runtime.start();
+        ASSERT_TRUE(started.has_value()) << started.error().message();
+        ASSERT_TRUE(runtime.running());
+        IdentityStore::getInstance().record("uuid-a1", "8001", "Alpha", true);
+        IdentityStore::getInstance().record("uuid-b1", "8002", "Beta", true);
+        ASSERT_TRUE(tableA->set("uuid-a1", Col::name, std::string("Alpha")).has_value());
+        ASSERT_TRUE(tableB->set("uuid-b1", Col::name, std::string("Beta")).has_value());
+        runtime.stop();
+        EXPECT_FALSE(runtime.running());
+        auto aLog = journal::readJournal(repoA->store(), 1, 1, 16, 64);
+        ASSERT_TRUE(aLog.has_value());
+        alphaFrom1 = std::move(*aLog);
+        auto bLog = journal::readJournal(repoB->store(), 1, 1, 16, 64);
+        ASSERT_TRUE(bLog.has_value());
+        betaFrom1 = std::move(*bLog);
+        ASSERT_FALSE(alphaFrom1.empty());
+        ASSERT_FALSE(betaFrom1.empty());
+        repoA.reset();
+        repoB.reset();
+        runtime.shutdown();
+    }
+
+    std::vector<ChangeSet> alphaFrom2;
+    std::vector<ChangeSet> betaFrom2;
+    {
+        auto& runtime = SyncRuntime::getInstance();
+        runtime.shutdown();
+        ASSERT_TRUE(runtime.configure(makeConfig(2), root / "node2").has_value());
+        auto openedA = BlockRepository::open((root / "node2" / "alpha.db").string(), 2);
+        ASSERT_TRUE(openedA.has_value()) << openedA.error().message();
+        auto repoA = std::move(*openedA);
+        auto openedB = BlockRepository::open((root / "node2" / "beta.db").string(), 2);
+        ASSERT_TRUE(openedB.has_value()) << openedB.error().message();
+        auto repoB = std::move(*openedB);
+        auto tableA = Table::open(repoA->store(), "Players");
+        ASSERT_TRUE(tableA.has_value()) << tableA.error().message();
+        auto tableB = Table::open(repoB->store(), "Records");
+        ASSERT_TRUE(tableB.has_value()) << tableB.error().message();
+        auto* datasetA = runtime.dataset("alpha");
+        auto* datasetB = runtime.dataset("beta");
+        ASSERT_NE(datasetA, nullptr);
+        ASSERT_NE(datasetB, nullptr);
+        for (auto const& changeSet : alphaFrom1) {
+            auto applied = source::applyChangeSet(*datasetA, changeSet, true, true);
+            ASSERT_TRUE(applied.has_value()) << applied.error().message();
+        }
+        for (auto const& changeSet : betaFrom1) {
+            auto applied = source::applyChangeSet(*datasetB, changeSet, true, true);
+            ASSERT_TRUE(applied.has_value()) << applied.error().message();
+        }
+        auto rowA = tableA->getRow("x:8001");
+        ASSERT_TRUE(rowA.has_value());
+        EXPECT_EQ(rowA->at("name"), "Alpha");
+        auto rowB = tableB->getRow("x:8002");
+        ASSERT_TRUE(rowB.has_value());
+        EXPECT_EQ(rowB->at("name"), "Beta");
+        IdentityStore::getInstance().record("uuid-a2", "8003", "Alpha2", true);
+        IdentityStore::getInstance().record("uuid-b2", "8004", "Beta2", true);
+        ASSERT_TRUE(tableA->set("uuid-a2", Col::name, std::string("Alpha2")).has_value());
+        ASSERT_TRUE(tableB->set("uuid-b2", Col::name, std::string("Beta2")).has_value());
+        auto aLog = journal::readJournal(repoA->store(), 2, 1, 16, 64);
+        ASSERT_TRUE(aLog.has_value());
+        alphaFrom2 = std::move(*aLog);
+        auto bLog = journal::readJournal(repoB->store(), 2, 1, 16, 64);
+        ASSERT_TRUE(bLog.has_value());
+        betaFrom2 = std::move(*bLog);
+        ASSERT_FALSE(alphaFrom2.empty());
+        ASSERT_FALSE(betaFrom2.empty());
+        repoA.reset();
+        repoB.reset();
+        runtime.shutdown();
+    }
+
+    {
+        auto& runtime = SyncRuntime::getInstance();
+        runtime.shutdown();
+        ASSERT_TRUE(runtime.configure(makeConfig(1), root / "node1").has_value());
+        auto openedA = BlockRepository::open((root / "node1" / "alpha.db").string(), 2);
+        ASSERT_TRUE(openedA.has_value()) << openedA.error().message();
+        auto repoA = std::move(*openedA);
+        auto openedB = BlockRepository::open((root / "node1" / "beta.db").string(), 2);
+        ASSERT_TRUE(openedB.has_value()) << openedB.error().message();
+        auto repoB = std::move(*openedB);
+        auto tableA = Table::open(repoA->store(), "Players");
+        ASSERT_TRUE(tableA.has_value()) << tableA.error().message();
+        auto tableB = Table::open(repoB->store(), "Records");
+        ASSERT_TRUE(tableB.has_value()) << tableB.error().message();
+        auto* datasetA = runtime.dataset("alpha");
+        auto* datasetB = runtime.dataset("beta");
+        ASSERT_NE(datasetA, nullptr);
+        ASSERT_NE(datasetB, nullptr);
+        for (auto const& changeSet : alphaFrom2) {
+            auto applied = source::applyChangeSet(*datasetA, changeSet, true, true);
+            ASSERT_TRUE(applied.has_value()) << applied.error().message();
+        }
+        for (auto const& changeSet : betaFrom2) {
+            auto applied = source::applyChangeSet(*datasetB, changeSet, true, true);
+            ASSERT_TRUE(applied.has_value()) << applied.error().message();
+        }
+        auto rowA = tableA->getRow("x:8003");
+        ASSERT_TRUE(rowA.has_value());
+        EXPECT_EQ(rowA->at("name"), "Alpha2");
+        auto rowB = tableB->getRow("x:8004");
+        ASSERT_TRUE(rowB.has_value());
+        EXPECT_EQ(rowB->at("name"), "Beta2");
+        auto rowOldA = tableA->getRow("uuid-a1");
+        ASSERT_TRUE(rowOldA.has_value());
+        EXPECT_EQ(rowOldA->at("name"), "Alpha");
+        repoA.reset();
+        repoB.reset();
+        runtime.shutdown();
+    }
+    fs::remove_all(root, ec);
+}

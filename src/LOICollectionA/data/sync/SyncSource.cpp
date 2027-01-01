@@ -74,6 +74,16 @@ namespace LOICollection::data::sync {
         return source_detail_ns::unsupported();
     }
 
+    ll::Expected<std::uint64_t> ISyncSource::cellCount(DatasetState&) {
+        return std::uint64_t{ 0 };
+    }
+
+    ll::Expected<RowExplanation> ISyncSource::explainRow(
+        DatasetState&, std::string_view, std::string_view
+    ) {
+        return source_detail_ns::unsupported();
+    }
+
     SyncSourceRegistry& SyncSourceRegistry::getInstance() {
         static SyncSourceRegistry instance;
         return instance;

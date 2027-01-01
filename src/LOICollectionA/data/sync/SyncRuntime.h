@@ -43,6 +43,29 @@ namespace LOICollection::data::sync {
         std::unordered_map<std::string, TableEntry> tables;
     };
 
+    struct DatasetMetrics {
+        std::string name;
+        std::uint64_t applied = 0;
+        std::uint64_t floors = 0;
+        std::uint64_t journalEntries = 0;
+        std::uint64_t cellRows = 0;
+    };
+
+    struct SyncMetrics {
+        std::uint64_t applyRows = 0;
+        std::uint64_t applySkipped = 0;
+        std::uint64_t staleRejected = 0;
+        std::uint64_t policyRejected = 0;
+        std::uint64_t journalTrimmed = 0;
+        std::uint64_t cellGcRows = 0;
+        std::uint64_t snapshotRowsSent = 0;
+        std::uint64_t snapshotRowsReceived = 0;
+        std::uint64_t verifyFailures = 0;
+        std::uint64_t rateLimited = 0;
+        std::int64_t lastApplyLagMs = 0;
+        std::vector<DatasetMetrics> datasets;
+    };
+
     class SyncRuntime {
     public:
         LOICOLLECTION_A_NDAPI static SyncRuntime& getInstance();
@@ -82,6 +105,31 @@ namespace LOICollection::data::sync {
 
         LOICOLLECTION_A_API void onLocalCommitted(std::string_view dataset, ChangeSet const& changeSet);
 
+        LOICOLLECTION_A_NDAPI SyncMetrics metrics() const;
+        LOICOLLECTION_A_API std::string diagnostics() const;
+        LOICOLLECTION_A_NDAPI ll::Expected<RowExplanation> explainRow(
+            std::string_view dataset, std::string_view table, std::string_view key
+        ) const;
+        LOICOLLECTION_A_API void setTablePolicy(
+            std::string_view dataset, std::string_view table, SyncTablePolicy policy
+        );
+        LOICOLLECTION_A_NDAPI SyncTablePolicy tablePolicy(
+            std::string_view dataset, std::string_view table
+        ) const;
+        LOICOLLECTION_A_NDAPI NodeId tableOwner(std::string_view dataset) const;
+
+        LOICOLLECTION_A_API void recordApplyRows(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordApplySkipped(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordStaleRejected(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordPolicyRejected(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordJournalTrimmed(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordCellGcRows(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordSnapshotRowsSent(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordSnapshotRowsReceived(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordVerifyFailure(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordRateLimited(std::uint64_t count = 1);
+        LOICOLLECTION_A_API void recordApplyLagMs(std::int64_t lagMs);
+
         LOICOLLECTION_A_NDAPI ll::Expected<void> start();
         LOICOLLECTION_A_API void stop();
         LOICOLLECTION_A_NDAPI bool running() const noexcept;
@@ -105,5 +153,20 @@ namespace LOICollection::data::sync {
         std::unique_ptr<SyncService> mService;
         mutable std::mutex mIdentityMutex;
         std::optional<NodeIdentity> mIdentity;
+
+        std::atomic<std::uint64_t> mApplyRows{ 0 };
+        std::atomic<std::uint64_t> mApplySkipped{ 0 };
+        std::atomic<std::uint64_t> mStaleRejected{ 0 };
+        std::atomic<std::uint64_t> mPolicyRejected{ 0 };
+        std::atomic<std::uint64_t> mJournalTrimmed{ 0 };
+        std::atomic<std::uint64_t> mCellGcRows{ 0 };
+        std::atomic<std::uint64_t> mSnapshotRowsSent{ 0 };
+        std::atomic<std::uint64_t> mSnapshotRowsReceived{ 0 };
+        std::atomic<std::uint64_t> mVerifyFailures{ 0 };
+        std::atomic<std::uint64_t> mRateLimited{ 0 };
+        std::atomic<std::int64_t> mLastApplyLagMs{ 0 };
+
+        mutable std::mutex mPolicyMutex;
+        std::unordered_map<std::string, SyncTablePolicy> mTablePolicies;
     };
 }

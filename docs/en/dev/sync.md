@@ -25,7 +25,8 @@ Boundaries:
 - The `behaviorevent` dataset does not participate in synchronization (event logs are large and strongly local); it is skipped with a warning if configured;
 - JSON datasets use the `json:` prefix and must be listed explicitly in `Datasets` (they are not in the default list); unsupported `json:*` names are skipped with a warning;
 - The member list is **static configuration**: every node lists all members (including itself) in `Nodes`; runtime membership changes are not supported;
-- Synchronization is asynchronous and eventually consistent: local writes take effect immediately and other nodes converge after receiving changes; cross-server linearizable reads are not provided.
+- Synchronization is asynchronous and eventually consistent: local writes take effect immediately and other nodes converge after receiving changes; cross-server linearizable reads are not provided;
+- **Full replication, no sharding**: every dataset is replicated in full across the cluster and all nodes share the same logical data. No per-player or per-row shard routing exists; player leases and pushes cover the whole dataset, avoiding invisible data when no read routing exists.
 
 ## 2. Architecture Overview
 
@@ -64,6 +65,31 @@ Once the leader becomes the tree root, it builds a distribution tree from **acti
 - Each dataset maintains an independent change journal, where `(origin, seq)` uniquely identifies a `ChangeSet`; `seq` increases strictly per origin.
 - A receiver applies only changes with `seq == applied + 1`; duplicate or stale `seq` values are ignored idempotently. Changes that arrive early are buffered while the missing range is requested from the peer.
 - A whole `ChangeSet` is applied atomically inside one local SQLite transaction, so no partial application state is visible.
+
+### 2.4 Internal Modules, Lock Hierarchy, and Event-Driven Scheduling
+
+`SyncService.cpp` keeps only the `SyncService` facade, the `Impl` composition root, `start`/`stop`, and tick scheduling. Internal implementations live in `src/LOICollectionA/data/sync/internal/` (private headers, not part of public includes):
+
+| File | Responsibility |
+| --- | --- |
+| `SyncService.cpp` | Facade, composition root, `start`/`stop`, `tickLoop`, and periodic task scheduling |
+| `SyncFrame.{h,cpp}` | Frame structures, codec helpers, `Connection` definition and its `dataMutex`-protected data-plane state |
+| `SyncLink.{h,cpp}` | Sockets, accept/dial, handshakes, reader/writer threads, IP rate limiting, identity/TOFU validation, connection table |
+| `SyncControl.{h,cpp}` | Election, terms, heartbeats, tree construction, leases (dedicated `controlMutex`, never touches connection data structures) |
+| `SyncData.{h,cpp}` | Change application, pending ordered queue, ChangeBatch, vectors/acks, range, snapshot sessions, journal trimming and GC (dedicated `applyMutex`/dirty-set lock) |
+
+**Lock hierarchy** (fixed outer-to-inner order; no path may acquire locks in reverse):
+
+1. Connection/IO locks: `SyncLink::mConnMutex`, `Connection::sendMutex`, `Connection::queueMutex`, `Connection::dataMutex`, `SyncLink::mRateMutex`;
+2. `SyncControl::mControlMutex`;
+3. `SyncData::mApplyMutex`;
+4. `DatasetState::mutex`;
+5. SQLite connection/transaction locks (`BlockStore` connection pool and statement locks).
+
+Constraints: while `applyMutex` is held, no connection lock may be acquired and no network message may be sent; `ChangeBatch`, `RequestRange`, and `Ack` sends, dirty marking, and `notify()` all happen after `applyMutex` is released; `SyncControl` never calls into `SyncLink` to snapshot connections while holding `controlMutex` (it collects the live set outside the lock first); `SyncLink` invokes control/data callbacks without holding `mConnMutex`; `SyncCore::runtime` logging/wake mutexes are outermost and never call back into other components.
+
+**Event-driven scheduling**: `SyncCore` holds `wakeMutex`, `std::condition_variable wake`, and `wakeFlag`. `notify()` wakes the scheduler when a local transaction commits a ChangeSet, a reader receives a frame, a handshake completes or a connection becomes ready, a connection closes or a handshake fails, and when control-plane terms/deadlines change. `tickLoop` computes the nearest deadline (election timeout, heartbeat, tree broadcast, 1-second vector throttle, snapshot check, 30-second trim/GC, probe log) and waits using `wake.wait_until(deadline, predicate)`; it runs `tick()` only when woken or when the deadline expires. Idle time has no `sleep_for(20ms)` and no 20 ms scan of all connections/datasets. `dataTick` processes only datasets/connections marked in `mDirtyDatasets`/`mDirtyConnections` (local commits mark datasets; snapshot completion or disconnect/reconnect marks connections; a `node + dataset` key avoids duplicate pushes per cycle). Periodic ticks keep only the 1-second vector broadcast throttle, snapshot-gap checks, and trim/GC timing semantics. IO retry waits also use `waitDelay` with a stop predicate, so after `stop()` threads exit promptly and `join` cleanly.
+
 
 ## 3. Consistency Model
 
@@ -114,6 +140,30 @@ TimeFold tables are registered with the sync layer as `@timefold:<name>`, with b
 - Native incremental SQL (`col = col + delta`) becomes "read current value, then write the absolute value" on the capture path, so every change carries a complete absolute value instead of a relative delta;
 - Remote application writes that absolute value directly under LWW, so concurrent accumulation across servers is not amplified by duplicate application;
 - TimeFold registers its schema automatically on `open`, requiring no changes in business modules.
+
+### 3.6 Observability and Metrics
+
+`SyncRuntime` maintains in-process atomic counters, and `SyncRuntime::metrics()` returns a `SyncMetrics` snapshot: `applyRows` (rows applied that actually changed local state), `applySkipped` (rows skipped after losing LWW/tombstone comparison), `staleRejected` (rows dropped below the compaction retention floor; also kept per dataset in `DatasetState::staleRejected`), `policyRejected` (remote rows rejected by table policy), `journalTrimmed` (journal entries deleted by trimming), `cellGcRows` (rows removed from `_sync_cells` by GC), `snapshotRowsSent` / `snapshotRowsReceived` (rows sent/received in snapshot chunks), `verifyFailures` (failed handshake/ChangeSet/snapshot signature or identity verifications), `rateLimited` (ingress token bucket, concurrent handshake limit, and snapshot request throttle hits), `lastApplyLagMs` (clamped positive difference between local time and HLC wall when the latest remote ChangeSet was received), plus per-dataset fields in `datasets`: `applied` (maximum local applied seq across origins), `floors` (number of origins with compaction floors), `journalEntries` (estimated count of existing journal range entries), and `cellRows` (current `_sync_cells`/`js_cells` row count). `SyncRuntime::diagnostics()` renders readable text containing all global counters and each dataset's vectors, floors, journal entry count, and cell row count.
+
+After startup, `DatabaseSyncDriver` logs `diagnostics()` every `Diagnostics.IntervalSeconds` (default 60 seconds). When `verifyFailures` or `rateLimited` increases, or `lastApplyLagMs > LagWarnMs`, it logs an alert once; alerts are throttled by `Diagnostics.AlertThrottleSeconds`, and the thread is woken through a condition variable and joined in `stop()`/`shutdown()`.
+
+`SyncRuntime::explainRow(dataset, table, key)` returns a `RowExplanation`: dataset/table/key, whether the row is a tombstone and its `tombstoneVersion`, and for every column with a value or version a `ColumnExplanation{column, value, version, hasVersion}`. The SQLite source reads the current materialized row and `_sync_cells` versions (including the `col = -1` tombstone); the JSON source reads the `js_cells` slot's `tag`/`value`, version, and tombstone, which helps diagnose "why did this value win". `ISyncSource::cellCount()` and `explainRow()` are source extension points whose defaults return 0 and unsupported respectively.
+
+### 3.7 Synchronizable Table Policies and Design Constraints
+
+`SyncTablePolicy` defaults to `Lww` and can be declared either through configuration `DatabaseSync.Policies` (each entry has `Dataset`, `Table`, and `Policy` set to `Lww`, `SingleWriter`, or `LocalOnly`) or in code via `SyncRuntime::setTablePolicy(dataset, table, policy)`. `tablePolicy()` queries the current policy, and `tableOwner(dataset)` is fixed to the ID of the first node in `Nodes` (falling back to this node's `config.nodeId` when the list is empty); the rule does not change across elections.
+
+- `LocalOnly`: the capture path (SQLite `recordRow` and JSON `commitLocalRowsLocked`) skips the table entirely, writing no journal entry and producing no `ChangeSet`; the apply path rejects remote rows for the table and increments `policyRejected` (local capture skips are not counted).
+- `SingleWriter`: the apply path accepts only rows whose effective writing origin `row.origin` (or `ChangeSet.origin`/version node when the row has no `origin`) equals the table owner, rejecting and counting others in `policyRejected`. Snapshot rows carry the snapshot provider's `origin`, so snapshots for `SingleWriter` tables should be served by the owner, and non-owner local writes should be avoided (peers will reject them).
+- `Lww`: applies cell-level LWW and tombstone rules from section 3.2 with no additional restriction.
+
+Design constraints for synchronizable tables:
+
+- **No non-commutative writes**: replication carries final absolute values. Business code must not expose `col = col + delta`, `max(col, x)`, or other order- or execution-count-dependent relative writes to the sync layer (TimeFold already rewrites these to absolute values during capture). Model accumulation as independent event rows or maintain it under a single writer.
+- **Use single writer or reservations for money/inventory**: balances, stock, and currency must be declared `SingleWriter` and written only by the owner, or use reservations/ledgers (deduct a local reservation first, then write an absolute value) so concurrent LWW overwrites cannot oversell or lose updates.
+- **Unique-key conflict winner rule**: when different nodes insert the same canonical row key concurrently, no business-level merge occurs; cell-level LWW decides per cell, and the larger version `(wall, logic, node)` wins (`wall`, then `logic`, then `node`). Unique-key/index constraints are a business-layer responsibility, and the losing insert may be represented by the winning value after convergence.
+- **When to use each policy**: `SingleWriter` suits globally single-owned balances, counters, and switches; `LocalOnly` suits local caches, logs, and node-local state; `Lww` suits commutative independent fields (player profiles, notices, set membership). Policies constrain only the sync layer and do not replace business transactions or authorization checks.
+
 
 ## 4. Identity Model (XUID)
 
@@ -168,7 +218,6 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
     "Datasets": [
         "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"
     ],
-    "PlayerShards": 64,
     "Tree": { "MaxDepth": 3, "MaxChildren": 8 },
     "Election": {
         "HeartbeatMs": 500,
@@ -177,7 +226,9 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
         "LeaseTtlMs": 3000
     },
     "Journal": { "RetentionHours": 72, "MaxEntries": 200000, "OfflineGraceMinutes": 30 },
-    "Transport": { "FlushIntervalMs": 50, "BatchBytes": 262144, "MaxFrameBytes": 8388608 }
+    "Transport": { "BatchBytes": 262144, "MaxFrameBytes": 8388608 },
+    "Diagnostics": { "IntervalSeconds": 60, "AlertThrottleSeconds": 300, "LagWarnMs": 5000 },
+    "Policies": []
 }
 ```
 
@@ -193,16 +244,16 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 | `HandshakeClockSkewMs` | `60000` | Maximum allowed handshake timestamp skew in ms; out-of-window timestamps and replayed nonces are rejected |
 | `MaxHlcSkewMs` | `60000` | Maximum allowed wall-clock offset of remote change HLCs in ms; out-of-window batches are rejected to prevent clock poisoning (0 disables) |
 | `Nodes` | `[]` | Static cluster membership; each entry has `NodeId`, `Address`, `Port`, and optional `PublicKey` (64 hex chars of peer Ed25519 key); must include this node |
-| `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite datasets as `data:<file stem>` (e.g. `data:settings`; legacy bare names like `settings` are normalized automatically), JSON datasets as `json:cdk` / `json:notice` / `json:script` / `json:playerdata` (must be added explicitly; not in defaults) |
-| `PlayerShards` | `64` | Number of player lease shards; `xuid` is hashed into a shard |
+| `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite datasets as `data:<file stem>` (e.g. `data:settings`; legacy bare names like `settings` are normalized automatically), JSON datasets as `json:cdk` / `json:notice` / `json:script` / `json:playerdata` (must be added explicitly; not in defaults); replicated in full without sharding |
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | Maximum depth of the distribution tree and maximum children per node |
 | `Election.HeartbeatMs` | `500` | Leader heartbeat interval (milliseconds) |
 | `Election.ElectionTimeoutMinMs` / `MaxMs` | `1200` / `2400` | Lower and upper bounds of the election timeout (milliseconds) |
 | `Election.LeaseTtlMs` | `3000` | Leader lease and tree broadcast period (milliseconds) |
 | `Journal.RetentionHours` / `MaxEntries` / `OfflineGraceMinutes` | `72` / `200000` / `30` | Journal retention in hours, maximum entries per dataset (forced trim keeps the newest entries), and the grace window in minutes before offline nodes stop blocking trimming (0 means offline nodes always block trimming) |
-| `Transport.FlushIntervalMs` | `50` | Send-queue flush interval (milliseconds) |
 | `Transport.BatchBytes` | `262144` | Byte budget of one change batch |
 | `Transport.MaxFrameBytes` | `8388608` | Maximum size of one encrypted frame in bytes; larger frames are rejected |
+| `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | Periodic diagnostics interval (seconds), minimum throttle between failure/lag alerts (seconds, 0 disables throttling), and apply-lag alert threshold (milliseconds) |
+| `Policies` | `[]` | Table policy declarations, each `{ "Dataset": "...", "Table": "...", "Policy": "Lww" | "SingleWriter" | "LocalOnly" }`; equivalent to code `setTablePolicy`, see section 3.7 |
 
 Deployment requirements:
 
@@ -243,7 +294,7 @@ The sync layer lives in `src/LOICollectionA/data/sync/`; modules need no busines
 - `TypedTable::open`: registers the table schema and `TypedTableCore` with the runtime for journal capture, snapshots, and remote application;
 - `TimeFold::open`: registers the `@timefold:<name>` table;
 - Write paths: single-row writes in `TypedTable`, `TypedTableBatch`, `TimeFold`, and `clearTypedTable` all go through `WriteBatch` capture and produce `_sync_journal` entries;
-- `SyncRuntime::start()` / `stop()` / `shutdown()`: driven by the plugin in the `enable`, `disable`, and `unload` stages;
+- `SyncRuntime::start()` / `stop()` / `shutdown()`: driven by the plugin in the `enable`, `disable`, and `unload` stages; `SyncRuntime::metrics()` / `diagnostics()` / `explainRow()` and `setTablePolicy()` / `tablePolicy()` / `tableOwner()` provide diagnostics, troubleshooting, and policy APIs; `DatabaseSyncDriver` handles configuration mapping, periodic diagnostics logs, and alert throttling;
 - `ISyncSource` / `SyncSourceRegistry`: registers sync sources by kind. `sqlite` (`SqliteSyncSource`) and `json` (`JsonSyncSource`) share `SyncService` election, distribution, snapshot, and watermark flows;
 - JSON hooks: `ScriptStorage::store` calls `jsonhook::trackScript` for `storage` / `playerdata` files; `CdkPlugin` and `NoticePlugin` call `jsonhook::trackFile` for `cdk.json` / `notice.json` before `load()`; `JsonStorage::load` / `save` / destructor fire `onLoad` / `onSave` / `onDestroy` after releasing the file mutex.
 
@@ -336,7 +387,7 @@ Common issues:
 
 - `SyncCryptoTest`: standard vectors for SHA-256, HMAC-SHA256, and ChaCha20;
 - `SyncProtocolTest`: `ChangeSet` / `SyncMessage` encode-decode round trips, `SecureSession` rejection of tampered frames and replays;
-- `SyncStorageTest`: outer transaction merging nested savepoints and discarding on rollback, convergence between two databases and player claiming, absolute-value capture and application for TimeFold, compaction floors and advancing journal extents, paginated snapshots matching whole results, version-table GC and stale-write guards, and bulk version preload on regular and TimeFold tables.
+- `SyncStorageTest`: outer transaction merging nested savepoints and discarding on rollback, convergence between two databases and player claiming, absolute-value capture and application for TimeFold, compaction floors and advancing journal extents, paginated snapshots matching whole results, version-table GC and stale-write guards, bulk version preload on regular and TimeFold tables, `LocalOnly` capture filtering and remote rejection, `SingleWriter` owner checks/rejection counting with `explainRow` versions and tombstones, metrics and `diagnostics()` text, configuration validation for diagnostics and policy fields, two-node/two-dataset bidirectional journal convergence, and clean reclamation of scheduler threads after `SyncRuntime::start()`/`stop()`.
 
 `tests/common/data/sync/SyncSecurityTest.cpp` covers protocol v2 security paths (handshake v3): RFC 5869 HKDF-SHA256 official vector, Ed25519 identity persistence and tamper rejection, X25519 ECDH binding with PSK and signatures (`authProof` and the responder signature payload free of `masterKey`, initiator `pskProof` bound to `masterKey`, legacy handshake versions rejected), XChaCha20-Poly1305 `SecureSession` hiding message types inside ciphertext, epoch/ciphertext tamper rejection without corrupting receiver state, continuous traffic across key rekeys, TOFU first-use pinning surviving restarts with impersonation rejected, and ChangeSet signature dataset binding with tamper detection for cells, sequence numbers and row-level versions.
 

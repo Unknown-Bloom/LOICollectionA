@@ -26,7 +26,7 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_NDAPI bool running() const noexcept;
 
         LOICOLLECTION_A_API void onLocalChange(std::string_view dataset, ChangeSet const& changeSet);
-        LOICOLLECTION_A_API void requestLease(std::string const& xuid);
+        LOICOLLECTION_A_API void requestLease();
 
     private:
         struct Impl;

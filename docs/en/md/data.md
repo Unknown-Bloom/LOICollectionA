@@ -292,7 +292,6 @@ When you upgrade the plugin version, newly added configuration items are automat
                 "data:statistics",
                 "data:tpa"
             ],
-            "PlayerShards": 64, // Number of player lease shards
             "Tree": { // Hierarchical tree distribution configuration
                 "MaxDepth": 3, // Maximum depth of the distribution tree
                 "MaxChildren": 8 // Maximum children per node
@@ -309,10 +308,15 @@ When you upgrade the plugin version, newly added configuration items are automat
                 "OfflineGraceMinutes": 30 // Grace period in minutes before offline nodes stop blocking trimming (0 means offline nodes always block trimming)
             },
             "Transport": { // Transport configuration
-                "FlushIntervalMs": 50, // Send queue flush interval (in milliseconds)
                 "BatchBytes": 262144, // Byte budget of one change batch
                 "MaxFrameBytes": 8388608 // Maximum size of one encrypted frame in bytes
-            }
+            },
+            "Diagnostics": { // Diagnostics logging configuration
+                "IntervalSeconds": 60, // Periodic diagnostics log interval (in seconds)
+                "AlertThrottleSeconds": 300, // Minimum throttle between failure/lag alerts (in seconds)
+                "LagWarnMs": 5000 // Apply lag alert threshold (in milliseconds)
+            },
+            "Policies": [] // Optional table policy declarations: Dataset / Table / Policy (Lww, SingleWriter, LocalOnly)
         }
     },
     "ClientConfig": { // Client configuration (only takes effect for client targets)
@@ -411,11 +415,12 @@ Since 1.19.0, multiple server instances can form a cluster through `ServerConfig
 | `HandshakeClockSkewMs` / `MaxHlcSkewMs` | `60000` / `60000` | Handshake timestamp window and remote HLC clock-poisoning guard in ms |
 | `Nodes` | `[]` | Static cluster member list (`NodeId`, `Address`, `Port`, optional `PublicKey` 64 hex Ed25519 key); must include this node |
 | `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite as `data:<db name>` (e.g. `data:settings`, legacy bare names normalized automatically) or `json:cdk` / `json:notice` / `json:script` / `json:playerdata`; keep them consistent across nodes |
-| `PlayerShards` | `64` | Number of player shards hashed by `xuid` |
 | `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | Maximum depth of the hierarchical distribution tree and maximum children per node |
 | `Election.*` | see example | Heartbeat interval, election timeout bounds, leader lease and tree broadcast period |
 | `Journal.*` | `72` / `200000` | Journal retention hours and maximum entry count |
-| `Transport.*` | see example | Send-queue flush interval, batch byte budget, maximum frame size |
+| `Transport.*` | see example | Batch byte budget and maximum frame size |
+| `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | Periodic diagnostics interval, failure/lag alert throttle (seconds), and lag alert threshold (ms) |
+| `Policies` | `[]` | Table policy declaration array; each entry has `Dataset`, `Table`, and `Policy` (`Lww` / `SingleWriter` / `LocalOnly`) |
 
 Enabling steps:
 
@@ -424,7 +429,7 @@ Enabling steps:
 3. Set `Enabled` to `true` and restart the servers; an odd number of voting nodes is recommended;
 4. Back up the `data` directory before enabling it for the first time. Existing data on each node is merged by cell-level LWW during the first sync, and whole databases are not deleted.
 
-Each synchronized SQLite database gains five internal tables: `_sync_journal`, `_sync_cells`, `_sync_applied`, `_sync_schema`, and `_sync_state`. JSON sync state is stored separately in `data/sync/json_sync.db` without changing the layout of the original JSON files. `data/sync/identity.db` stores each server's own `uuid <-> xuid` mapping and is never synchronized.
+Each synchronized SQLite database gains six internal tables: `_sync_journal`, `_sync_cells`, `_sync_applied`, `_sync_schema`, `_sync_state`, and `_sync_compaction`. JSON sync state is stored separately in `data/sync/json_sync.db` without changing the layout of the original JSON files. `data/sync/identity.db` stores each server's own `uuid <-> xuid` mapping and is never synchronized.
 
 Key points for JSON sync and player identity:
 

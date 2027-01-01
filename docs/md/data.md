@@ -292,7 +292,6 @@
                 "data:statistics",
                 "data:tpa"
             ],
-            "PlayerShards": 64, // 玩家租约分片数量
             "Tree": { // 分层树形分发配置
                 "MaxDepth": 3, // 分发树最大深度
                 "MaxChildren": 8 // 单节点最大子节点数
@@ -309,10 +308,15 @@
                 "OfflineGraceMinutes": 30 // 离线节点不阻塞裁剪的宽限时长（单位为分钟，0 表示离线节点始终阻塞裁剪）
             },
             "Transport": { // 传输配置
-                "FlushIntervalMs": 50, // 发送队列刷出间隔（单位为毫秒）
                 "BatchBytes": 262144, // 单个变更批次的字节预算
                 "MaxFrameBytes": 8388608 // 单个加密帧的最大字节数
-            }
+            },
+            "Diagnostics": { // 诊断日志配置
+                "IntervalSeconds": 60, // 周期输出诊断日志的间隔（单位为秒）
+                "AlertThrottleSeconds": 300, // 失败/滞后告警的最小节流间隔（单位为秒）
+                "LagWarnMs": 5000 // 应用滞后告警阈值（单位为毫秒）
+            },
+            "Policies": [] // 可选的表同步策略声明：Dataset / Table / Policy（Lww、SingleWriter、LocalOnly）
         }
     },
     "ClientConfig": { // 客户端配置（仅在客户端目标下生效）
@@ -412,11 +416,12 @@
 | `HandshakeClockSkewMs` / `MaxHlcSkewMs` | `60000` / `60000` | 握手时间戳窗口与远端 HLC 防时钟投毒偏移上限（毫秒） |
 | `Nodes` | `[]` | 集群静态成员列表（`NodeId`、`Address`、`Port`、可选 `PublicKey` 64 位 hex Ed25519 公钥），必须包含本节点 |
 | `Datasets` | 七个内置库 | 参与同步的数据集名：内置 SQLite 填 `data:<数据库名>`（如 `data:settings`，旧配置裸名会自动规范化），JSON 填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`，各节点应保持一致 |
-| `PlayerShards` | `64` | 按 `xuid` 哈希的玩家分片数量 |
 | `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | 分层树形分发的最大深度与单节点最大子节点数 |
 | `Election.*` | 见示例 | 心跳间隔、选举超时上下限、主服租约与树广播周期 |
 | `Journal.*` | `72` / `200000` | 变更日志保留时长与最大条数 |
-| `Transport.*` | 见示例 | 发送刷出间隔、批次字节预算、单帧最大字节数 |
+| `Transport.*` | 见示例 | 批次字节预算、单帧最大字节数 |
+| `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | 周期诊断日志间隔、失败/滞后告警节流间隔（秒）与滞后告警阈值（毫秒） |
+| `Policies` | `[]` | 表同步策略声明数组，每项含 `Dataset`、`Table`、`Policy`（`Lww` / `SingleWriter` / `LocalOnly`） |
 
 启用步骤：
 
@@ -425,7 +430,7 @@
 3. 将 `Enabled` 设为 `true` 并重启服务器；建议投票节点数量为奇数；
 4. 首次启用前备份 `data` 目录。各节点已有数据会在首次同步时按单元格 LWW 合并，不会删除整个数据库。
 
-每个开启同步的 SQLite 数据库会新增 `_sync_journal`、`_sync_cells`、`_sync_applied`、`_sync_schema`、`_sync_state` 五张内部表；JSON 数据集的同步状态独立保存在 `data/sync/json_sync.db`，不会改动原 JSON 文件的结构。`data/sync/identity.db` 保存各服自己的 `uuid ↔ xuid` 映射，不会同步到其他服务器。
+每个开启同步的 SQLite 数据库会新增 `_sync_journal`、`_sync_cells`、`_sync_applied`、`_sync_schema`、`_sync_state` 与 `_sync_compaction` 六张内部表；JSON 数据集的同步状态独立保存在 `data/sync/json_sync.db`，不会改动原 JSON 文件的结构。`data/sync/identity.db` 保存各服自己的 `uuid ↔ xuid` 映射，不会同步到其他服务器。
 
 JSON 同步与玩家身份的要点：
 

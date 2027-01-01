@@ -37,9 +37,20 @@ namespace LOICollection::data::sync {
     };
 
     struct SyncTransportConfig {
-        int flushIntervalMs = 50;
         std::int64_t batchBytes = 262144;
         std::size_t maxFrameBytes = 8u << 20;
+    };
+
+    struct SyncDiagnosticsConfig {
+        int intervalSeconds = 60;
+        int alertThrottleSeconds = 300;
+        int lagWarnMs = 5000;
+    };
+
+    struct SyncTablePolicyConfig {
+        std::string dataset;
+        std::string table;
+        SyncTablePolicy policy = SyncTablePolicy::Lww;
     };
 
     struct SyncConfig {
@@ -57,11 +68,12 @@ namespace LOICollection::data::sync {
         int maxHlcSkewMs = 60000;
         std::vector<SyncNodeConfig> nodes;
         std::vector<std::string> datasets;
-        int playerShards = 64;
         SyncTreeConfig tree;
         SyncElectionConfig election;
         SyncJournalConfig journal;
         SyncTransportConfig transport;
+        SyncDiagnosticsConfig diagnostics;
+        std::vector<SyncTablePolicyConfig> tablePolicies;
 
         [[nodiscard]] bool quorum(std::size_t count) const noexcept {
             return count > 0 && count >= (this->nodes.size() / 2 + 1);

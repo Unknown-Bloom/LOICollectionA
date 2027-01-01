@@ -1,3 +1,5 @@
+#include <atomic>
+#include <chrono>
 #include <string>
 #include <utility>
 #include <filesystem>
@@ -23,6 +25,10 @@ namespace LOICollection {
 
         auto logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
 
+        this->mDiagnosticsIntervalSeconds = config.Diagnostics.IntervalSeconds;
+        this->mDiagnosticsAlertThrottleSeconds = config.Diagnostics.AlertThrottleSeconds;
+        this->mDiagnosticsLagWarnMs = config.Diagnostics.LagWarnMs;
+
         data::sync::SyncConfig syncConfig;
         syncConfig.enabled = config.Enabled;
         syncConfig.nodeId = config.NodeId;
@@ -35,7 +41,6 @@ namespace LOICollection {
         syncConfig.handshakeClockSkewMs = config.HandshakeClockSkewMs;
         syncConfig.maxHlcSkewMs = config.MaxHlcSkewMs;
         syncConfig.datasets = config.Datasets;
-        syncConfig.playerShards = config.PlayerShards;
         syncConfig.tree.maxDepth = config.Tree.MaxDepth;
         syncConfig.tree.maxChildren = config.Tree.MaxChildren;
         syncConfig.election.heartbeatMs = config.Election.HeartbeatMs;
@@ -45,9 +50,24 @@ namespace LOICollection {
         syncConfig.journal.retentionHours = config.Journal.RetentionHours;
         syncConfig.journal.maxEntries = config.Journal.MaxEntries;
         syncConfig.journal.offlineGraceMinutes = config.Journal.OfflineGraceMinutes;
-        syncConfig.transport.flushIntervalMs = config.Transport.FlushIntervalMs;
         syncConfig.transport.batchBytes = config.Transport.BatchBytes;
         syncConfig.transport.maxFrameBytes = static_cast<std::size_t>(config.Transport.MaxFrameBytes);
+        syncConfig.diagnostics.intervalSeconds = config.Diagnostics.IntervalSeconds;
+        syncConfig.diagnostics.alertThrottleSeconds = config.Diagnostics.AlertThrottleSeconds;
+        syncConfig.diagnostics.lagWarnMs = config.Diagnostics.LagWarnMs;
+        syncConfig.tablePolicies.reserve(config.Policies.size());
+        for (auto const& item : config.Policies) {
+            data::sync::SyncTablePolicyConfig policy;
+            policy.dataset = item.Dataset;
+            policy.table = item.Table;
+            if (item.Policy == "SingleWriter")
+                policy.policy = data::sync::SyncTablePolicy::SingleWriter;
+            else if (item.Policy == "LocalOnly")
+                policy.policy = data::sync::SyncTablePolicy::LocalOnly;
+            else
+                policy.policy = data::sync::SyncTablePolicy::Lww;
+            syncConfig.tablePolicies.push_back(std::move(policy));
+        }
 
         syncConfig.nodes.reserve(config.Nodes.size());
         for (auto const& node : config.Nodes) {
@@ -96,9 +116,84 @@ namespace LOICollection {
 
         if (auto started = data::sync::SyncRuntime::getInstance().start(); !started.has_value())
             started.error().log(*logger);
+        else
+            this->startDiagnostics();
+    }
+
+    void DatabaseSyncDriver::startDiagnostics() {
+        if (!data::sync::SyncRuntime::getInstance().enabled())
+            return;
+        this->stopDiagnostics();
+        int intervalSeconds = this->mDiagnosticsIntervalSeconds > 0
+            ? this->mDiagnosticsIntervalSeconds : 60;
+        int throttleSeconds = this->mDiagnosticsAlertThrottleSeconds > 0
+            ? this->mDiagnosticsAlertThrottleSeconds : 0;
+        int lagWarnMs = this->mDiagnosticsLagWarnMs;
+        {
+            std::lock_guard lock(this->mDiagnosticsMutex);
+            this->mDiagnosticsStop = false;
+        }
+        this->mDiagnosticsThread = std::thread(
+            [this, intervalSeconds, throttleSeconds, lagWarnMs]() -> void {
+                auto logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
+                std::uint64_t lastVerifyFailures = 0;
+                std::uint64_t lastRateLimited = 0;
+                bool lagWarned = false;
+                bool pendingAlert = false;
+                auto lastAlert = std::chrono::steady_clock::time_point::min();
+                for (;;) {
+                    auto next = std::chrono::steady_clock::now()
+                        + std::chrono::seconds(intervalSeconds);
+                    {
+                        std::unique_lock lock(this->mDiagnosticsMutex);
+                        if (this->mDiagnosticsCv.wait_until(
+                                lock, next, [this]() -> bool { return this->mDiagnosticsStop; }
+                            ))
+                            break;
+                    }
+                    auto& runtime = data::sync::SyncRuntime::getInstance();
+                    if (!runtime.running())
+                        continue;
+                    auto metrics = runtime.metrics();
+                    logger->info("{}", runtime.diagnostics());
+                    auto now = std::chrono::steady_clock::now();
+                    bool newFailure = metrics.verifyFailures > lastVerifyFailures;
+                    bool newRateLimit = metrics.rateLimited > lastRateLimited;
+                    bool lagHigh = lagWarnMs >= 0 && metrics.lastApplyLagMs > lagWarnMs;
+                    bool lagCrossed = lagHigh && !lagWarned;
+                    lastVerifyFailures = metrics.verifyFailures;
+                    lastRateLimited = metrics.rateLimited;
+                    lagWarned = lagHigh;
+                    if (newFailure || newRateLimit || lagCrossed)
+                        pendingAlert = true;
+                    if (!pendingAlert)
+                        continue;
+                    if (throttleSeconds > 0 && lastAlert != std::chrono::steady_clock::time_point::min()
+                        && now - lastAlert < std::chrono::seconds(throttleSeconds))
+                        continue;
+                    pendingAlert = false;
+                    lastAlert = now;
+                    logger->warn(
+                        "DatabaseSync diagnostics alert: verifyFailures={} rateLimited={} lastApplyLagMs={}",
+                        metrics.verifyFailures, metrics.rateLimited, metrics.lastApplyLagMs
+                    );
+                }
+            }
+        );
+    }
+
+    void DatabaseSyncDriver::stopDiagnostics() {
+        {
+            std::lock_guard lock(this->mDiagnosticsMutex);
+            this->mDiagnosticsStop = true;
+        }
+        this->mDiagnosticsCv.notify_all();
+        if (this->mDiagnosticsThread.joinable())
+            this->mDiagnosticsThread.join();
     }
 
     void DatabaseSyncDriver::stop() {
+        this->stopDiagnostics();
         if (this->mPlayerJoinListener) {
             ll::event::EventBus::getInstance().removeListener(this->mPlayerJoinListener);
             this->mPlayerJoinListener.reset();
@@ -108,6 +203,7 @@ namespace LOICollection {
     }
 
     void DatabaseSyncDriver::shutdown() {
+        this->stopDiagnostics();
         if (this->mPlayerJoinListener) {
             ll::event::EventBus::getInstance().removeListener(this->mPlayerJoinListener);
             this->mPlayerJoinListener.reset();

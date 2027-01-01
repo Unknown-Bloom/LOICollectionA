@@ -329,9 +329,20 @@ namespace Config {
     };
 
     struct C_DatabaseSyncTransport {
-        int FlushIntervalMs = 50;
         long long BatchBytes = 262144;
         long long MaxFrameBytes = 8388608;
+    };
+
+    struct C_DatabaseSyncDiagnostics {
+        int IntervalSeconds = 60;
+        int AlertThrottleSeconds = 300;
+        int LagWarnMs = 5000;
+    };
+
+    struct C_DatabaseSyncPolicy {
+        std::string Dataset;
+        std::string Table;
+        std::string Policy = "Lww";
     };
 
     struct C_DatabaseSync {
@@ -349,11 +360,12 @@ namespace Config {
         std::vector<std::string> Datasets{
             "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"
         };
-        int PlayerShards = 64;
         C_DatabaseSyncTree Tree;
         C_DatabaseSyncElection Election;
         C_DatabaseSyncJournal Journal;
         C_DatabaseSyncTransport Transport;
+        C_DatabaseSyncDiagnostics Diagnostics;
+        std::vector<C_DatabaseSyncPolicy> Policies{};
     };
 
     struct C_ServerConfig {

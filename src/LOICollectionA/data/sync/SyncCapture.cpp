@@ -274,6 +274,9 @@ namespace LOICollection::data::sync {
             return;
 
         auto& context = *gContext;
+        if (SyncRuntime::getInstance().tablePolicy(context.datasetName, table)
+            == SyncTablePolicy::LocalOnly)
+            return;
         auto cached = context.schemas.find(table);
         if (cached == context.schemas.end()) {
             std::optional<TableSchema> schema;

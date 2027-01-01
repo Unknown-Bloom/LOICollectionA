@@ -66,6 +66,16 @@ namespace LOICollection::data::sync {
         if (this->journal.retentionHours < 0 || this->journal.maxEntries <= 0
             || this->journal.offlineGraceMinutes < 0)
             return ll::makeStringError("database sync journal limits are invalid");
+        if (this->diagnostics.intervalSeconds <= 0
+            || this->diagnostics.alertThrottleSeconds < 0
+            || this->diagnostics.lagWarnMs < 0)
+            return ll::makeStringError("database sync diagnostics limits are invalid");
+        for (auto const& item : this->tablePolicies) {
+            if (item.dataset.empty() || item.table.empty())
+                return ll::makeStringError("database sync table policy target is empty");
+            if (static_cast<std::uint8_t>(item.policy) > static_cast<std::uint8_t>(SyncTablePolicy::LocalOnly))
+                return ll::makeStringError("database sync table policy is invalid");
+        }
 
         return {};
     }

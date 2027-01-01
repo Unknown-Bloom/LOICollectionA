@@ -1244,6 +1244,19 @@ namespace LOICollection::data::sync {
                         return std::optional<CompactionFloor>{};
                     q.reset();
 
+                    std::uint64_t removed = 0;
+                    {
+                        SQLite::Statement count(
+                            *this->mDb,
+                            "SELECT COUNT(*) FROM js_journal WHERE ds=? AND origin=? AND seq<=?"
+                        );
+                        count.bind(1, dataset.name);
+                        count.bind(2, static_cast<long long>(origin));
+                        count.bind(3, static_cast<long long>(floorSeq));
+                        if (count.executeStep())
+                            removed = static_cast<std::uint64_t>(count.getColumn(0).getInt64());
+                    }
+
                     SQLite::Transaction txn(*this->mDb);
                     SQLite::Statement del(
                         *this->mDb,
@@ -1263,6 +1276,8 @@ namespace LOICollection::data::sync {
                     floorStmt.bind(3, compactionFloorText(floorSeq, floorHlc));
                     floorStmt.exec();
                     txn.commit();
+                    if (removed > 0)
+                        SyncRuntime::getInstance().recordJournalTrimmed(removed);
 
                     CompactionFloor floor;
                     floor.origin = origin;
@@ -1293,11 +1308,14 @@ namespace LOICollection::data::sync {
                 std::vector<IncomingSlot> valid;
                 cleanRows.reserve(changeSet.rows.size());
                 std::size_t skipped = 0;
+                auto& runtime = SyncRuntime::getInstance();
+                bool localOrigin = changeSet.origin == runtime.config().nodeId;
 
                 for (auto const& row : changeSet.rows) {
                     auto parsed = parseIncomingRow(dataset.name, row);
                     if (!parsed.has_value()) {
                         ++skipped;
+                        runtime.recordApplySkipped();
                         continue;
                     }
                     parsed->version = CellVersion{
@@ -1307,6 +1325,17 @@ namespace LOICollection::data::sync {
                         parsed->version = row.versions[0];
                     else if (row.origin != 0 && row.hlc.wall != 0)
                         parsed->version = CellVersion{ row.hlc.wall, row.hlc.logic, row.origin };
+                    auto policy = runtime.tablePolicy(dataset.name, row.table);
+                    if (policy == SyncTablePolicy::LocalOnly) {
+                        if (!localOrigin)
+                            runtime.recordPolicyRejected();
+                        continue;
+                    }
+                    if (policy == SyncTablePolicy::SingleWriter
+                        && parsed->version.node != runtime.tableOwner(dataset.name)) {
+                        runtime.recordPolicyRejected();
+                        continue;
+                    }
                     if (parsed->tomb) {
                         RowChange clean;
                         clean.table = parsed->tbl;
@@ -1349,7 +1378,6 @@ namespace LOICollection::data::sync {
                         filtered.origin = changeSet.origin;
                         filtered.seq = changeSet.seq;
                         filtered.hlc = changeSet.hlc;
-                        bool localOrigin = filtered.origin == SyncRuntime::getInstance().config().nodeId;
                         filtered.rows = localOrigin ? std::move(cleanRows) : changeSet.rows;
                         if (localOrigin) {
                             auto identity = SyncRuntime::getInstance().ensureNodeIdentity();
@@ -1393,6 +1421,9 @@ namespace LOICollection::data::sync {
                         if (affected > 0) {
                             anyChanged = true;
                             changedTables.insert(slot.tbl);
+                            runtime.recordApplyRows();
+                        } else {
+                            runtime.recordApplySkipped();
                         }
                     }
 
@@ -1490,6 +1521,73 @@ namespace LOICollection::data::sync {
                     page.nextKey = encodeSnapshotCursor(last.table, last.key);
                 }
                 return page;
+            }
+
+            ll::Expected<std::uint64_t> cellCount(DatasetState& dataset) {
+                std::lock_guard lock(this->mMutex);
+                if (!this->mDb)
+                    return ll::makeStringError("json sync store is not open");
+                try {
+                    SQLite::Statement q(*this->mDb, "SELECT COUNT(*) FROM js_cells WHERE ds=?");
+                    q.bind(1, dataset.name);
+                    std::uint64_t count = 0;
+                    if (q.executeStep())
+                        count = static_cast<std::uint64_t>(q.getColumn(0).getInt64());
+                    return count;
+                } catch (SQLite::Exception const& e) {
+                    return ll::makeStringError(std::string("json cellCount failed: ") + e.what());
+                }
+            }
+
+            ll::Expected<RowExplanation> explainRow(
+                DatasetState& dataset, std::string_view table, std::string_view key
+            ) {
+                std::lock_guard lock(this->mMutex);
+                if (!this->mDb)
+                    return ll::makeStringError("json sync store is not open");
+                RowExplanation out;
+                out.dataset = dataset.name;
+                out.table = std::string(table);
+                out.key = std::string(key);
+                try {
+                    SQLite::Statement q(
+                        *this->mDb,
+                        "SELECT tomb,tag,val,wall,logic,node FROM js_cells"
+                        " WHERE ds=? AND tbl=? AND key=?"
+                    );
+                    q.bind(1, dataset.name);
+                    q.bind(2, std::string(table));
+                    q.bind(3, std::string(key));
+                    if (!q.executeStep())
+                        return out;
+                    bool tomb = q.getColumn(0).getInt() != 0;
+                    std::int64_t tag = q.getColumn(1).getInt64();
+                    std::string val = q.getColumn(2).getString();
+                    CellVersion version;
+                    version.wall = q.getColumn(3).getInt64();
+                    version.logic = static_cast<std::uint32_t>(q.getColumn(4).getInt64());
+                    version.node = static_cast<NodeId>(q.getColumn(5).getInt64());
+                    if (tomb) {
+                        out.tombstone = true;
+                        out.tombstoneVersion = version;
+                        return out;
+                    }
+                    ColumnExplanation tagColumn;
+                    tagColumn.column = "tag";
+                    tagColumn.value = std::to_string(tag);
+                    tagColumn.version = version;
+                    tagColumn.hasVersion = true;
+                    out.columns.push_back(std::move(tagColumn));
+                    ColumnExplanation valueColumn;
+                    valueColumn.column = "value";
+                    valueColumn.value = tag <= kTagSetMember ? val : std::string();
+                    valueColumn.version = version;
+                    valueColumn.hasVersion = true;
+                    out.columns.push_back(std::move(valueColumn));
+                    return out;
+                } catch (SQLite::Exception const& e) {
+                    return ll::makeStringError(std::string("json explainRow failed: ") + e.what());
+                }
             }
 
             static bool isSupportedDatasetName(std::string_view name) noexcept {
@@ -1818,10 +1916,19 @@ namespace LOICollection::data::sync {
                 if (rows.empty())
                     return {};
 
+                std::vector<RowChange> captured;
+                captured.reserve(rows.size());
+                for (auto const& row : rows)
+                    if (SyncRuntime::getInstance().tablePolicy(dataset.name, row.table)
+                        != SyncTablePolicy::LocalOnly)
+                        captured.push_back(row);
+                if (captured.empty())
+                    return {};
+
                 std::vector<std::vector<RowChange>> batches;
                 std::vector<RowChange> current;
                 std::size_t currentBytes = 0;
-                for (auto const& row : rows) {
+                for (auto const& row : captured) {
                     std::size_t rowBytes = row.table.size() + row.key.size() + 64;
                     for (auto const& cell : row.cells)
                         rowBytes += cell.textValue.size() + 32;
@@ -2392,6 +2499,20 @@ namespace LOICollection::data::sync {
         if (!this->mEngine)
             return ll::makeStringError("json sync engine is not open");
         return this->mEngine->snapshotPage(dataset, onlyOrigin, afterKey, limit);
+    }
+
+    ll::Expected<std::uint64_t> JsonSyncSource::cellCount(DatasetState& dataset) {
+        if (!this->mEngine)
+            return ll::makeStringError("json sync engine is not open");
+        return this->mEngine->cellCount(dataset);
+    }
+
+    ll::Expected<RowExplanation> JsonSyncSource::explainRow(
+        DatasetState& dataset, std::string_view table, std::string_view key
+    ) {
+        if (!this->mEngine)
+            return ll::makeStringError("json sync engine is not open");
+        return this->mEngine->explainRow(dataset, table, key);
     }
 
     namespace json_sync_detail {

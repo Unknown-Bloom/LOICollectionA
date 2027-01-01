@@ -25,7 +25,8 @@
 - `behaviorevent` 数据集不参与同步（事件日志数据量大且强本地性），配置中会被忽略并记录警告；
 - JSON 数据集需使用 `json:` 前缀并显式加入 `Datasets`（不在默认列表中），不支持的 `json:*` 名称会被跳过并记录警告；
 - 成员列表是**静态配置**：每个节点都在 `Nodes` 中列出全部成员（包含自己），不支持运行期动态扩缩容；
-- 同步是异步、最终一致的：本地写入立即生效，其他节点在收到变更后收敛，不提供跨服线性一致读。
+- 同步是异步、最终一致的：本地写入立即生效，其他节点在收到变更后收敛，不提供跨服线性一致读；
+- **全量复制、不做分片**：每个数据集完整复制到集群，所有节点共享同一份逻辑数据；不提供按玩家或行的分片路由，玩家租约与推送覆盖整个数据集，避免无读路由时数据不可见。
 
 ## 2. 架构总览
 
@@ -63,6 +64,31 @@
 - 每个数据集独立维护变更日志，`(origin, seq)` 全局唯一标识一条 `ChangeSet`；`seq` 按来源严格递增。
 - 应用端只接受 `seq == applied + 1` 的变更，重复或过期的 `seq` 直接幂等忽略；超前到达的变更暂存，并向对端请求缺失区间。
 - 整个 `ChangeSet` 在一个本地 SQLite 事务中原子应用，不会出现“应用了一半”的中间态。
+
+### 2.4 内部模块、锁层级与事件驱动调度
+
+`SyncService.cpp` 仅保留 `SyncService` 门面、`Impl` 组合根、`start`/`stop` 与 tick 调度，内部实现拆分在 `src/LOICollectionA/data/sync/internal/`（私有头，不进入公共 include）：
+
+| 文件 | 职责 |
+| --- | --- |
+| `SyncService.cpp` | 门面、组合根、`start`/`stop`、tickLoop 与周期任务调度 |
+| `SyncFrame.{h,cpp}` | 帧结构、编解码工具、`Connection` 定义及其 `dataMutex` 保护的数据面状态 |
+| `SyncLink.{h,cpp}` | socket、accept/dial、握手、reader/writer 线程、IP 限频与身份 TOFU 校验、连接表 |
+| `SyncControl.{h,cpp}` | 选举、任期、心跳、树构建与租约（独立 `controlMutex`，不触碰连接数据结构） |
+| `SyncData.{h,cpp}` | 变更应用、pending 顺序队列、ChangeBatch、vectors/acks、range、快照会话、日志裁剪与 GC（独立 `applyMutex`/脏集合锁） |
+
+**锁层级**（固定从外到内，任何路径不得反向获取）：
+
+1. 连接/IO 锁：`SyncLink::mConnMutex`、`Connection::sendMutex`、`Connection::queueMutex`、`Connection::dataMutex`、`SyncLink::mRateMutex`；
+2. `SyncControl::mControlMutex`；
+3. `SyncData::mApplyMutex`；
+4. `DatasetState::mutex`；
+5. SQLite 连接/事务锁（`BlockStore` 内部连接池与语句锁）。
+
+约束：`applyMutex` 持有期间**不得**获取任何连接锁，也不发送网络消息；发送 `ChangeBatch`、`RequestRange`、`Ack`、标记 dirty 与 `notify()` 均在释放 `applyMutex` 后执行；`SyncControl` 在持有 `controlMutex` 时不调用 `SyncLink` 获取连接快照（先解锁 / 锁外收集 live 集合）；`SyncLink` 不持有 `mConnMutex` 时回调控制面或数据面；`SyncCore::runtime` 的日志/唤醒互斥锁位于最外层且不回调其他组件。
+
+**事件驱动调度**：`SyncCore` 持有 `wakeMutex`、`std::condition_variable wake` 与 `wakeFlag`；以下时机调用 `notify()` 唤醒调度线程：本地事务提交产生 ChangeSet、reader 收到帧、握手完成/连接 ready、连接关闭/握手失败、控制面任期或定时任务状态变化。`tickLoop` 先计算最近到期时间（选举超时、心跳、树广播、向量 1 秒节流、快照检查、30 秒裁剪/GC、探针日志），用 `wake.wait_until(deadline, 谓词)` 等待，被唤醒或到期才执行一次 `tick()`；空闲时不再有 `sleep_for(20ms)` 或每 20 毫秒遍历全部连接/数据集。`dataTick` 仅处理 `mDirtyDatasets` / `mDirtyConnections` 标记的数据集与连接（本地提交标记 dataset、收到快照或掉线重连标记 connection，并用 `node + dataset` 去重避免同一周期重复推送）；周期性 tick 仅保留矢量 1 秒节流广播、快照缺口检查和裁剪/GC 定时语义。IO 重试等待也使用带停止谓词的 `waitDelay`，保证 `stop()` 后线程立即退出并可被 `join`。
+
 
 ## 3. 一致性模型
 
@@ -113,6 +139,30 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 - 原生的增量 SQL（`col = col + delta`）在捕获路径中改为“读当前值 → 写绝对值”，保证每个变更携带完整绝对值而不是相对增量；
 - 远端应用直接以 LWW 写入该绝对值，多服并发累加不会因重复应用而放大；
 - TimeFold 在 `open` 时自动登记 schema，无需业务模块额外处理。
+
+### 3.6 可观测性与指标
+
+`SyncRuntime` 维护进程内原子计数，`SyncRuntime::metrics()` 返回 `SyncMetrics` 快照：`applyRows`（应用并真正修改本地状态的行数）、`applySkipped`（因 LWW/墓碑版本落败而跳过的行数）、`staleRejected`（低于压缩保留水位被丢弃的行数，同时保留每数据集 `DatasetState::staleRejected`）、`policyRejected`（被表策略拒绝的远端行）、`journalTrimmed`（裁剪删除的日志条数）、`cellGcRows`（GC 移除的 `_sync_cells` 行）、`snapshotRowsSent` / `snapshotRowsReceived`（快照块收发行数）、`verifyFailures`（握手/变更集/快照签名或身份校验失败次数）、`rateLimited`（入口令牌桶、并发握手限制与快照请求节流命中次数）、`lastApplyLagMs`（最近一次接收远端 ChangeSet 时本地时间与 HLC wall 的正差值），以及 `datasets` 中每数据集的 `applied`（各来源已应用最大 seq 的本地最大值）、`floors`（有压缩水位来源数）、`journalEntries`（现存日志区间条数估算）、`cellRows`（`_sync_cells`/`js_cells` 当前行数）。`SyncRuntime::diagnostics()` 输出可读文本，包含全部全局计数与每数据集向量、floor、日志条数、单元格数。
+
+`DatabaseSyncDriver` 启动后以 `Diagnostics.IntervalSeconds`（默认 60 秒）周期调用 `diagnostics()` 写入日志；当 `verifyFailures`/`rateLimited` 新增或 `lastApplyLagMs > LagWarnMs` 时输出一次告警，告警间隔受 `Diagnostics.AlertThrottleSeconds` 节流，线程在 `stop()`/`shutdown()` 时通过条件变量唤醒并 `join`。
+
+`SyncRuntime::explainRow(dataset, table, key)` 返回 `RowExplanation`：数据集/表/键、行是否处于墓碑状态与 `tombstoneVersion`，以及每个存在值或版本的列 `ColumnExplanation{column, value, version, hasVersion}`；SQLite 数据源读取当前物化行与 `_sync_cells` 版本（含 `col = -1` 墓碑），JSON 数据源读取 `js_cells` 槽位的 `tag` / `value` / 版本与墓碑，用于定位“为什么是这个值赢”。`ISyncSource::cellCount()` / `explainRow()` 为数据源扩展点，默认实现分别返回 0 与 unsupported。
+
+### 3.7 可同步表策略与设计约束
+
+`SyncTablePolicy` 默认 `Lww`，可通过配置 `DatabaseSync.Policies`（每项 `Dataset` / `Table` / `Policy`，`Policy` 取 `Lww`、`SingleWriter`、`LocalOnly`）或代码 `SyncRuntime::setTablePolicy(dataset, table, policy)` 声明；`tablePolicy()` 查询当前策略，`tableOwner(dataset)` 固定取配置 `Nodes` 列表首个节点的 ID（列表为空回退本节点、`config.nodeId`），规则固定不随选举变化。
+
+- `LocalOnly`：捕获路径（含 SQLite `recordRow` 与 JSON `commitLocalRowsLocked`）跳过该表，不写日志、不产生 `ChangeSet`；应用路径遇到该表远端行直接拒绝并累加 `policyRejected`（本地捕获跳过不计数）。
+- `SingleWriter`：应用路径只接受有效写入来源 `row.origin`（行未带 `origin` 时取 `ChangeSet.origin`/版本 node）等于表 owner 的行，其余拒绝并累加 `policyRejected`；快照行携带的是快照提供方节点 `origin`，因此 `SingleWriter` 表的快照应由 owner 提供，非 owner 本地写入也应避免（对端会拒绝）。
+- `Lww`：执行第 3.2 节的单元格 LWW 与墓碑规则，无额外限制。
+
+可同步表设计约束：
+
+- **禁止非交换写**：同步传输的是最终绝对值，业务不得把 `col = col + delta`、`max(col, x)` 等依赖执行顺序/执行次数的相对写暴露给同步层（TimeFold 已在捕获层改写为绝对值）；需要累加的语义应拆成独立事件行或单写者维护。
+- **金额/库存使用单写者或预留**：余额、库存、货币等不可并发的字段应声明为 `SingleWriter` 并由 owner 统一写入，或使用预留/流水账（先扣减自己节点的预留额度再写绝对值），避免并发 LWW 覆盖造成超卖或丢失更新。
+- **唯一键冲突胜出规则**：不同节点同时插入相同规范行键时不做业务合并，按逐单元格 LWW 裁决，版本 `(wall, logic, node)` 较大者胜出（`wall` 相同比 `logic`，再比 `node`）；唯一键/索引约束由业务层设计，冲突的失败结果可能在收敛后以胜出方为准。
+- **策略适用场景**：`SingleWriter` 适合单一权威维护的余额、计数、配置开关等全局单写表；`LocalOnly` 适合本机缓存、日志、仅本服有效的状态；`Lww` 适合可交换的独立字段（玩家资料、公告、集合成员等）。策略只约束同步层，不替代业务事务与权限校验。
+
 
 ## 4. 身份模型（XUID）
 
@@ -167,7 +217,6 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
     "Datasets": [
         "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"
     ],
-    "PlayerShards": 64,
     "Tree": { "MaxDepth": 3, "MaxChildren": 8 },
     "Election": {
         "HeartbeatMs": 500,
@@ -176,7 +225,9 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
         "LeaseTtlMs": 3000
     },
     "Journal": { "RetentionHours": 72, "MaxEntries": 200000, "OfflineGraceMinutes": 30 },
-    "Transport": { "FlushIntervalMs": 50, "BatchBytes": 262144, "MaxFrameBytes": 8388608 }
+    "Transport": { "BatchBytes": 262144, "MaxFrameBytes": 8388608 },
+    "Diagnostics": { "IntervalSeconds": 60, "AlertThrottleSeconds": 300, "LagWarnMs": 5000 },
+    "Policies": []
 }
 ```
 
@@ -192,16 +243,16 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | `HandshakeClockSkewMs` | `60000` | 握手时间戳允许的最大时钟偏差（毫秒），超窗或重放 nonce 直接拒绝 |
 | `MaxHlcSkewMs` | `60000` | 远端变更批次 HLC 墙钟相对本地时间的最大允许偏移（毫秒），超出视为时钟投毒拒绝入队（0 关闭） |
 | `Nodes` | `[]` | 集群静态成员列表，每项含 `NodeId`、`Address`、`Port` 及可选 `PublicKey`（对端 64 位十六进制 Ed25519 公钥）；必须包含本节点 |
-| `Datasets` | 七个内置库 | 参与同步的数据集名称：内置 SQLite 数据集为 `data:<数据库文件名去掉 .db>`（如 `data:settings`，旧配置裸名 `settings` 会自动规范化），JSON 数据集填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`（需显式添加，不在默认列表中） |
-| `PlayerShards` | `64` | 玩家租约的分片数量，按 `xuid` 哈希到分片 |
+| `Datasets` | 七个内置库 | 参与同步的数据集名称：内置 SQLite 数据集为 `data:<数据库文件名去掉 .db>`（如 `data:settings`，旧配置裸名 `settings` 会自动规范化），JSON 数据集填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`（需显式添加，不在默认列表中）；全量复制、不做分片 |
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | 分发树的最大深度与单节点最大子节点数 |
 | `Election.HeartbeatMs` | `500` | 主服心跳间隔（毫秒） |
 | `Election.ElectionTimeoutMinMs` / `MaxMs` | `1200` / `2400` | 选举超时下限与上限（毫秒） |
 | `Election.LeaseTtlMs` | `3000` | 主服租约与树广播周期（毫秒） |
 | `Journal.RetentionHours` / `MaxEntries` / `OfflineGraceMinutes` | `72` / `200000` / `30` | 变更日志保留小时数、单数据集最大条数（超出时强制裁剪保留最新条数），以及离线节点不阻塞裁剪的宽限分钟数（0 表示离线节点始终阻塞裁剪） |
-| `Transport.FlushIntervalMs` | `50` | 发送队列刷出间隔（毫秒） |
 | `Transport.BatchBytes` | `262144` | 单个变更批次的字节预算 |
 | `Transport.MaxFrameBytes` | `8388608` | 单个加密帧的最大字节数，超过即拒收 |
+| `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | 周期诊断日志间隔（秒）、失败/滞后告警最小节流间隔（秒，0 表示不节流）、应用滞后告警阈值（毫秒） |
+| `Policies` | `[]` | 表同步策略声明，每项 `{ "Dataset": "...", "Table": "...", "Policy": "Lww" | "SingleWriter" | "LocalOnly" }`；与代码 `setTablePolicy` 等价，见 3.7 节 |
 
 部署要求：
 
@@ -242,7 +293,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 - `TypedTable::open`：向运行时登记表结构与 `TypedTableCore`，供日志捕获、快照与远端应用使用；
 - `TimeFold::open`：登记 `@timefold:<名称>` 表；
 - 写路径：`TypedTable` 的单行写与 `TypedTableBatch`、`TimeFold`、`clearTypedTable` 统一经 `WriteBatch` 捕获并生成 `_sync_journal`；
-- `SyncRuntime::start()` / `stop()` / `shutdown()`：由插件在 `enable`、`disable`、`unload` 阶段驱动；
+- `SyncRuntime::start()` / `stop()` / `shutdown()`：由插件在 `enable`、`disable`、`unload` 阶段驱动；`SyncRuntime::metrics()` / `diagnostics()` / `explainRow()` 与 `setTablePolicy()` / `tablePolicy()` / `tableOwner()` 提供诊断、排查与策略接口；`DatabaseSyncDriver` 负责配置映射、周期诊断日志与告警节流；
 - `ISyncSource` / `SyncSourceRegistry`：按数据源类型注册同步源；`sqlite`（`SqliteSyncSource`）与 `json`（`JsonSyncSource`）共用 `SyncService` 的选举、分发、快照与日志水位流程；
 - JSON 接入点：`ScriptStorage::store` 调用 `jsonhook::trackScript` 绑定 `storage` / `playerdata` 文件；`CdkPlugin` / `NoticePlugin` 在 `load()` 前调用 `jsonhook::trackFile` 绑定 `cdk.json` / `notice.json`；`JsonStorage` 的 `load()` / `save()` / 析构分别触发 `onLoad` / `onSave` / `onDestroy` 钩子（均在释放文件自身锁后调用）。
 
@@ -335,7 +386,7 @@ JSON 数据集不使用上述业务库内系统表，统一存放在 `data/sync/
 
 - `SyncCryptoTest`：SHA-256、HMAC-SHA256、ChaCha20 标准向量；
 - `SyncProtocolTest`：`ChangeSet` / `SyncMessage` 编解码往返，`SecureSession` 篡改帧拒绝与重放拒绝；
-- `SyncStorageTest`：外层事务合并嵌套保存点与回滚丢弃、双库日志收敛与玩家认领、TimeFold 绝对值捕获与应用、压缩 floor 与日志区间推进、分页快照与整表结果一致、版本表 GC 与过期写入护栏、批量版本预载（普通表与 TimeFold 表）。
+- `SyncStorageTest`：外层事务合并嵌套保存点与回滚丢弃、双库日志收敛与玩家认领、TimeFold 绝对值捕获与应用、压缩 floor 与日志区间推进、分页快照与整表结果一致、版本表 GC 与过期写入护栏、批量版本预载（普通表与 TimeFold 表）、`LocalOnly` 捕获过滤与远端拒绝、`SingleWriter` owner 判定/拒绝计数与 `explainRow` 版本/墓碑、指标与 `diagnostics()` 文本、配置校验（诊断与策略字段）、两节点两数据集日志双向收敛以及 `SyncRuntime::start()`/`stop()` 后调度线程可干净回收。
 
 `tests/common/data/sync/SyncSecurityTest.cpp` 覆盖协议 v2 安全路径（握手 v3）：HKDF-SHA256 RFC 5869 官方向量、Ed25519 身份文件持久化与篡改拒绝、X25519 ECDH 与 PSK/签名绑定（含 `authProof` / 响应方签名载荷不依赖 `masterKey`、发起方 `pskProof` 绑定 `masterKey`、旧握手版本拒绝）、XChaCha20-Poly1305 `SecureSession` 密文隐藏类型、epoch/密文篡改拒绝不污染接收状态、跨 Rekey 连续通信、TOFU 首次钉住持久化与重启后公钥锁定，以及变更集签名的数据集绑定与单元格/序号/行级版本篡改检测。
 

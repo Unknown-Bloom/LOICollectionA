@@ -156,6 +156,12 @@ namespace LOICollection::data::sync {
             for (auto& state : jsonStates)
                 this->mDatasets[state->name] = std::move(state);
         }
+        {
+            std::lock_guard lock(this->mPolicyMutex);
+            this->mTablePolicies.clear();
+        }
+        for (auto const& item : config.tablePolicies)
+            this->setTablePolicy(item.dataset, item.table, item.policy);
 
         if (this->mConfig.nodes.size() % 2 == 0)
             detail::syncLogger()->warn(
@@ -231,6 +237,22 @@ namespace LOICollection::data::sync {
                 dataset->store->setSyncEnabled(false);
         }
         datasets.clear();
+
+        {
+            std::lock_guard lock(this->mPolicyMutex);
+            this->mTablePolicies.clear();
+        }
+        this->mApplyRows.store(0);
+        this->mApplySkipped.store(0);
+        this->mStaleRejected.store(0);
+        this->mPolicyRejected.store(0);
+        this->mJournalTrimmed.store(0);
+        this->mCellGcRows.store(0);
+        this->mSnapshotRowsSent.store(0);
+        this->mSnapshotRowsReceived.store(0);
+        this->mVerifyFailures.store(0);
+        this->mRateLimited.store(0);
+        this->mLastApplyLagMs.store(0);
 
         IdentityStore::getInstance().close();
     }
@@ -346,7 +368,7 @@ namespace LOICollection::data::sync {
 
         std::lock_guard lock(this->mMutex);
         if (this->mService)
-            this->mService->requestLease(xuid);
+            this->mService->requestLease();
     }
 
     DatasetState* SyncRuntime::dataset(std::string_view name) noexcept {
@@ -528,5 +550,225 @@ namespace LOICollection::data::sync {
 
     void SyncRuntime::logError(std::string_view message) {
         detail::syncLogger()->error("{}", message);
+    }
+
+    SyncMetrics SyncRuntime::metrics() const {
+        SyncMetrics out;
+        out.applyRows = this->mApplyRows.load();
+        out.applySkipped = this->mApplySkipped.load();
+        out.staleRejected = this->mStaleRejected.load();
+        out.policyRejected = this->mPolicyRejected.load();
+        out.journalTrimmed = this->mJournalTrimmed.load();
+        out.cellGcRows = this->mCellGcRows.load();
+        out.snapshotRowsSent = this->mSnapshotRowsSent.load();
+        out.snapshotRowsReceived = this->mSnapshotRowsReceived.load();
+        out.verifyFailures = this->mVerifyFailures.load();
+        out.rateLimited = this->mRateLimited.load();
+        out.lastApplyLagMs = this->mLastApplyLagMs.load();
+
+        std::vector<DatasetState*> states;
+        {
+            std::lock_guard lock(this->mMutex);
+            states.reserve(this->mDatasets.size());
+            for (auto const& [name, dataset] : this->mDatasets)
+                if (dataset)
+                    states.push_back(dataset.get());
+        }
+        auto& registry = SyncSourceRegistry::getInstance();
+        for (auto* dataset : states) {
+            DatasetMetrics item;
+            item.name = dataset->name;
+            auto src = registry.source(dataset->kind.empty() ? std::string_view("sqlite") : std::string_view(dataset->kind));
+            if (src) {
+                auto applied = src->listApplied(*dataset);
+                if (applied.has_value()) {
+                    for (auto const& [origin, seq] : applied.value()) {
+                        (void)origin;
+                        item.applied = std::max(item.applied, seq);
+                    }
+                }
+                auto extents = src->journalExtents(*dataset);
+                if (extents.has_value()) {
+                    for (auto const& extent : extents.value()) {
+                        if (extent.floorSeq > 0)
+                            item.floors += 1;
+                        if (extent.maxSeq >= extent.minSeq && extent.maxSeq > 0)
+                            item.journalEntries += extent.maxSeq - extent.minSeq + 1;
+                    }
+                }
+                auto cells = src->cellCount(*dataset);
+                if (cells.has_value())
+                    item.cellRows = cells.value();
+            }
+            out.datasets.push_back(std::move(item));
+        }
+        return out;
+    }
+
+    std::string SyncRuntime::diagnostics() const {
+        auto snapshot = this->metrics();
+        std::string out;
+        out += "DatabaseSync diagnostics: applyRows=" + std::to_string(snapshot.applyRows)
+            + " applySkipped=" + std::to_string(snapshot.applySkipped)
+            + " staleRejected=" + std::to_string(snapshot.staleRejected)
+            + " policyRejected=" + std::to_string(snapshot.policyRejected)
+            + " journalTrimmed=" + std::to_string(snapshot.journalTrimmed)
+            + " cellGcRows=" + std::to_string(snapshot.cellGcRows)
+            + " snapshotRowsSent=" + std::to_string(snapshot.snapshotRowsSent)
+            + " snapshotRowsReceived=" + std::to_string(snapshot.snapshotRowsReceived)
+            + " verifyFailures=" + std::to_string(snapshot.verifyFailures)
+            + " rateLimited=" + std::to_string(snapshot.rateLimited)
+            + " lastApplyLagMs=" + std::to_string(snapshot.lastApplyLagMs);
+
+        std::vector<DatasetState*> states;
+        {
+            std::lock_guard lock(this->mMutex);
+            for (auto const& [name, dataset] : this->mDatasets)
+                if (dataset)
+                    states.push_back(dataset.get());
+        }
+        auto& registry = SyncSourceRegistry::getInstance();
+        for (auto* dataset : states) {
+            out += "\ndataset " + dataset->name;
+            for (auto const& item : snapshot.datasets)
+                if (item.name == dataset->name) {
+                    out += ": applied=" + std::to_string(item.applied)
+                        + " floors=" + std::to_string(item.floors)
+                        + " journalEntries=" + std::to_string(item.journalEntries)
+                        + " cellRows=" + std::to_string(item.cellRows);
+                    break;
+                }
+            auto src = registry.source(dataset->kind.empty() ? std::string_view("sqlite") : std::string_view(dataset->kind));
+            if (!src)
+                continue;
+            auto applied = src->listApplied(*dataset);
+            if (applied.has_value() && !applied->empty()) {
+                out += " vector=[";
+                for (std::size_t i = 0; i < applied->size(); ++i) {
+                    if (i > 0)
+                        out += ",";
+                    out += std::to_string((*applied)[i].first) + ":" + std::to_string((*applied)[i].second);
+                }
+                out += "]";
+            }
+            auto extents = src->journalExtents(*dataset);
+            if (extents.has_value() && !extents->empty()) {
+                out += " floors=[";
+                bool first = true;
+                for (auto const& extent : extents.value()) {
+                    if (extent.floorSeq == 0)
+                        continue;
+                    if (!first)
+                        out += ",";
+                    first = false;
+                    out += std::to_string(extent.origin) + ":" + std::to_string(extent.floorSeq);
+                }
+                out += "]";
+            }
+        }
+        return out;
+    }
+
+    ll::Expected<RowExplanation> SyncRuntime::explainRow(
+        std::string_view datasetName, std::string_view table, std::string_view key
+    ) const {
+        DatasetState* state = nullptr;
+        {
+            std::lock_guard lock(this->mMutex);
+            auto it = this->mDatasets.find(std::string(datasetName));
+            if (it != this->mDatasets.end())
+                state = it->second.get();
+        }
+        if (state == nullptr)
+            return ll::makeStringError("sync dataset is not mounted: " + std::string(datasetName));
+        auto src = SyncSourceRegistry::getInstance().source(
+            state->kind.empty() ? std::string_view("sqlite") : std::string_view(state->kind)
+        );
+        if (!src)
+            return ll::makeStringError("sync source is not registered for dataset: " + std::string(datasetName));
+        auto explained = src->explainRow(*state, table, key);
+        if (!explained.has_value())
+            return ll::forwardError(explained.error());
+        explained->dataset = std::string(datasetName);
+        explained->table = std::string(table);
+        explained->key = std::string(key);
+        return explained;
+    }
+
+    void SyncRuntime::setTablePolicy(
+        std::string_view dataset, std::string_view table, SyncTablePolicy policy
+    ) {
+        std::string key;
+        key.reserve(dataset.size() + table.size() + 1);
+        key.append(dataset);
+        key.push_back('\x1f');
+        key.append(table);
+        std::lock_guard lock(this->mPolicyMutex);
+        if (policy == SyncTablePolicy::Lww)
+            this->mTablePolicies.erase(key);
+        else
+            this->mTablePolicies[key] = policy;
+    }
+
+    SyncTablePolicy SyncRuntime::tablePolicy(std::string_view dataset, std::string_view table) const {
+        std::string key;
+        key.reserve(dataset.size() + table.size() + 1);
+        key.append(dataset);
+        key.push_back('\x1f');
+        key.append(table);
+        std::lock_guard lock(this->mPolicyMutex);
+        auto it = this->mTablePolicies.find(key);
+        return it == this->mTablePolicies.end() ? SyncTablePolicy::Lww : it->second;
+    }
+
+    NodeId SyncRuntime::tableOwner(std::string_view) const {
+        std::lock_guard lock(this->mMutex);
+        if (!this->mConfig.nodes.empty())
+            return this->mConfig.nodes.front().id;
+        return this->mConfig.nodeId;
+    }
+
+    void SyncRuntime::recordApplyRows(std::uint64_t count) {
+        this->mApplyRows.fetch_add(count);
+    }
+
+    void SyncRuntime::recordApplySkipped(std::uint64_t count) {
+        this->mApplySkipped.fetch_add(count);
+    }
+
+    void SyncRuntime::recordStaleRejected(std::uint64_t count) {
+        this->mStaleRejected.fetch_add(count);
+    }
+
+    void SyncRuntime::recordPolicyRejected(std::uint64_t count) {
+        this->mPolicyRejected.fetch_add(count);
+    }
+
+    void SyncRuntime::recordJournalTrimmed(std::uint64_t count) {
+        this->mJournalTrimmed.fetch_add(count);
+    }
+
+    void SyncRuntime::recordCellGcRows(std::uint64_t count) {
+        this->mCellGcRows.fetch_add(count);
+    }
+
+    void SyncRuntime::recordSnapshotRowsSent(std::uint64_t count) {
+        this->mSnapshotRowsSent.fetch_add(count);
+    }
+
+    void SyncRuntime::recordSnapshotRowsReceived(std::uint64_t count) {
+        this->mSnapshotRowsReceived.fetch_add(count);
+    }
+
+    void SyncRuntime::recordVerifyFailure(std::uint64_t count) {
+        this->mVerifyFailures.fetch_add(count);
+    }
+
+    void SyncRuntime::recordRateLimited(std::uint64_t count) {
+        this->mRateLimited.fetch_add(count);
+    }
+
+    void SyncRuntime::recordApplyLagMs(std::int64_t lagMs) {
+        this->mLastApplyLagMs.store(lagMs < 0 ? 0 : lagMs);
     }
 }

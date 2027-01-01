@@ -103,6 +103,28 @@ namespace LOICollection::data::sync {
         [[nodiscard]] bool timeFold() const noexcept;
     };
 
+    enum class SyncTablePolicy : std::uint8_t {
+        Lww = 0,
+        SingleWriter = 1,
+        LocalOnly = 2
+    };
+
+    struct ColumnExplanation {
+        std::string column;
+        std::string value;
+        CellVersion version;
+        bool hasVersion = false;
+    };
+
+    struct RowExplanation {
+        std::string dataset;
+        std::string table;
+        std::string key;
+        bool tombstone = false;
+        std::optional<CellVersion> tombstoneVersion;
+        std::vector<ColumnExplanation> columns;
+    };
+
     struct CompactionFloor {
         OriginId origin = 0;
         Seq seq = 0;

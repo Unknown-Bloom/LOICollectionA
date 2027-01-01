@@ -56,6 +56,12 @@ namespace LOICollection::data::sync {
             DatasetState& dataset, OriginId onlyOrigin,
             std::string const& afterKey, std::size_t limit
         ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<std::uint64_t> cellCount(
+            DatasetState& dataset
+        ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<RowExplanation> explainRow(
+            DatasetState& dataset, std::string_view table, std::string_view key
+        ) override;
     };
 
     namespace source {

@@ -1,6 +1,9 @@
 #pragma once
 
+#include <condition_variable>
 #include <filesystem>
+#include <mutex>
+#include <thread>
 
 #include <ll/api/event/ListenerBase.h>
 
@@ -23,6 +26,16 @@ namespace LOICollection {
     private:
         DatabaseSyncDriver() = default;
 
+        void startDiagnostics();
+        void stopDiagnostics();
+
         ll::event::ListenerPtr mPlayerJoinListener;
+        std::thread mDiagnosticsThread;
+        std::mutex mDiagnosticsMutex;
+        std::condition_variable mDiagnosticsCv;
+        bool mDiagnosticsStop = false;
+        int mDiagnosticsIntervalSeconds = 60;
+        int mDiagnosticsAlertThrottleSeconds = 300;
+        int mDiagnosticsLagWarnMs = 5000;
     };
 }
