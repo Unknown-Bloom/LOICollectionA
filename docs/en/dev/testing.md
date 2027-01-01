@@ -93,6 +93,10 @@ Responsibilities per directory:
 > [!NOTE]
 > `tests/**` is only pulled in for debug builds (`xmake.lua`: `if is_mode("debug") then add_packages("gtest") add_files("tests/**.cpp") add_includedirs("tests")`). Release builds use `remove_files("tests/**.cpp")` to guarantee that no test code reaches a published artifact.
 
+## Deterministic sync sandbox
+
+`tests/common/data/sync/sandbox/` provides a single-process deterministic sync cluster sandbox: each node is an independent `SyncRuntime` instance using real SQLite, handshakes, and encryption, with virtual time and randomness injected by the scheduler. Cluster cases live in `tests/common/data/sync/cluster/`; for the architecture, fault-injection API, determinism rules, and authoring guide see [Sync Sandbox](./sync-sandbox.md).
+
 ## Adding a test
 
 ### 1. Pick the file location by layer

@@ -39,7 +39,7 @@ namespace sync_security_test {
     }
 
     std::filesystem::path uniqueTempDir(std::string const& tag) {
-        auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        auto now = LOICollection::data::sync::HlcClock::nowMilliseconds();
         auto nonce = LOICollection::data::sync::SyncCrypto::randomNonce(realRandom());
         return std::filesystem::temp_directory_path()
             / ("loi_sync_" + tag + "_" + std::to_string(now) + "_" + hexBytes(nonce.data(), 4));

@@ -1,8 +1,8 @@
-#include <chrono>
 #include <string>
 
 #include <gtest/gtest.h>
 
+#include "LOICollectionA/data/sync/Hlc.h"
 #include "common/data/sync/sandbox/Sandbox.h"
 
 namespace sandbox_smoke_support {
@@ -21,7 +21,7 @@ namespace sandbox_smoke_support {
 }
 
 TEST(SandboxSmokeTest, TwoNodesConvergeAndPropagate) {
-    auto begin = std::chrono::steady_clock::now();
+    auto begin = LOICollection::data::sync::HlcClock::nowMilliseconds();
     loic::test::SandboxOptions options;
     options.nodeCount = 2;
     options.seed = 7;
@@ -36,9 +36,7 @@ TEST(SandboxSmokeTest, TwoNodesConvergeAndPropagate) {
     ASSERT_TRUE(value.has_value());
     EXPECT_EQ(*value, "hello");
     EXPECT_TRUE(sandbox.converged());
-    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - begin
-    ).count();
+    auto elapsed = LOICollection::data::sync::HlcClock::nowMilliseconds() - begin;
     EXPECT_LT(elapsed, 2000);
 }
 

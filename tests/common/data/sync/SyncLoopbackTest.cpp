@@ -1,11 +1,12 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <tuple>
 
 #include "LOICollectionA/data/sqlite/block/BlockStore.h"
@@ -101,8 +102,10 @@ TEST(SyncLoopbackTest, RealAsioTransportConvergesBetweenIndependentRuntimes) {
     ASSERT_TRUE(table1->set("row-1", Col::value, std::string("hello")).has_value());
 
     bool converged = false;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (std::chrono::steady_clock::now() < deadline) {
+    std::mutex waitMutex;
+    std::condition_variable waitCv;
+    std::unique_lock waitLock(waitMutex);
+    for (int attempt = 0; attempt < 500; ++attempt) {
         auto row = table2->getRow("row-1");
         if (row.has_value()) {
             auto it = row->find("value");
@@ -111,7 +114,7 @@ TEST(SyncLoopbackTest, RealAsioTransportConvergesBetweenIndependentRuntimes) {
                 break;
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        waitCv.wait_for(waitLock, std::chrono::milliseconds(10));
     }
     EXPECT_TRUE(converged);
 

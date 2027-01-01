@@ -94,6 +94,10 @@ tests/
 > [!NOTE]
 > `tests/**` 只在 debug 模式引入（`xmake.lua`：`if is_mode("debug") then add_packages("gtest") add_files("tests/**.cpp") add_includedirs("tests")`）。release 模式通过 `remove_files("tests/**.cpp")` 保证测试代码完全不进入发布产物。
 
+## 确定性同步沙箱
+
+`tests/common/data/sync/sandbox/` 提供单进程内的确定性同步集群沙箱：每个节点是独立的 `SyncRuntime` 实例，使用真实 SQLite、握手与加密，时间和随机由虚拟调度器注入。集群用例位于 `tests/common/data/sync/cluster/`，架构、故障注入 API、确定性规则与编写方式见 [同步沙箱](./sync-sandbox.md)。
+
 ## 新增测试
 
 ### 1. 按层次选择文件位置
