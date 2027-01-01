@@ -647,7 +647,7 @@ namespace LOICollection::data::sync::service_detail {
             return;
         if (!this->mCore.executor || !conn->socket)
             return;
-        if (conn->readHeaderGot == 0)
+        if (!conn->readTimer)
             this->armReadTimer(conn, this->mCore.config.transport.frameDeadlineMs);
         while (conn->readHeaderGot < 4) {
             auto count = conn->socket->readSome(
@@ -662,7 +662,7 @@ namespace LOICollection::data::sync::service_detail {
                 this->onConnectionClosed(conn);
                 return;
             }
-            this->mCore.executor->schedule(1, [this, conn]() -> void {
+            this->mCore.executor->schedule(10, [this, conn]() -> void {
                 this->continueReadHeader(conn);
             });
             return;
@@ -688,7 +688,7 @@ namespace LOICollection::data::sync::service_detail {
             return;
         if (!this->mCore.executor || !conn->socket)
             return;
-        if (conn->readBodyGot == 0)
+        if (!conn->readTimer)
             this->armReadTimer(conn, this->mCore.config.transport.frameDeadlineMs);
         while (conn->readBodyGot < conn->readBody.size()) {
             auto count = conn->socket->readSome(
@@ -703,7 +703,7 @@ namespace LOICollection::data::sync::service_detail {
                 this->onConnectionClosed(conn);
                 return;
             }
-            this->mCore.executor->schedule(1, [this, conn]() -> void {
+            this->mCore.executor->schedule(10, [this, conn]() -> void {
                 this->continueReadBody(conn);
             });
             return;
@@ -943,7 +943,7 @@ namespace LOICollection::data::sync::service_detail {
                 this->onConnectionClosed(conn);
                 return;
             }
-            this->mCore.executor->schedule(1, [this, conn]() -> void {
+            this->mCore.executor->schedule(10, [this, conn]() -> void {
                 this->pumpWrite(conn);
             });
             return;
