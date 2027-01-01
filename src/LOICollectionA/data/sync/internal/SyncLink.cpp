@@ -635,7 +635,7 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncLink::sendRouted(NodeId target, MessageType type, SyncMessage const& message) {
-        if (target == 0 || target == this->mCore.config.nodeId)
+        if (target == 0 || target == this->mCore.config.nodeId || this->mCore.stopping.load())
             return;
         SyncMessage out = message;
         out.sourceNode = this->mCore.config.nodeId;

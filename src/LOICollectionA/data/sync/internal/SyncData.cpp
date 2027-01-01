@@ -515,11 +515,18 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncData::handlePack(std::shared_ptr<Connection> const& conn, std::string const& payload) {
+        if (!conn)
+            return;
+        this->processPack(conn->nodeId, payload);
+    }
+
+    void SyncData::processPack(NodeId fromNode, std::string const& payload) {
         auto decoded = decodePack(payload);
         if (!decoded.has_value()) {
             this->mCore.warnThrottled(
-                "pack-decode:" + std::to_string(conn->nodeId),
-                "DatabaseSync rejected undecodable pack from node " + std::to_string(conn->nodeId)
+                "pack-decode:" + std::to_string(fromNode),
+                "DatabaseSync rejected undecodable pack from node " + std::to_string(fromNode)
+                + ": " + decoded.error().message()
             );
             return;
         }
@@ -568,18 +575,23 @@ namespace LOICollection::data::sync::service_detail {
             }
             auto publicKey = this->mCore.publicKeyFor(header.origin);
             if (!publicKey.has_value()) {
-                this->mCore.warnThrottled(
-                    "pack-key:" + std::to_string(header.origin),
-                    "DatabaseSync dropped pack without pinned key for origin " + std::to_string(header.origin)
-                );
+                auto encoded = encodePack(std::vector<BatchEnvelope>{ envelope });
+                if (encoded.has_value()) {
+                    std::lock_guard lock(this->mDeferredMutex);
+                    if (this->mDeferredPacks.size() >= 64)
+                        this->mDeferredPacks.erase(this->mDeferredPacks.begin());
+                    this->mDeferredPacks.push_back(DeferredPack{
+                        fromNode, header.origin, std::move(*encoded), nowSteady
+                    });
+                }
                 continue;
             }
             auto verified = verifyBatchEnvelope(envelope, header.dataset, *publicKey, this->mCore.config.transport.packBytes);
             if (!verified.has_value() || !verified.value()) {
                 this->mCore.runtime.recordVerifyFailure();
                 this->mCore.warnThrottled(
-                    "pack-verify:" + std::to_string(conn->nodeId) + ":" + std::to_string(header.origin),
-                    "DatabaseSync rejected batch from node " + std::to_string(conn->nodeId)
+                    "pack-verify:" + std::to_string(fromNode) + ":" + std::to_string(header.origin),
+                    "DatabaseSync rejected batch from node " + std::to_string(fromNode)
                     + " claiming origin " + std::to_string(header.origin)
                 );
                 continue;
@@ -607,8 +619,8 @@ namespace LOICollection::data::sync::service_detail {
             if (!valid) {
                 this->mCore.runtime.recordVerifyFailure();
                 this->mCore.warnThrottled(
-                    "pack-content:" + std::to_string(conn->nodeId) + ":" + std::to_string(header.origin),
-                    "DatabaseSync rejected batch content from node " + std::to_string(conn->nodeId)
+                    "pack-content:" + std::to_string(fromNode) + ":" + std::to_string(header.origin),
+                    "DatabaseSync rejected batch content from node " + std::to_string(fromNode)
                 );
                 continue;
             }
@@ -638,9 +650,33 @@ namespace LOICollection::data::sync::service_detail {
             return;
         auto filteredPack = encodePack(forwardable);
         if (filteredPack.has_value())
-            this->mLink->forwardPack(*filteredPack, conn->nodeId);
+            this->mLink->forwardPack(*filteredPack, fromNode);
         for (auto& item : accepted)
-            this->ingestChangeSets(*item.dataset, conn->nodeId, item.changes);
+            this->ingestChangeSets(*item.dataset, fromNode, item.changes);
+    }
+
+    void SyncData::retryDeferredPacks(std::int64_t now) {
+        std::vector<DeferredPack> ready;
+        {
+            std::lock_guard lock(this->mDeferredMutex);
+            for (auto it = this->mDeferredPacks.begin(); it != this->mDeferredPacks.end();) {
+                if (this->mCore.publicKeyFor(it->origin).has_value()) {
+                    ready.push_back(std::move(*it));
+                    it = this->mDeferredPacks.erase(it);
+                } else if (now - it->receivedAt > 10000) {
+                    this->mCore.warnThrottled(
+                        "pack-key:" + std::to_string(it->origin),
+                        "DatabaseSync dropped pack without pinned key for origin "
+                        + std::to_string(it->origin)
+                    );
+                    it = this->mDeferredPacks.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto const& item : ready)
+            this->processPack(item.fromNode, item.payload);
     }
 
     void SyncData::handleDigestSummary(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
@@ -755,6 +791,7 @@ namespace LOICollection::data::sync::service_detail {
         }
         this->sealLocalBatches(now);
         this->flushOutgoingPacks(false);
+        this->retryDeferredPacks(now);
 
         for (auto const& conn : this->mLink->connectionSnapshot()) {
             if (!conn || !conn->alive.load() || !conn->ready.load())

@@ -76,6 +76,8 @@ namespace LOICollection::data::sync::service_detail {
         };
 
         std::mutex& stripeFor(std::string_view dataset);
+        void processPack(NodeId fromNode, std::string const& payload);
+        void retryDeferredPacks(std::int64_t now);
         void tickWorker(std::int64_t now);
         void sealLocalBatches(std::int64_t now);
         void flushOutgoingPacks(bool force);
@@ -119,6 +121,14 @@ namespace LOICollection::data::sync::service_detail {
         std::unordered_map<std::string, std::deque<BatchCacheEntry>> mBatchCache;
         std::size_t mBatchCacheEntries = 0;
         std::unordered_set<std::string> mSeenPackKeys;
+        struct DeferredPack {
+            NodeId fromNode = 0;
+            OriginId origin = 0;
+            std::string payload;
+            std::int64_t receivedAt = 0;
+        };
+        std::mutex mDeferredMutex;
+        std::vector<DeferredPack> mDeferredPacks;
         std::deque<std::string> mSeenPackOrder;
 
         std::mutex mSnapshotMutex;
