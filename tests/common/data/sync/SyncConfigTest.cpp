@@ -32,7 +32,9 @@ TEST(SyncConfigTest, AcceptsValidConfiguration) {
 }
 
 TEST(SyncConfigTest, DefaultsMatchDocumentedOperationalValues) {
-    auto config = sync_config_test::validConfig();
+    LOICollection::data::sync::SyncConfig config;
+    EXPECT_EQ(config.bindAddress, "0.0.0.0");
+    EXPECT_EQ(config.port, 0);
     EXPECT_EQ(config.diagnostics.format, "Text");
     EXPECT_EQ(config.repair.maxInboundSnapshotBytesPerSecond, 0);
     EXPECT_EQ(config.transport.ioThreads, 2);
@@ -83,9 +85,40 @@ TEST(SyncConfigTest, RejectsDuplicateNodeIds) {
     EXPECT_NE(validated.error().message().find("duplicated"), std::string::npos);
 }
 
-TEST(SyncConfigTest, RejectsMissingLocalNode) {
+TEST(SyncConfigTest, ResolvesDerivedPortsAndMissingSelfEntry) {
     auto config = sync_config_test::validConfig();
-    config.nodeId = 9;
+    config.nodeId = 3;
+    config.port = 0;
+    config.nodes.clear();
+    config.nodes.push_back(LOICollection::data::sync::SyncNodeConfig{ 1, "10.0.0.1", 0, "" });
+    config.nodes.push_back(LOICollection::data::sync::SyncNodeConfig{ 2, "10.0.0.2", 0, "" });
+    EXPECT_TRUE(config.validate().has_value());
+
+    auto resolved = config.withDefaults();
+    EXPECT_EQ(resolved.port, 24459);
+    ASSERT_EQ(resolved.nodes.size(), 3u);
+    EXPECT_EQ(resolved.nodes[0].port, 24457);
+    EXPECT_EQ(resolved.nodes[1].port, 24458);
+    EXPECT_EQ(resolved.nodes[2].id, 3u);
+    EXPECT_EQ(resolved.nodes[2].port, 24459);
+    EXPECT_EQ(resolved.nodes[2].address, "127.0.0.1");
+}
+
+TEST(SyncConfigTest, KeepsExplicitPortsAndSelfEntry) {
+    auto config = sync_config_test::validConfig();
+    auto resolved = config.withDefaults();
+    EXPECT_EQ(resolved.port, 24457);
+    EXPECT_EQ(resolved.nodes.size(), 2u);
+    EXPECT_EQ(resolved.nodes[0].port, 24457);
+    EXPECT_EQ(resolved.nodes[1].port, 24458);
+}
+
+TEST(SyncConfigTest, RejectsUnderivablePort) {
+    auto config = sync_config_test::validConfig();
+    config.nodeId = 50000;
+    config.port = 0;
+    config.nodes.clear();
+    config.nodes.push_back(LOICollection::data::sync::SyncNodeConfig{ 50000, "10.0.0.1", 0, "" });
     EXPECT_FALSE(config.validate().has_value());
 }
 

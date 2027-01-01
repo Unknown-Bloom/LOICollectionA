@@ -2,14 +2,50 @@
 #include <array>
 #include <cmath>
 #include <string>
+#include <utility>
 
 #include "LOICollectionA/data/sync/SyncConfig.h"
 #include "LOICollectionA/data/sync/SyncCrypto.h"
 
 namespace LOICollection::data::sync {
+    std::uint16_t SyncConfig::defaultPort(NodeId id) noexcept {
+        if (id == 0 || id > 65535u - SyncConfig::basePort + 1u)
+            return 0;
+        return static_cast<std::uint16_t>(SyncConfig::basePort + (id - 1u));
+    }
+
+    SyncConfig SyncConfig::withDefaults() const {
+        SyncConfig resolved = *this;
+        if (resolved.port == 0)
+            resolved.port = SyncConfig::defaultPort(resolved.nodeId);
+        for (auto& node : resolved.nodes) {
+            if (node.port == 0)
+                node.port = SyncConfig::defaultPort(node.id);
+        }
+        bool hasSelf = false;
+        for (auto const& node : resolved.nodes) {
+            if (node.id == resolved.nodeId) {
+                hasSelf = true;
+                break;
+            }
+        }
+        if (!hasSelf && resolved.nodeId != 0) {
+            SyncNodeConfig self;
+            self.id = resolved.nodeId;
+            self.address = resolved.bindAddress == "0.0.0.0" ? "127.0.0.1" : resolved.bindAddress;
+            self.port = resolved.port;
+            resolved.nodes.push_back(std::move(self));
+        }
+        return resolved;
+    }
+
     ll::Expected<void> SyncConfig::validate() const {
         if (!this->enabled)
             return {};
+        return this->withDefaults().validateResolved();
+    }
+
+    ll::Expected<void> SyncConfig::validateResolved() const {
 
         if (this->secret.size() < 32)
             return ll::makeStringError("database sync secret must be at least 32 bytes");

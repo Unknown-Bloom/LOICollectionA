@@ -266,20 +266,20 @@ When you upgrade the plugin version, newly added configuration items are automat
         },
         "DatabaseSync": { // Multi-server database sync configuration
             "Enabled": false, // Whether to enable multi-server database sync
-            "NodeId": 1, // Unique ID of this node (must appear in Nodes)
-            "BindAddress": "127.0.0.1", // Listen address of this node
-            "Port": 24457, // Listen port of this node
+            "NodeId": 1, // Unique ID of this node; for multi-host setups only this changes per server
+            "BindAddress": "0.0.0.0", // Listen address of this node
+            "Port": 0, // Listen port; 0 derives 24457 + NodeId - 1 automatically
             "Secret": "", // Pre-shared key factor (at least 32 bytes when enabled; identical on all nodes; generate with openssl rand -hex 32)
             "TrustOnFirstUse": true, // Pin peer public key after verified first handshake; false = strict allowlist only
             "HandshakeTimeoutMs": 8000, // Total handshake time budget in ms
             "MaxConcurrentHandshakes": 64, // Maximum concurrent handshakes
             "HandshakeClockSkewMs": 60000, // Maximum handshake timestamp skew in ms
             "MaxHlcSkewMs": 60000, // Maximum remote HLC clock skew in ms (anti clock-poisoning)
-            "Nodes": [ // Static cluster member list (must include this node)
+            "Nodes": [ // Static cluster member list (identical on all nodes; local entry may be omitted)
                 {
                     "NodeId": 1, // Node ID
                     "Address": "127.0.0.1", // Node address
-                    "Port": 24457, // Node port
+                    "Port": 0, // Node port; 0 derives 24457 + NodeId - 1 automatically
                     "PublicKey": "" // Optional: peer Ed25519 public key (64 hex chars) for strict pinning
                 }
             ],
@@ -435,12 +435,12 @@ Since 1.19.0, multiple server instances can form a cluster through `ServerConfig
 | ---- | ---- | ---- |
 | `Enabled` | `false` | Whether database sync is enabled |
 | `NodeId` | `1` | Unique ID of this node; must appear in `Nodes` and be non-zero |
-| `BindAddress` / `Port` | `127.0.0.1` / `24457` | Listen address and port of this node; nodes must be able to reach each other |
+| `BindAddress` / `Port` | `0.0.0.0` / `0` | Listen address and port of this node; nodes must be able to reach each other; `Port: 0` derives `24457 + NodeId - 1` |
 | `Secret` | empty | Pre-shared key factor; at least 32 bytes when enabled and it must pass an entropy check (at least 10 distinct characters and Shannon entropy >= 3.5, otherwise startup is refused); identical on all nodes |
 | `TrustOnFirstUse` | `true` | Pin peer key after strict first-use verification (TOFU); `false` for strict public-key allowlist |
 | `HandshakeTimeoutMs` / `MaxConcurrentHandshakes` | `8000` / `64` | Total handshake budget and concurrent handshake limit (64 KiB handshake frame cap against Slowloris/memory amplification) |
 | `HandshakeClockSkewMs` / `MaxHlcSkewMs` | `60000` / `60000` | Handshake timestamp window and remote HLC clock-poisoning guard in ms |
-| `Nodes` | `[]` | Static cluster member list (`NodeId`, `Address`, `Port`, optional `PublicKey` 64 hex Ed25519 key); must include this node |
+| `Nodes` | `[]` | Static cluster member list (`NodeId`, `Address`, `Port`, optional `PublicKey` 64 hex Ed25519 key); missing or `0` `Port` derives `24457 + NodeId - 1`, and a missing local entry is appended automatically |
 | `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite as `data:<db name>` (e.g. `data:settings`, legacy bare names normalized automatically) or `json:cdk` / `json:notice` / `json:script` / `json:playerdata`; keep them consistent across nodes |
 | `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | Maximum depth of the hierarchical distribution tree and maximum children per node |
 | `Election.*` | see example | Heartbeat interval, election timeout bounds, leader lease and tree broadcast period |
@@ -451,7 +451,7 @@ Since 1.19.0, multiple server instances can form a cluster through `ServerConfig
 
 Enabling steps:
 
-1. Assign a unique `NodeId` and listening port to each server, and list all members (including itself) in `Nodes` on every server;
+1. Assign a unique `NodeId` to each server and list all members in `Nodes` on every server (the local entry may be omitted); configs may stay identical apart from `NodeId`, with `Port` left at `0` to derive `24457 + NodeId - 1` automatically;
 2. Set the same high-entropy `Secret` of at least 32 bytes on all servers (recommended: `openssl rand -hex 32`) and open the TCP listening ports between nodes (restrict source IPs to cluster peers in your firewall). Transport encryption uses libsodium (mutual Ed25519 signatures + ephemeral X25519 ECDHE forward secrecy + XChaCha20-Poly1305 AEAD): each server auto-generates `data/sync/node_identity.key` on first start and logs `DatabaseSync node Ed25519 public key`. By default `TrustOnFirstUse` pins each peer's key into `data/sync/trusted_nodes.json` after its first fully verified handshake (you can also pre-fill `Nodes.PublicKey` to enforce pinning from the start). Legacy PSK-only handshakes are no longer accepted; upgrade all cluster nodes together. Every change set carries an author Ed25519 signature bound to its dataset name and is queued only after the receiver verifies it against the pinned key of `origin`; snapshots are requested directly from the node owning each missing origin and a provider may only serve cells of its own origin, with every snapshot row's `origin` and `CellVersion.node` required to equal the provider, and every `SnapshotEnd` watermark entry must be backed by an origin-signed change set, so malicious nodes can neither forge other origins' data through snapshots nor poison or suppress sync watermarks;
 3. Set `Enabled` to `true` and restart the servers; an odd number of voting nodes is recommended;
 4. Back up the `data` directory before enabling it for the first time. Existing data on each node is merged by cell-level LWW during the first sync, and whole databases are not deleted.

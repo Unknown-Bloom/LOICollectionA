@@ -87,10 +87,12 @@ namespace LOICollection::data::sync {
     };
 
     struct SyncConfig {
+        static constexpr std::uint16_t basePort = 24457;
+
         bool enabled = false;
         NodeId nodeId = 1;
-        std::string bindAddress = "127.0.0.1";
-        std::uint16_t port = 24457;
+        std::string bindAddress = "0.0.0.0";
+        std::uint16_t port = 0;
         std::string secret;
         std::string identityFile;
         std::string trustStoreFile;
@@ -129,6 +131,11 @@ namespace LOICollection::data::sync {
             return {};
         }
 
+        [[nodiscard]] static std::uint16_t defaultPort(NodeId id) noexcept;
+        [[nodiscard]] LOICOLLECTION_A_NDAPI SyncConfig withDefaults() const;
         LOICOLLECTION_A_NDAPI ll::Expected<void> validate() const;
+
+    private:
+        LOICOLLECTION_A_NDAPI ll::Expected<void> validateResolved() const;
     };
 }

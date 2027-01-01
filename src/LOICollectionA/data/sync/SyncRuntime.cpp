@@ -62,13 +62,14 @@ namespace LOICollection::data::sync {
     }
 
     ll::Expected<void> SyncRuntime::configure(SyncConfig const& config, std::filesystem::path const& dataDir) {
-        auto validated = config.validate();
+        SyncConfig effective = config.withDefaults();
+        auto validated = effective.validate();
         if (!validated.has_value())
             return ll::forwardError(validated.error());
 
-        if (!config.enabled) {
+        if (!effective.enabled) {
             this->mMutex.lock();
-            this->mConfig = config;
+            this->mConfig = effective;
             this->mDataDir = dataDir;
             this->mConfigured = false;
             this->mMutex.unlock();
@@ -77,8 +78,8 @@ namespace LOICollection::data::sync {
 
         std::vector<std::string> datasets;
         std::vector<std::string> jsonDatasets;
-        datasets.reserve(config.datasets.size());
-        for (auto const& item : config.datasets) {
+        datasets.reserve(effective.datasets.size());
+        for (auto const& item : effective.datasets) {
             if (item.empty())
                 continue;
             if (item.starts_with("json:")) {
@@ -113,7 +114,6 @@ namespace LOICollection::data::sync {
             }
         }
 
-        SyncConfig effective = config;
         if (effective.identityFile.empty())
             effective.identityFile = (dataDir / "sync" / "node_identity.key").string();
         if (effective.trustStoreFile.empty())
@@ -161,7 +161,7 @@ namespace LOICollection::data::sync {
             std::lock_guard lock(this->mPolicyMutex);
             this->mTablePolicies.clear();
         }
-        for (auto const& item : config.tablePolicies)
+        for (auto const& item : effective.tablePolicies)
             this->setTablePolicy(item.dataset, item.table, item.policy);
 
         if (nodeCount % 2 == 0)

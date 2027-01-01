@@ -196,8 +196,8 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 "DatabaseSync": {
     "Enabled": false,
     "NodeId": 1,
-    "BindAddress": "127.0.0.1",
-    "Port": 24457,
+    "BindAddress": "0.0.0.0",
+    "Port": 0,
     "Secret": "",
     "TrustOnFirstUse": true,
     "HandshakeTimeoutMs": 8000,
@@ -205,7 +205,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
     "HandshakeClockSkewMs": 60000,
     "MaxHlcSkewMs": 60000,
     "Nodes": [
-        { "NodeId": 1, "Address": "127.0.0.1", "Port": 24457, "PublicKey": "" }
+        { "NodeId": 1, "Address": "127.0.0.1", "Port": 0, "PublicKey": "" }
     ],
     "Datasets": [
         "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"
@@ -251,14 +251,14 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | --- | --- | --- |
 | `Enabled` | `false` | 是否启用数据库同步 |
 | `NodeId` | `1` | 本节点唯一 ID，必须出现在 `Nodes` 中且非 0 |
-| `BindAddress` / `Port` | `127.0.0.1` / `24457` | 本节点监听地址与端口 |
+| `BindAddress` / `Port` | `0.0.0.0` / `0` | 本节点监听地址与端口；`Port` 为 `0` 时按 `24457 + NodeId - 1` 自动推导（NodeId 上限 41079） |
 | `Secret` | 空 | 预共享密钥（PSK）因子，启用时至少 32 字节且需通过熵校验（不同字符 ≥10、香农熵 ≥3.5，否则拒绝启动）；所有节点必须一致。强烈建议使用 `openssl rand -hex 32` 生成的高熵随机串 |
 | `TrustOnFirstUse` | `true` | 是否允许首次连接在验证签名 + PSK 通过后自动钉住对端公钥（TOFU）；设为 `false` 时只接受 `Nodes.PublicKey` 或 `trusted_nodes.json` 中已有的公钥 |
 | `HandshakeTimeoutMs` | `8000` | 握手阶段单帧读取的停滞超时预算（毫秒，配置需 ≥1000，实际生效值取 min(该值, 800)），慢速滴漏不会延长超时 |
 | `MaxConcurrentHandshakes` | `64` | 同时处于握手阶段的连接数上限，超过立即拒绝 |
 | `HandshakeClockSkewMs` | `60000` | 握手时间戳允许的最大时钟偏差（毫秒），超窗或重放 nonce 直接拒绝 |
 | `MaxHlcSkewMs` | `60000` | 远端变更批次 HLC 墙钟相对本地时间的最大允许偏移（毫秒），超出视为时钟投毒拒绝入队（0 关闭） |
-| `Nodes` | `[]` | 集群静态成员列表，每项含 `NodeId`、`Address`、`Port` 及可选 `PublicKey`（对端 64 位十六进制 Ed25519 公钥）；必须包含本节点 |
+| `Nodes` | `[]` | 集群静态成员列表，每项含 `NodeId`、`Address`、`Port` 及可选 `PublicKey`（对端 64 位十六进制 Ed25519 公钥）；`Port` 省略或为 `0` 时按 `24457 + NodeId - 1` 自动推导；未列出本节点时会自动补入（地址取 `BindAddress`，`0.0.0.0` 时记为 `127.0.0.1`） |
 | `Datasets` | 七个内置库 | 参与同步的数据集名称：内置 SQLite 数据集为 `data:<数据库文件名去掉 .db>`（如 `data:settings`，旧配置裸名 `settings` 会自动规范化），JSON 数据集填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`（需显式添加，不在默认列表中）；全量复制、不做分片 |
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | 保留字段，仅做正数校验；数据面分发拓扑由 `Spine.Fanout` 决定 |
 | `Election.HeartbeatMs` | `500` | 主服心跳间隔（毫秒） |
@@ -287,7 +287,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 
 部署要求：
 
-1. 所有节点的 `Secret`、`Nodes` 列表必须完全一致，`NodeId` 与监听端口互不重复；节点公钥通过启动日志 `DatabaseSync node Ed25519 public key: <hex>` 查看；
+1. 所有节点的 `Secret`、`Nodes` 列表必须完全一致，`NodeId` 与监听端口互不重复；节点公钥通过启动日志 `DatabaseSync node Ed25519 public key: <hex>` 查看；多机部署可让各节点配置保持一致，只需修改 `NodeId`（`Port` 保持 `0`），`Nodes` 每项通常只需填 `NodeId` 与 `Address`，端口按 `24457 + NodeId - 1` 自动推导，本节点条目也可省略；
 2. 节点间需放通各自的 TCP 监听端口；建议 `BindAddress` 仅绑定内网地址或用防火墙限制来源；
 3. 同一份 `datasets` 列表（含启用的 `json:*` 数据集）应保持一致；建议投票节点为奇数；
 4. 首次启用前请备份 `data` 目录。节点各自已有的数据会在首次同步时通过日志或快照按单元格 LWW 合并，不会互相删除整个库。
