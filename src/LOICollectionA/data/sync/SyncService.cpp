@@ -94,7 +94,7 @@ namespace LOICollection::data::sync {
             auto endpoint = socket.remote_endpoint(ec);
             if (ec)
                 return {};
-            return endpoint.address().to_string(ec);
+            return endpoint.address().to_string();
         }
 
         std::string arrayBytes(std::uint8_t const* data, std::size_t size) {
