@@ -47,6 +47,7 @@ namespace LOICollection::data::sync::service_detail {
 
         void stamp(SyncMessage& message);
         SyncMessage readyMessage();
+        SyncMessage spineAttachMessage();
         std::vector<Task> connectionReadyTasks();
 
         void handleReady(std::shared_ptr<Connection> const& conn, SyncMessage const& message);

@@ -21,6 +21,10 @@ namespace loic::test {
             return address + ":" + std::to_string(port);
         }
 
+        std::string directionKey(NodeId from, NodeId to) {
+            return std::to_string(from) + "->" + std::to_string(to);
+        }
+
         std::string nodeIp(NodeId nodeId) {
             if (nodeId == 0)
                 return "127.0.0.1";
@@ -102,6 +106,7 @@ namespace loic::test {
                 auto take = std::min(size, available);
                 std::memcpy(data, chunk.bytes.data() + chunk.offset, take);
                 chunk.offset += take;
+                this->mQueuedBytes = this->mQueuedBytes >= take ? this->mQueuedBytes - take : 0;
                 if (chunk.offset == chunk.bytes.size())
                     this->mInbox.pop_front();
                 return static_cast<std::int64_t>(take);
@@ -117,13 +122,101 @@ namespace loic::test {
             auto peer = this->mPeer.lock();
             if (!peer)
                 return -1;
-            this->mNetwork->routeData(
-                this->mLocalNode, this->mPeerNode, data, size,
+            auto& network = *this->mNetwork;
+            std::size_t accept = size;
+            if (network.mMaxWriteChunk > 0)
+                accept = std::min(accept, network.mMaxWriteChunk);
+            if (network.mMaxBufferedBytes > 0) {
+                if (peer->mQueuedBytes >= network.mMaxBufferedBytes)
+                    return 0;
+                accept = std::min(accept, network.mMaxBufferedBytes - peer->mQueuedBytes);
+            }
+            if (accept == 0)
+                return 0;
+            auto key = directionKey(this->mLocalNode, this->mPeerNode);
+            bool closeAfter = false;
+            auto truncate = network.mTruncateBudget.find(key);
+            if (truncate != network.mTruncateBudget.end()) {
+                if (truncate->second == 0) {
+                    network.mTruncateBudget.erase(truncate);
+                    this->closeInternal();
+                    return -1;
+                }
+                accept = std::min(accept, truncate->second);
+                truncate->second -= accept;
+                if (truncate->second == 0) {
+                    network.mTruncateBudget.erase(truncate);
+                    closeAfter = true;
+                }
+            }
+            std::vector<char> payload(data, data + accept);
+            std::int64_t extraDelay = 0;
+            auto faults = network.mWriteFaults.find(key);
+            if (faults != network.mWriteFaults.end()) {
+                auto& queue = faults->second;
+                for (auto it = queue.begin(); it != queue.end();) {
+                    if (it->skip > 0) {
+                        --it->skip;
+                        ++it;
+                        continue;
+                    }
+                    if (it->kind == SandboxNetwork::WriteFault::Kind::Capture) {
+                        it->captured.append(payload.data(), payload.size());
+                        if (it->frameLength < 0 && it->captured.size() >= 4) {
+                            auto const* header = reinterpret_cast<std::uint8_t const*>(it->captured.data());
+                            it->frameLength = static_cast<std::int64_t>(
+                                static_cast<std::uint32_t>(header[0])
+                                | (static_cast<std::uint32_t>(header[1]) << 8)
+                                | (static_cast<std::uint32_t>(header[2]) << 16)
+                                | (static_cast<std::uint32_t>(header[3]) << 24)
+                            );
+                        }
+                        if (it->frameLength >= 0
+                            && it->captured.size() >= 4 + static_cast<std::size_t>(it->frameLength)) {
+                            auto frame = it->captured.substr(0, 4 + static_cast<std::size_t>(it->frameLength));
+                            auto callback = std::move(it->onCaptured);
+                            it = queue.erase(it);
+                            network.record(this->mLocalNode, "net.capture", key);
+                            if (callback)
+                                callback(std::move(frame));
+                            continue;
+                        }
+                        ++it;
+                        continue;
+                    }
+                    if (it->kind == SandboxNetwork::WriteFault::Kind::Delay) {
+                        extraDelay += it->delayMs;
+                        it = queue.erase(it);
+                        network.record(this->mLocalNode, "net.delay", key);
+                        continue;
+                    }
+                    if (it->kind == SandboxNetwork::WriteFault::Kind::Corrupt) {
+                        if (!payload.empty()) {
+                            auto index = it->offset >= 0
+                                ? it->offset
+                                : static_cast<std::int64_t>(payload.size()) + it->offset;
+                            if (index >= 0 && static_cast<std::size_t>(index) < payload.size())
+                                payload[static_cast<std::size_t>(index)] ^= it->mask;
+                        }
+                        it = queue.erase(it);
+                        network.record(this->mLocalNode, "net.corrupt", key);
+                        continue;
+                    }
+                    ++it;
+                }
+                if (queue.empty())
+                    network.mWriteFaults.erase(faults);
+            }
+            network.routeData(
+                this->mLocalNode, this->mPeerNode, payload.data(), payload.size(), extraDelay,
                 [peer](std::vector<char>&& bytes, std::int64_t readyAt) -> void {
+                    peer->mQueuedBytes += bytes.size();
                     peer->mInbox.push_back(SandboxChunk{ std::move(bytes), 0, readyAt });
                 }
             );
-            return static_cast<std::int64_t>(size);
+            if (closeAfter)
+                this->closeInternal();
+            return static_cast<std::int64_t>(accept);
         }
 
         void close() override {
@@ -145,6 +238,13 @@ namespace loic::test {
             this->closeInternal();
         }
 
+        void injectBytes(std::vector<char>&& bytes, std::int64_t readyAt) {
+            if (this->mLocalClosed || bytes.empty())
+                return;
+            this->mQueuedBytes += bytes.size();
+            this->mInbox.push_back(SandboxChunk{ std::move(bytes), 0, readyAt });
+        }
+
         NodeId localNode() const noexcept {
             return this->mLocalNode;
         }
@@ -154,10 +254,14 @@ namespace loic::test {
         }
 
     private:
+        friend class SandboxNetwork;
+
         void closeInternal() {
             if (this->mLocalClosed)
                 return;
             this->mLocalClosed = true;
+            this->mInbox.clear();
+            this->mQueuedBytes = 0;
             if (auto peer = this->mPeer.lock())
                 peer->mRemoteClosed = true;
         }
@@ -169,6 +273,7 @@ namespace loic::test {
         std::string mRemoteAddress;
         std::weak_ptr<SandboxSocket> mPeer;
         std::deque<SandboxChunk> mInbox;
+        std::size_t mQueuedBytes = 0;
         bool mLocalClosed = false;
         bool mRemoteClosed = false;
     };
@@ -209,6 +314,92 @@ namespace loic::test {
 
     void SandboxNetwork::setDialFailureDelayMs(std::int64_t delayMs) {
         this->mDialFailureDelayMs = std::max<std::int64_t>(0, delayMs);
+    }
+
+    void SandboxNetwork::setMaxWriteChunk(std::size_t bytes) {
+        this->mMaxWriteChunk = bytes;
+    }
+
+    void SandboxNetwork::setMaxBufferedBytes(std::size_t bytes) {
+        this->mMaxBufferedBytes = bytes;
+    }
+
+    void SandboxNetwork::corruptOnce(
+        NodeId from, NodeId to, std::int64_t offset,
+        std::uint8_t mask, std::size_t skip
+    ) {
+        WriteFault fault;
+        fault.kind = WriteFault::Kind::Corrupt;
+        fault.offset = offset;
+        fault.mask = mask;
+        fault.skip = skip;
+        this->mWriteFaults[directionKey(from, to)].push_back(std::move(fault));
+    }
+
+    void SandboxNetwork::delayNextWrite(
+        NodeId from, NodeId to, std::int64_t delayMs, std::size_t skip
+    ) {
+        WriteFault fault;
+        fault.kind = WriteFault::Kind::Delay;
+        fault.delayMs = std::max<std::int64_t>(0, delayMs);
+        fault.skip = skip;
+        this->mWriteFaults[directionKey(from, to)].push_back(std::move(fault));
+    }
+
+    void SandboxNetwork::captureFrameOnce(
+        NodeId from, NodeId to, std::function<void(std::string)> onCaptured
+    ) {
+        WriteFault fault;
+        fault.kind = WriteFault::Kind::Capture;
+        fault.onCaptured = std::move(onCaptured);
+        this->mWriteFaults[directionKey(from, to)].push_back(std::move(fault));
+    }
+
+    void SandboxNetwork::injectFrame(
+        NodeId from, NodeId to, std::string bytes, std::int64_t delayMs
+    ) {
+        if (bytes.empty())
+            return;
+        std::shared_ptr<SandboxSocket> receiver;
+        for (auto it = this->mConnections.rbegin(); it != this->mConnections.rend(); ++it) {
+            auto const& pair = *it;
+            if (!pair)
+                continue;
+            if (pair->nodeA == from && pair->nodeB == to) {
+                receiver = pair->b;
+                break;
+            }
+            if (pair->nodeB == from && pair->nodeA == to) {
+                receiver = pair->a;
+                break;
+            }
+        }
+        auto key = directionKey(from, to);
+        if (receiver) {
+            receiver->injectBytes(
+                std::vector<char>(bytes.begin(), bytes.end()),
+                this->mScheduler.nowMs() + std::max<std::int64_t>(0, delayMs)
+            );
+            this->record(from, "net.inject", key);
+            return;
+        }
+        this->mPendingInjections[key].emplace_back(
+            std::vector<char>(bytes.begin(), bytes.end()), std::max<std::int64_t>(0, delayMs)
+        );
+    }
+
+    void SandboxNetwork::truncateNextWrite(NodeId from, NodeId to, std::size_t bytes) {
+        this->mTruncateBudget[directionKey(from, to)] = bytes;
+    }
+
+    void SandboxNetwork::swapIdentity(NodeId first, NodeId second) {
+        if (this->mIdentitySwapHandler)
+            this->mIdentitySwapHandler(first, second);
+        this->record(first, "net.swap_identity", std::to_string(second));
+    }
+
+    void SandboxNetwork::setIdentitySwapHandler(std::function<void(NodeId, NodeId)> handler) {
+        this->mIdentitySwapHandler = std::move(handler);
     }
 
     void SandboxNetwork::partition(std::vector<NodeId> const& a, std::vector<NodeId> const& b) {
@@ -335,6 +526,7 @@ namespace loic::test {
         pair->nodeA = from;
         pair->nodeB = listener->nodeId;
         this->mConnections.push_back(pair);
+        this->applyPendingInjections(pair);
         this->record(from, "net.dial", std::to_string(listener->nodeId));
         auto deliverAt = now + this->mLatencyMs;
         this->mScheduler.scheduleEvent(
@@ -397,8 +589,27 @@ namespace loic::test {
         this->mScheduler.recordEvent(nodeId, type, key);
     }
 
+    void SandboxNetwork::applyPendingInjections(std::shared_ptr<ConnectionPair> const& pair) {
+        if (!pair || !pair->a || !pair->b)
+            return;
+        auto flush = [&](NodeId from, NodeId to, std::shared_ptr<SandboxSocket> const& receiver) {
+            auto found = this->mPendingInjections.find(directionKey(from, to));
+            if (found == this->mPendingInjections.end())
+                return;
+            auto now = this->mScheduler.nowMs();
+            for (auto& entry : found->second) {
+                receiver->injectBytes(std::vector<char>(entry.first), now + entry.second);
+                this->record(from, "net.inject", directionKey(from, to));
+            }
+            this->mPendingInjections.erase(found);
+        };
+        flush(pair->nodeA, pair->nodeB, pair->b);
+        flush(pair->nodeB, pair->nodeA, pair->a);
+    }
+
     void SandboxNetwork::routeData(
         NodeId from, NodeId to, char const* data, std::size_t size,
+        std::int64_t extraDelayMs,
         std::function<void(std::vector<char>&&, std::int64_t)> const& enqueue
     ) {
         if (!data || size == 0)
@@ -420,7 +631,7 @@ namespace loic::test {
         }
         this->record(from, "net.send", key);
         for (std::size_t copyIndex = 0; copyIndex < copies; ++copyIndex) {
-            auto readyAt = now + this->mLatencyMs;
+            auto readyAt = now + this->mLatencyMs + extraDelayMs;
             if (this->mReorderRate > 0.0 && this->uniform() < this->mReorderRate) {
                 readyAt += 1 + static_cast<std::int64_t>(this->mRandom.nextU64() % 50);
                 this->record(from, "net.reorder", key);

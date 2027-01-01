@@ -1,12 +1,16 @@
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -17,6 +21,7 @@
 #include "LOICollectionA/data/sqlite/connection/ConnectionPool.h"
 #include "LOICollectionA/data/sync/SyncCrypto.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
+#include "LOICollectionA/data/sync/SyncSource.h"
 
 #include "Sandbox.h"
 #include "SandboxClock.h"
@@ -77,16 +82,48 @@ namespace loic::test {
             }
             return static_cast<std::uint16_t>(base);
         }
+
+        std::string datasetFileName(std::string const& dataset) {
+            auto separator = dataset.find(':');
+            auto base = separator == std::string::npos ? dataset : dataset.substr(separator + 1);
+            std::string out;
+            for (unsigned char ch : base) {
+                if (std::isalnum(ch) || ch == '_' || ch == '-')
+                    out.push_back(static_cast<char>(ch));
+                else
+                    out.push_back('_');
+            }
+            if (out.empty())
+                out = "dataset";
+            return out + ".db";
+        }
+
+        std::string readTextFile(std::filesystem::path const& path) {
+            std::ifstream input(path, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+        }
+
+        void writeTextFile(std::filesystem::path const& path, std::string const& content) {
+            std::ofstream output(path, std::ios::binary | std::ios::trunc);
+            output.write(content.data(), static_cast<std::streamsize>(content.size()));
+        }
     }
 
     struct Sandbox::Impl {
-        struct NodeSlot {
-            NodeId id = 0;
-            std::filesystem::path dir;
-            std::shared_ptr<SandboxNodeContext> context;
+        struct DatasetSlot {
+            std::string name;
             std::shared_ptr<ConnectionPool> pool;
             std::unique_ptr<BlockStore> store;
             std::unordered_map<std::string, LOICollection::data::detail::TypedTableCore> tables;
+        };
+
+        struct NodeSlot {
+            NodeId id = 0;
+            std::uint16_t port = 0;
+            std::string identityFile;
+            std::filesystem::path dir;
+            std::shared_ptr<SandboxNodeContext> context;
+            std::unordered_map<std::string, std::unique_ptr<DatasetSlot>> datasets;
             std::unique_ptr<LOICollection::data::sync::SyncRuntime> runtime;
         };
 
@@ -108,6 +145,8 @@ namespace loic::test {
               network(scheduler, *random) {
             if (this->options.nodeCount == 0)
                 throw std::runtime_error("sandbox requires at least one node");
+            if (this->options.datasets.empty())
+                this->options.datasets.push_back(std::string(kSandboxDataset));
             auto basePort = allocateBasePort(this->options.nodeCount);
             this->nodes.reserve(this->options.nodeCount);
             for (std::size_t index = 1; index <= this->options.nodeCount; ++index) {
@@ -118,10 +157,13 @@ namespace loic::test {
                 std::error_code ec;
                 std::filesystem::create_directories(slot.dir / "sync", ec);
                 auto config = makeSandboxNodeConfig(id, this->options.nodeCount, basePort);
+                config.datasets = this->options.datasets;
                 config.identityFile = (slot.dir / "sync" / "node_identity.key").string();
                 config.trustStoreFile = (slot.dir / "sync" / "trusted_nodes.json").string();
                 if (this->options.configureNodes)
                     this->options.configureNodes(config);
+                slot.port = config.port;
+                slot.identityFile = config.identityFile;
 
                 this->scheduler.runInline(id, [&]() -> void {
                     auto loaded = LOICollection::data::sync::SyncCrypto::loadOrCreateIdentity(
@@ -149,18 +191,40 @@ namespace loic::test {
                     auto configured = slot.runtime->configure(config, slot.dir);
                     if (!configured.has_value())
                         throw std::runtime_error(configured.error().message());
-                    auto createdPool = ConnectionPool::create((slot.dir / "test.db").string(), 2);
-                    if (!createdPool.has_value())
-                        throw std::runtime_error(createdPool.error().message());
-                    slot.pool = *createdPool;
-                    auto createdStore = BlockStore::create(slot.pool);
-                    if (!createdStore.has_value())
-                        throw std::runtime_error(createdStore.error().message());
-                    slot.store = std::move(*createdStore);
-                    slot.runtime->mountDataset(std::string(kSandboxDataset), *slot.store);
+                    std::unordered_set<std::string> usedFiles;
+                    for (std::size_t datasetIndex = 0; datasetIndex < this->options.datasets.size(); ++datasetIndex) {
+                        auto const& datasetName = this->options.datasets[datasetIndex];
+                        auto fileName = datasetFileName(datasetName);
+                        if (usedFiles.contains(fileName)) {
+                            fileName = "dataset_" + std::to_string(datasetIndex) + "_" + fileName;
+                        }
+                        usedFiles.insert(fileName);
+                        auto dataset = std::make_unique<DatasetSlot>();
+                        dataset->name = datasetName;
+                        auto createdPool = ConnectionPool::create(
+                            (slot.dir / fileName).string(), 2
+                        );
+                        if (!createdPool.has_value())
+                            throw std::runtime_error(createdPool.error().message());
+                        dataset->pool = *createdPool;
+                        auto createdStore = BlockStore::create(dataset->pool);
+                        if (!createdStore.has_value())
+                            throw std::runtime_error(createdStore.error().message());
+                        dataset->store = std::move(*createdStore);
+                        slot.runtime->mountDataset(datasetName, *dataset->store);
+                        slot.datasets.emplace(datasetName, std::move(dataset));
+                    }
                 });
                 this->nodes.push_back(std::move(slot));
             }
+            this->network.setIdentitySwapHandler([this](NodeId first, NodeId second) -> void {
+                auto& firstSlot = this->slot(first);
+                auto& secondSlot = this->slot(second);
+                auto firstContent = readTextFile(firstSlot.identityFile);
+                auto secondContent = readTextFile(secondSlot.identityFile);
+                writeTextFile(firstSlot.identityFile, secondContent);
+                writeTextFile(secondSlot.identityFile, firstContent);
+            });
         }
 
         ~Impl() {
@@ -183,35 +247,47 @@ namespace loic::test {
             return this->nodes[static_cast<std::size_t>(id - 1)];
         }
 
-        void ensureTable(std::string_view table) {
-            auto name = std::string(table);
-            if (this->nodes.empty() || this->nodes.front().tables.contains(name))
+        DatasetSlot& datasetSlot(NodeSlot& node, std::string_view dataset) {
+            auto found = node.datasets.find(std::string(dataset));
+            if (found == node.datasets.end())
+                throw std::out_of_range("sandbox dataset is not configured: " + std::string(dataset));
+            return *found->second;
+        }
+
+        void ensureTable(std::string_view dataset, std::string_view table) {
+            auto datasetName = std::string(dataset);
+            auto tableName = std::string(table);
+            if (this->nodes.empty())
+                return;
+            if (this->datasetSlot(this->nodes.front(), datasetName).tables.contains(tableName))
                 return;
             this->scheduler.runInline(0, [&]() -> void {
                 for (auto& slot : this->nodes) {
-                    if (slot.tables.contains(name))
+                    auto& current = this->datasetSlot(slot, datasetName);
+                    if (current.tables.contains(tableName))
                         continue;
                     auto opened = LOICollection::data::detail::TypedTableCore::open(
-                        *slot.store, sandboxTableSpec(name)
+                        *current.store, sandboxTableSpec(tableName)
                     );
                     if (!opened.has_value())
                         throw std::runtime_error(opened.error().message());
-                    slot.tables.emplace(name, std::move(*opened));
+                    current.tables.emplace(tableName, std::move(*opened));
                 }
             });
         }
 
-        std::string rowState(NodeSlot& slot) {
+        std::string rowState(NodeSlot& slot, std::string_view dataset) {
+            auto& current = this->datasetSlot(slot, dataset);
             std::vector<std::string> tableNames;
-            tableNames.reserve(slot.tables.size());
-            for (auto const& [name, core] : slot.tables) {
+            tableNames.reserve(current.tables.size());
+            for (auto const& [name, core] : current.tables) {
                 (void)core;
                 tableNames.push_back(name);
             }
             std::sort(tableNames.begin(), tableNames.end());
             std::string out;
             for (auto const& tableName : tableNames) {
-                auto& core = slot.tables.at(tableName);
+                auto& core = current.tables.at(tableName);
                 auto rows = core.listRows();
                 if (!rows.has_value())
                     return {};
@@ -302,29 +378,32 @@ namespace loic::test {
     bool Sandbox::converged() {
         if (this->mImpl->nodes.empty())
             return true;
-        std::string baseline;
-        std::vector<std::pair<LOICollection::data::sync::OriginId, LOICollection::data::sync::Seq>>
-            baselineVector;
-        for (std::size_t index = 0; index < this->mImpl->nodes.size(); ++index) {
-            auto& slot = this->mImpl->nodes[index];
-            auto metrics = slot.runtime->metrics();
+        for (auto const& datasetName : this->mImpl->options.datasets) {
+            bool haveBaseline = false;
+            std::string baselineState;
             std::vector<std::pair<LOICollection::data::sync::OriginId, LOICollection::data::sync::Seq>>
-                applied;
-            for (auto const& dataset : metrics.datasets) {
-                if (dataset.name != kSandboxDataset)
+                baselineVector;
+            for (auto& slot : this->mImpl->nodes) {
+                auto metrics = slot.runtime->metrics();
+                std::vector<std::pair<LOICollection::data::sync::OriginId, LOICollection::data::sync::Seq>>
+                    applied;
+                for (auto const& dataset : metrics.datasets) {
+                    if (dataset.name != datasetName)
+                        continue;
+                    applied = dataset.appliedVector;
+                    break;
+                }
+                std::sort(applied.begin(), applied.end());
+                auto state = this->mImpl->rowState(slot, datasetName);
+                if (!haveBaseline) {
+                    haveBaseline = true;
+                    baselineVector = std::move(applied);
+                    baselineState = std::move(state);
                     continue;
-                applied = dataset.appliedVector;
-                break;
+                }
+                if (applied != baselineVector || state != baselineState)
+                    return false;
             }
-            std::sort(applied.begin(), applied.end());
-            auto state = this->mImpl->rowState(slot);
-            if (index == 0) {
-                baselineVector = std::move(applied);
-                baseline = std::move(state);
-                continue;
-            }
-            if (applied != baselineVector || state != baseline)
-                return false;
         }
         return true;
     }
@@ -347,10 +426,19 @@ namespace loic::test {
         NodeId id, std::string_view table, std::string_view key,
         std::string_view field, std::string_view value
     ) {
-        this->mImpl->ensureTable(table);
+        this->upsertIn(id, kSandboxDataset, table, key, field, value);
+    }
+
+    void Sandbox::upsertIn(
+        NodeId id, std::string_view dataset, std::string_view table,
+        std::string_view key, std::string_view field, std::string_view value
+    ) {
+        auto datasetName = std::string(dataset);
+        this->mImpl->ensureTable(datasetName, table);
         auto& slot = this->mImpl->slot(id);
         this->mImpl->scheduler.runInline(id, [&]() -> void {
-            auto& core = slot.tables.at(std::string(table));
+            auto& current = this->mImpl->datasetSlot(slot, datasetName);
+            auto& core = current.tables.at(std::string(table));
             LOICollection::data::RowAccessor cells;
             cells[sandboxColumnName(field)] = std::string(value);
             auto result = core.setRowMap(key, cells);
@@ -358,7 +446,7 @@ namespace loic::test {
                 throw std::runtime_error(result.error().message());
             this->mImpl->scheduler.recordEvent(
                 id, "sandbox.upsert",
-                std::string(table) + "/" + std::string(key) + "/" + std::string(field)
+                datasetName + "/" + std::string(table) + "/" + std::string(key) + "/" + std::string(field)
             );
         });
     }
@@ -366,11 +454,20 @@ namespace loic::test {
     std::optional<std::string> Sandbox::read(
         NodeId id, std::string_view table, std::string_view key, std::string_view field
     ) {
-        this->mImpl->ensureTable(table);
+        return this->readIn(id, kSandboxDataset, table, key, field);
+    }
+
+    std::optional<std::string> Sandbox::readIn(
+        NodeId id, std::string_view dataset, std::string_view table,
+        std::string_view key, std::string_view field
+    ) {
+        auto datasetName = std::string(dataset);
+        this->mImpl->ensureTable(datasetName, table);
         auto& slot = this->mImpl->slot(id);
         std::optional<std::string> out;
         this->mImpl->scheduler.runInline(id, [&]() -> void {
-            auto& core = slot.tables.at(std::string(table));
+            auto& current = this->mImpl->datasetSlot(slot, datasetName);
+            auto& core = current.tables.at(std::string(table));
             auto cells = core.getRowMap(key);
             if (!cells.has_value())
                 throw std::runtime_error(cells.error().message());
@@ -379,6 +476,54 @@ namespace loic::test {
                 out = found->second;
         });
         return out;
+    }
+
+    bool Sandbox::trimJournal(
+        NodeId id, std::string_view dataset,
+        LOICollection::data::sync::OriginId origin,
+        LOICollection::data::sync::Seq upTo
+    ) {
+        auto& slot = this->mImpl->slot(id);
+        bool trimmed = false;
+        std::string error;
+        this->mImpl->scheduler.runInline(id, [&]() -> void {
+            auto& runtime = *slot.runtime;
+            auto* state = runtime.dataset(dataset);
+            if (!state) {
+                error = "sandbox dataset is not mounted: " + std::string(dataset);
+                return;
+            }
+            auto source = runtime.sources().source("sqlite");
+            if (!source) {
+                error = "sqlite sync source is not registered";
+                return;
+            }
+            auto result = source->trimJournal(*state, origin, upTo);
+            if (!result.has_value()) {
+                error = result.error().message();
+                return;
+            }
+            trimmed = result->has_value();
+        });
+        if (!error.empty())
+            throw std::runtime_error(error);
+        return trimmed;
+    }
+
+    std::filesystem::path Sandbox::nodeDir(NodeId id) const {
+        return this->mImpl->slot(id).dir;
+    }
+
+    std::uint16_t Sandbox::port(NodeId id) const {
+        return this->mImpl->slot(id).port;
+    }
+
+    std::size_t Sandbox::messageCount() const noexcept {
+        std::size_t count = 0;
+        for (auto const& event : this->mImpl->scheduler.events())
+            if (event.type == "net.send")
+                ++count;
+        return count;
     }
 
     std::size_t Sandbox::nodeCount() const noexcept {

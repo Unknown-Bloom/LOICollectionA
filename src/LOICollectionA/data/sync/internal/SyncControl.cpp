@@ -398,6 +398,15 @@ namespace LOICollection::data::sync::service_detail {
         return ready;
     }
 
+    SyncMessage SyncControl::spineAttachMessage() {
+        SyncMessage attach;
+        std::lock_guard lock(this->mControlMutex);
+        attach.term = this->mTerm;
+        attach.nodeId = this->mCore.config.nodeId;
+        attach.leaderId = this->mLeaderId;
+        return attach;
+    }
+
     std::vector<Task> SyncControl::connectionReadyTasks() {
         std::lock_guard lock(this->mControlMutex);
         std::vector<Task> tasks;
@@ -548,7 +557,7 @@ namespace LOICollection::data::sync::service_detail {
                 seenTerm = this->mTerm;
             }
         }
-        if (previousLeader != 0 && previousLeader != message.leaderId)
+        if (previousLeader != message.leaderId && message.leaderId != 0)
             this->logLeaderChange(previousLeader, message.leaderId, seenTerm, false);
     }
 
@@ -783,7 +792,7 @@ namespace LOICollection::data::sync::service_detail {
         ack.leaderId = this->mLeaderId;
         ack.valueA = message.valueA;
         ack.flag = true;
-        this->mLink->sendRouted(message.nodeId, MessageType::SpineAck, ack);
+        this->mLink->sendReply(conn, MessageType::SpineAck, ack, message);
     }
 
     void SyncControl::handleSpineAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {

@@ -423,6 +423,11 @@ namespace LOICollection::data::sync::service_detail {
         this->sendMessage(conn, MessageType::Ready, ready);
         this->mData->sendSchemas(conn);
         this->mData->sendAllVectors(conn);
+        auto parent = this->mCore.topology.parentOf(this->mCore.config.nodeId);
+        if (parent.has_value() && !this->connectionFor(*parent)
+            && !this->mCore.topology.isTreeNeighbor(this->mCore.config.nodeId, conn->nodeId)) {
+            this->sendMessage(conn, MessageType::SpineAttach, this->mControl->spineAttachMessage());
+        }
         auto tasks = this->mControl->connectionReadyTasks();
         for (auto const& task : tasks)
             this->sendMessage(conn, task.type, task.message);
@@ -532,6 +537,10 @@ namespace LOICollection::data::sync::service_detail {
         auto encoded = encodeMessage(out);
         if (!encoded.has_value())
             return;
+        if (auto direct = this->connectionFor(target)) {
+            this->sendEncoded(direct, type, *encoded);
+            return;
+        }
         auto next = this->mCore.topology.nextHop(this->mCore.config.nodeId, target);
         auto conn = next.has_value() ? this->connectionFor(*next) : std::shared_ptr<Connection>();
         if (!conn && next == this->mCore.topology.parentOf(this->mCore.config.nodeId)) {
@@ -724,6 +733,7 @@ namespace LOICollection::data::sync::service_detail {
     void SyncLink::handleFrame(std::shared_ptr<Connection> conn, FrameData frame) {
         FrameData opened;
         if (!conn->openFrom(frame.payload, opened)) {
+            this->mCore.runtime.recordVerifyFailure();
             this->mCore.runtime.logWarn(
                 "DatabaseSync rejected frame from node " + std::to_string(conn->nodeId)
             );
