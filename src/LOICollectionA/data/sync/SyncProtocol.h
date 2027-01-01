@@ -63,6 +63,7 @@ namespace LOICollection::data::sync {
         OriginId origin = 0;
         Seq minSeq = 0;
         Seq maxSeq = 0;
+        Seq floorSeq = 0;
         bool hasData = false;
     };
 

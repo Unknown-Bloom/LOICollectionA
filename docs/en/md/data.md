@@ -305,7 +305,8 @@ When you upgrade the plugin version, newly added configuration items are automat
             },
             "Journal": { // Change journal configuration
                 "RetentionHours": 72, // Journal retention (in hours)
-                "MaxEntries": 200000 // Maximum journal entries per dataset
+                "MaxEntries": 200000, // Maximum journal entries per dataset
+                "OfflineGraceMinutes": 30 // Grace period in minutes before offline nodes stop blocking trimming (0 means offline nodes always block trimming)
             },
             "Transport": { // Transport configuration
                 "FlushIntervalMs": 50, // Send queue flush interval (in milliseconds)

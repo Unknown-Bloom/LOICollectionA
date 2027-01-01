@@ -325,6 +325,7 @@ namespace Config {
     struct C_DatabaseSyncJournal {
         int RetentionHours = 72;
         int MaxEntries = 200000;
+        int OfflineGraceMinutes = 30;
     };
 
     struct C_DatabaseSyncTransport {

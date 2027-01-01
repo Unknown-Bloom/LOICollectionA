@@ -103,10 +103,18 @@ namespace LOICollection::data::sync {
         [[nodiscard]] bool timeFold() const noexcept;
     };
 
+    struct CompactionFloor {
+        OriginId origin = 0;
+        Seq seq = 0;
+        Hlc hlc{};
+    };
+
     struct JournalExtent {
         OriginId origin = 0;
         Seq minSeq = 0;
         Seq maxSeq = 0;
+        Seq floorSeq = 0;
+        Hlc floorHlc{};
     };
 
     inline constexpr std::string_view kTimeFoldPrefix = "@timefold:";

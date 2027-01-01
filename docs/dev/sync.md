@@ -98,9 +98,11 @@
 - 节点落后太多、所需区间已被裁剪时，按缺口 `origin` 找到对应节点的直连连接，仅向该节点发送 `SnapshotRequest`（`origin` 指明请求的 origin），该节点以 `SnapshotBegin → SnapshotChunk → SnapshotEnd` 分块发送**仅属于自己 `origin`** 的当前单元格；快照行同样按单元格 LWW 合并，应用幂等。离线 origin 的缺口等其上线后再补齐。
 - **快照会话状态机与来源归属**：接收方仅在已主动向缺口 `origin` 节点发出 `SnapshotRequest`（`origin` 必须等于对端身份）后接受 `SnapshotBegin`，并用随机令牌绑定本次会话；后续 `SnapshotChunk` 与 `SnapshotEnd` 必须携带同一令牌、同一 `origin` 且处于接收态，未请求、令牌/来源不符或重复结束的快照帧一律拒收并限频告警。快照块内 `ChangeSet.origin`、行级 `origin`、每个单元格的 `CellVersion.node` 都必须等于提供快照的对端节点 `conn->nodeId`；Upsert 行的 `versions` 数量必须与 `cells` 一致，删除行不得携带单元格或版本，HLC 不得超前于本地窗口；`SnapshotEnd` 的 `applied` 仅接受 `origin` 等于对端身份的项，且每一项都必须附带对应 `origin` 的签名 `ChangeSet`（同数据集、`origin`、`seq`）作为水位证明，才会在会话结束时原子写入水位；无法出示证明的水位项被忽略并限频告警。会话 30 秒无进展自动失效，允许重新请求。
 - **快照块签名与自身 origin 限定**：每个 `SnapshotChunk` 的 `ChangeSet` 由快照提供方按其节点身份私钥签名（域分离载荷含数据集名、`origin`、HLC 与全部行），接收方用 `conn->nodeId` 的钉住公钥逐块验签；未签名、签名不符或公钥未钉住的块整块拒收并限频告警。每个节点只为其自身 `origin` 导出快照（`SnapshotRequest.origin` 不等于自身身份直接拒绝），因此哪怕恶意节点用自己的合法私钥签发快照块，接收方也会因单元格/行的 `origin`、`CellVersion.node` 不属于提供方而整块拒收，无法在快照中伪造其他 `origin` 的单元格或行内容。
-- **快照水位证明**：`SnapshotEnd.changeSets` 携带每个 `applied` 项对应的最新签名 `ChangeSet`（由该 `origin` 私钥签发），接收方用该 `origin` 的钉住公钥验签并核对 `origin`/`seq`，通过后把该 `ChangeSet` 记入本地日志再推进水位；`applied` 中 `origin` 不等于对端身份的项直接忽略。提供方无法伪造其他 `origin` 的签名，也无法凭空抬高序号，因此单个恶意节点不能借 `SnapshotEnd` 永久压制其他来源的增量与水位；提供方自身日志被裁剪时，以自己的身份为最新水位补签一条空行 `ChangeSet`。
-- 主服周期性计算日志裁剪水位：对每个 `origin` 取本地与所有已知节点已应用序号的最小值，裁剪该水位以下但至少保留最新一条日志（作为快照水位证明与增量衔接锚点），并受 `Journal.RetentionHours` / `Journal.MaxEntries` 约束。
-- 裁剪只发生在主服且要求所有节点均已上报已应用向量；未知节点不会导致日志被误删。
+- **快照水位证明**：`SnapshotEnd.changeSets` 携带提供方自身 `origin` 的水位证明（由该 `origin` 私钥签发的签名 `ChangeSet`），接收方用该 `origin` 的钉住公钥验签，且允许证明 `seq` 小于等于 `applied` 声称的水位（只有 floor 没有实体日志条目时 `seq` 取 floor 值、`rows` 为空），通过后把该 `ChangeSet` 记入本地日志并仅把水位推进到被签名证明覆盖的 `seq`；`applied` 中 `origin` 不等于对端身份的项直接忽略。提供方不再读取日志条目或伪造 checkpoint，水位证明只来源于 `_sync_compaction` 中本节点 `origin` 的 floor 与本地已应用序号的较大值；未落盘 floor 时不会凭空签发证明。提供方无法伪造其他 `origin` 的签名，因此单个恶意节点不能借 `SnapshotEnd` 永久压制其他来源的增量与水位。
+- **压缩水位（floor）**：每个数据集在 `_sync_compaction(origin, seq, wall, logic)`（JSON 数据集为 `js_state` 中 `floor:<origin>` 元数据键）持久化每个 `origin` 的水位，语义为该 `origin` 所有 `seq <= floor.seq` 的日志条目已被删除，其影响由当前业务表状态与保留的版本/墓碑代表。floor 只在裁剪时写入，且与删除日志处于同一事务；floor 的 `(wall, logic)` 取自被删日志中序号最大的条目。
+- **日志裁剪**：主服周期性执行裁剪，对每个 `origin` 计算安全水位 `safe` 为本地与所有参与节点已应用序号的最小值。只有在线节点或离线但仍处于 `Journal.OfflineGraceMinutes` 宽限期内的节点参与 `safe` 计算（在线或宽限期内但尚未上报的节点按 0 处理）；超过宽限期的离线节点不阻塞裁剪并记录落后状态，`OfflineGraceMinutes = 0` 表示离线节点永久阻塞裁剪。裁剪目标取以下两者的较大值：`wall` 早于 `now - Journal.RetentionHours` 的条目中可裁部分（不超过 `safe`）；或某 `origin` 日志条数超过 `Journal.MaxEntries` 时强制保留最新 `MaxEntries` 条（不受离线节点约束，溢出部分由快照兜底）。裁剪只删除 `seq <= target` 的日志并推进 floor，不再保留最新一条日志作为锚点。
+- **版本表 GC 与守卫**：`retentionHlc = min(所有已出现 origin 的 floor (wall, logic))`；只要存在任何已知 `origin` 没有 floor，本轮就不做 GC（保守）。保留当前存活行每个列的版本行，以及仍参与 LWW 判定的墓碑；可回收的是 `(tbl,key)` 在当前业务表中已不存在（或该列已不在表结构）且其 `(wall,logic) <= retentionHlc` 的 `_sync_cells` 行。应用远端写入时若本地查不到该 cell 的版本记录且 incoming `(wall,logic) < retentionHlc`，视为已压缩墓碑上的过期写入丢弃并计入 `staleRejected`。
+- **已裁剪区间的增量处理**：`Vectors` 携带每个 `origin` 的 `floorSeq`；`pushDelta` 或 `checkSnapshotNeed` 发现对端已应用序号低于 floor 时直接触发针对该 `origin` 的快照请求；`handleRequestRange` 对 `from <= floor.seq` 的请求返回缺口错误并重发 `Vectors`，让对端转为快照，不再静默返回空。
 
 ### 3.5 聚合表（TimeFold）
 
@@ -171,7 +173,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
         "ElectionTimeoutMaxMs": 2400,
         "LeaseTtlMs": 3000
     },
-    "Journal": { "RetentionHours": 72, "MaxEntries": 200000 },
+    "Journal": { "RetentionHours": 72, "MaxEntries": 200000, "OfflineGraceMinutes": 30 },
     "Transport": { "FlushIntervalMs": 50, "BatchBytes": 262144, "MaxFrameBytes": 8388608 }
 }
 ```
@@ -194,7 +196,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | `Election.HeartbeatMs` | `500` | 主服心跳间隔（毫秒） |
 | `Election.ElectionTimeoutMinMs` / `MaxMs` | `1200` / `2400` | 选举超时下限与上限（毫秒） |
 | `Election.LeaseTtlMs` | `3000` | 主服租约与树广播周期（毫秒） |
-| `Journal.RetentionHours` / `MaxEntries` | `72` / `200000` | 变更日志保留小时数与最大条数 |
+| `Journal.RetentionHours` / `MaxEntries` / `OfflineGraceMinutes` | `72` / `200000` / `30` | 变更日志保留小时数、单数据集最大条数（超出时强制裁剪保留最新条数），以及离线节点不阻塞裁剪的宽限分钟数（0 表示离线节点始终阻塞裁剪） |
 | `Transport.FlushIntervalMs` | `50` | 发送队列刷出间隔（毫秒） |
 | `Transport.BatchBytes` | `262144` | 单个变更批次的字节预算 |
 | `Transport.MaxFrameBytes` | `8388608` | 单个加密帧的最大字节数，超过即拒收 |
@@ -292,7 +294,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 
 ## 8. 运维与排查
 
-每个启用同步的数据集内会创建五张同步系统表（无需手动维护）：
+每个启用同步的数据集内会创建六张同步系统表（无需手动维护）：
 
 | 表 | 内容 |
 | --- | --- |
@@ -301,8 +303,9 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | `_sync_applied` | 各来源已应用的最大连续序号 |
 | `_sync_schema` | 各表结构指纹与列描述 |
 | `_sync_state` | 库级同步状态（HLC、基线标记等） |
+| `_sync_compaction` | 各来源的压缩水位 floor（`tbl, origin, seq, wall, logic`），`seq <= floor.seq` 的日志已裁剪 |
 
-JSON 数据集不使用上述业务库内系统表，统一存放在 `data/sync/json_sync.db`：`js_cells`（槽位 LWW 版本与墓碑）、`js_journal`（逻辑变更日志）、`js_applied`（各来源水位）、`js_state`（HLC 与基线标记）。
+JSON 数据集不使用上述业务库内系统表，统一存放在 `data/sync/json_sync.db`：`js_cells`（槽位 LWW 版本与墓碑）、`js_journal`（逻辑变更日志）、`js_applied`（各来源水位）、`js_state`（HLC、基线标记与 `floor:<origin>` 压缩水位）。
 
 关键日志：
 

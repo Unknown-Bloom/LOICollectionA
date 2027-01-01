@@ -97,6 +97,32 @@ namespace LOICollection::data::sync::journal {
             hlc.logic = logic;
             return hlc;
         }
+
+        ll::Expected<std::optional<CompactionFloor>> floorOnConn(SQLiteConnection& conn, OriginId origin) {
+            auto stmt = conn.statements().ensure(
+                "syncCompactionFloorGetConn",
+                "SELECT seq,wall,logic FROM _sync_compaction WHERE origin=?"
+            );
+            if (!stmt)
+                return ll::makeStringError("prepare statement 'syncCompactionFloorGetConn' failed");
+
+            stmt->reset();
+            stmt->bind(1, static_cast<std::int64_t>(origin));
+            std::optional<CompactionFloor> out;
+            int rc = stmt->tryExecuteStep();
+            if (rc == SQLITE_ROW) {
+                CompactionFloor floor;
+                floor.origin = origin;
+                floor.seq = static_cast<Seq>(stmt->getColumn(0).getInt64());
+                floor.hlc.wall = stmt->getColumn(1).getInt64();
+                floor.hlc.logic = static_cast<std::uint32_t>(stmt->getColumn(2).getInt64());
+                out = floor;
+            }
+            stmt->reset();
+            if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+                return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+            return out;
+        }
     }
 
     using namespace detail;
@@ -115,7 +141,10 @@ namespace LOICollection::data::sync::journal {
             "origin INTEGER PRIMARY KEY, seq INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS _sync_schema("
             "tbl TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, descriptor BLOB NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS _sync_state(key TEXT PRIMARY KEY, value TEXT)"
+            "CREATE TABLE IF NOT EXISTS _sync_state(key TEXT PRIMARY KEY, value TEXT)",
+            "CREATE TABLE IF NOT EXISTS _sync_compaction("
+            "tbl TEXT NOT NULL, origin INTEGER NOT NULL, seq INTEGER NOT NULL,"
+            "wall INTEGER NOT NULL, logic INTEGER NOT NULL, PRIMARY KEY(origin))"
         };
 
         for (auto sql : kDdl) {
@@ -422,17 +451,189 @@ namespace LOICollection::data::sync::journal {
         if (!result.has_value())
             return ll::forwardError(result.error());
 
+        auto floors = readCompactionFloors(store);
+        if (!floors.has_value())
+            return ll::forwardError(floors.error());
+        for (auto const& floor : floors.value()) {
+            bool matched = false;
+            for (auto& extent : out) {
+                if (extent.origin != floor.origin)
+                    continue;
+                extent.floorSeq = floor.seq;
+                extent.floorHlc = floor.hlc;
+                matched = true;
+                break;
+            }
+            if (!matched) {
+                JournalExtent extent;
+                extent.origin = floor.origin;
+                extent.floorSeq = floor.seq;
+                extent.floorHlc = floor.hlc;
+                out.push_back(extent);
+            }
+        }
+
         return out;
     }
 
-    ll::Expected<void> trimJournal(SQLiteConnection& conn, OriginId origin, Seq upTo) {
-        return execPrepared(
+    ll::Expected<Seq> journalCountCutoff(
+        BlockStore& store, OriginId origin, std::size_t keep
+    ) {
+        BlockProp params[] = {
+            { 0, PayloadType::Int, static_cast<std::int64_t>(origin), 0.0, {} },
+            { 0, PayloadType::Int, static_cast<std::int64_t>(keep), 0.0, {} }
+        };
+        Seq out = 0;
+        auto result = store.withQuery(
+            "syncJournalCountCutoff",
+            "SELECT seq FROM _sync_journal WHERE origin=? ORDER BY seq DESC LIMIT 1 OFFSET ?",
+            params,
+            [&](SQLite::Statement& statement) {
+                out = static_cast<Seq>(statement.getColumn(0).getInt64());
+            }
+        );
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+        return out;
+    }
+
+    ll::Expected<Seq> journalWallCutoff(
+        BlockStore& store, OriginId origin, std::int64_t wallCutoff
+    ) {
+        BlockProp params[] = {
+            { 0, PayloadType::Int, static_cast<std::int64_t>(origin), 0.0, {} },
+            { 0, PayloadType::Int, wallCutoff, 0.0, {} }
+        };
+        Seq out = 0;
+        auto result = store.withQuery(
+            "syncJournalWallCutoff",
+            "SELECT COALESCE(MAX(seq),0) FROM _sync_journal WHERE origin=? AND hlc_wall<?",
+            params,
+            [&](SQLite::Statement& statement) {
+                out = static_cast<Seq>(statement.getColumn(0).getInt64());
+            }
+        );
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+        return out;
+    }
+
+    ll::Expected<std::optional<CompactionFloor>> trimJournal(
+        SQLiteConnection& conn, OriginId origin, Seq upTo
+    ) {
+        auto existing = floorOnConn(conn, origin);
+        if (!existing.has_value())
+            return ll::forwardError(existing.error());
+        if (existing->has_value() && (*existing)->seq >= upTo)
+            return std::optional<CompactionFloor>{};
+
+        auto stmt = conn.statements().ensure(
+            "syncJournalLastBefore",
+            "SELECT seq,hlc_wall,hlc_logic FROM _sync_journal"
+            " WHERE origin=? AND seq<=? ORDER BY seq DESC LIMIT 1"
+        );
+        if (!stmt)
+            return ll::makeStringError("prepare statement 'syncJournalLastBefore' failed");
+
+        stmt->reset();
+        stmt->bind(1, static_cast<std::int64_t>(origin));
+        stmt->bind(2, static_cast<std::int64_t>(upTo));
+        Seq floorSeq = 0;
+        Hlc floorHlc{};
+        int rc = stmt->tryExecuteStep();
+        if (rc == SQLITE_ROW) {
+            floorSeq = static_cast<Seq>(stmt->getColumn(0).getInt64());
+            floorHlc.wall = stmt->getColumn(1).getInt64();
+            floorHlc.logic = static_cast<std::uint32_t>(stmt->getColumn(2).getInt64());
+        }
+        stmt->reset();
+        if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+            return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+        if (rc != SQLITE_ROW)
+            return std::optional<CompactionFloor>{};
+        if (existing->has_value() && (*existing)->seq >= floorSeq)
+            return std::optional<CompactionFloor>{};
+
+        auto removed = execPrepared(
             conn,
             "syncJournalTrim",
-            "DELETE FROM _sync_journal WHERE origin=? AND seq<?",
+            "DELETE FROM _sync_journal WHERE origin=? AND seq<=?",
             {
                 intParam(static_cast<std::int64_t>(origin)),
-                intParam(static_cast<std::int64_t>(upTo))
+                intParam(static_cast<std::int64_t>(floorSeq))
+            }
+        );
+        if (!removed.has_value())
+            return ll::forwardError(removed.error());
+
+        auto written = writeCompactionFloor(conn, origin, floorSeq, floorHlc);
+        if (!written.has_value())
+            return ll::forwardError(written.error());
+
+        CompactionFloor floor;
+        floor.origin = origin;
+        floor.seq = floorSeq;
+        floor.hlc = floorHlc;
+        return std::optional<CompactionFloor>{floor};
+    }
+
+    ll::Expected<std::vector<CompactionFloor>> readCompactionFloors(BlockStore& store) {
+        std::vector<CompactionFloor> out;
+        auto result = store.withQuery(
+            "syncCompactionFloorList",
+            "SELECT origin,seq,wall,logic FROM _sync_compaction",
+            std::span<const BlockProp>(),
+            [&](SQLite::Statement& statement) {
+                CompactionFloor floor;
+                floor.origin = static_cast<OriginId>(statement.getColumn(0).getInt64());
+                floor.seq = static_cast<Seq>(statement.getColumn(1).getInt64());
+                floor.hlc.wall = statement.getColumn(2).getInt64();
+                floor.hlc.logic = static_cast<std::uint32_t>(statement.getColumn(3).getInt64());
+                out.push_back(floor);
+            }
+        );
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+        return out;
+    }
+
+    ll::Expected<std::optional<CompactionFloor>> readCompactionFloor(
+        BlockStore& store, OriginId origin
+    ) {
+        BlockProp param{ 0, PayloadType::Int, static_cast<std::int64_t>(origin), 0.0, {} };
+        std::optional<CompactionFloor> out;
+        auto result = store.withQuery(
+            "syncCompactionFloorGet",
+            "SELECT seq,wall,logic FROM _sync_compaction WHERE origin=?",
+            std::span<const BlockProp>(&param, 1),
+            [&](SQLite::Statement& statement) {
+                CompactionFloor floor;
+                floor.origin = origin;
+                floor.seq = static_cast<Seq>(statement.getColumn(0).getInt64());
+                floor.hlc.wall = statement.getColumn(1).getInt64();
+                floor.hlc.logic = static_cast<std::uint32_t>(statement.getColumn(2).getInt64());
+                out = floor;
+            }
+        );
+        if (!result.has_value())
+            return ll::forwardError(result.error());
+        return out;
+    }
+
+    ll::Expected<void> writeCompactionFloor(
+        SQLiteConnection& conn, OriginId origin, Seq seq, Hlc hlc
+    ) {
+        return execPrepared(
+            conn,
+            "syncCompactionFloorUpsert",
+            "INSERT INTO _sync_compaction(tbl,origin,seq,wall,logic) VALUES('',?,?,?,?)"
+            " ON CONFLICT(origin) DO UPDATE SET seq=excluded.seq,wall=excluded.wall,logic=excluded.logic"
+            " WHERE excluded.seq > _sync_compaction.seq",
+            {
+                intParam(static_cast<std::int64_t>(origin)),
+                intParam(static_cast<std::int64_t>(seq)),
+                intParam(hlc.wall),
+                intParam(static_cast<std::int64_t>(hlc.logic))
             }
         );
     }

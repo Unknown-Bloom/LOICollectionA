@@ -61,7 +61,13 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_NDAPI ll::Expected<std::vector<JournalExtent>> journalExtents(
             DatasetState& dataset
         ) override;
-        LOICOLLECTION_A_NDAPI ll::Expected<void> trimJournal(
+        LOICOLLECTION_A_NDAPI ll::Expected<Seq> journalCountCutoff(
+            DatasetState& dataset, OriginId origin, std::size_t keep
+        ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<Seq> journalWallCutoff(
+            DatasetState& dataset, OriginId origin, std::int64_t wallCutoff
+        ) override;
+        LOICOLLECTION_A_NDAPI ll::Expected<std::optional<CompactionFloor>> trimJournal(
             DatasetState& dataset, OriginId origin, Seq upTo
         ) override;
         LOICOLLECTION_A_NDAPI ll::Expected<void> applyBatch(

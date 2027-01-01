@@ -345,6 +345,7 @@ namespace LOICollection::data::sync {
             writer.u64(extent.origin);
             writer.u64(extent.minSeq);
             writer.u64(extent.maxSeq);
+            writer.u64(extent.floorSeq);
             writer.u8(extent.hasData ? 1 : 0);
         }
 
@@ -414,7 +415,8 @@ namespace LOICollection::data::sync {
             VectorExtent extent;
             std::uint8_t hasData = 0;
             if (!reader.u64(extent.origin) || !reader.u64(extent.minSeq)
-                || !reader.u64(extent.maxSeq) || !reader.u8(hasData))
+                || !reader.u64(extent.maxSeq) || !reader.u64(extent.floorSeq)
+                || !reader.u8(hasData))
                 return ll::makeStringError("truncated extents vector");
             extent.hasData = hasData != 0;
             message.extents.push_back(extent);

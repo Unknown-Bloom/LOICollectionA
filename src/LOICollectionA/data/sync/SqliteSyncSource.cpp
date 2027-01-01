@@ -137,6 +137,57 @@ namespace LOICollection::data::sync::source {
             return {};
         }
 
+        std::optional<Hlc> retentionHlcOf(DatasetState& dataset) {
+            if (dataset.store == nullptr)
+                return std::nullopt;
+            auto applied = journal::listApplied(*dataset.store);
+            if (!applied.has_value())
+                return std::nullopt;
+            auto extents = journal::journalExtents(*dataset.store);
+            if (!extents.has_value())
+                return std::nullopt;
+            auto floors = journal::readCompactionFloors(*dataset.store);
+            if (!floors.has_value())
+                return std::nullopt;
+
+            std::vector<OriginId> origins;
+            auto collect = [&](OriginId origin) {
+                if (origin == 0)
+                    return;
+                if (std::find(origins.begin(), origins.end(), origin) == origins.end())
+                    origins.push_back(origin);
+            };
+            for (auto const& [origin, seq] : applied.value()) {
+                (void)seq;
+                collect(origin);
+            }
+            for (auto const& extent : extents.value())
+                collect(extent.origin);
+            for (auto const& floor : floors.value())
+                collect(floor.origin);
+            if (origins.empty())
+                return std::nullopt;
+
+            std::optional<Hlc> retention;
+            for (OriginId origin : origins) {
+                bool found = false;
+                for (auto const& floor : floors.value()) {
+                    if (floor.origin != origin)
+                        continue;
+                    found = true;
+                    if (!retention.has_value()
+                        || Hlc{ floor.hlc.wall, floor.hlc.logic }
+                            < Hlc{ retention->wall, retention->logic }) {
+                        retention = Hlc{ floor.hlc.wall, floor.hlc.logic };
+                    }
+                    break;
+                }
+                if (!found)
+                    return std::nullopt;
+            }
+            return retention;
+        }
+
         ll::Expected<bool> hasNewerCell(
             SQLiteConnection& conn, std::string_view table, std::string_view key, CellVersion incoming
         ) {
@@ -389,9 +440,126 @@ namespace LOICollection::data::sync::source {
             return {};
         }
 
+        ll::Expected<std::size_t> gcCells(DatasetState& dataset) {
+            if (dataset.store == nullptr)
+                return std::size_t{ 0 };
+            auto retention = retentionHlcOf(dataset);
+            if (!retention.has_value())
+                return std::size_t{ 0 };
+
+            struct StoredCell {
+                std::string table;
+                std::string key;
+                std::int32_t col = 0;
+                Hlc hlc{};
+            };
+            std::vector<StoredCell> cells;
+            auto queried = dataset.store->withQuery(
+                "syncCellGcScan",
+                "SELECT tbl,key,col,wall,logic FROM _sync_cells",
+                std::span<const BlockProp>(),
+                [&](SQLite::Statement& statement) {
+                    StoredCell cell;
+                    cell.table = statement.getColumn(0).getString();
+                    cell.key = statement.getColumn(1).getString();
+                    cell.col = static_cast<std::int32_t>(statement.getColumn(2).getInt64());
+                    cell.hlc.wall = statement.getColumn(3).getInt64();
+                    cell.hlc.logic = static_cast<std::uint32_t>(statement.getColumn(4).getInt64());
+                    cells.push_back(std::move(cell));
+                }
+            );
+            if (!queried.has_value())
+                return ll::forwardError(queried.error());
+
+            std::vector<StoredCell> doomed;
+            std::unordered_map<std::string, std::optional<TableEntry>> tableCache;
+            for (auto const& cell : cells) {
+                if (Hlc{ retention->wall, retention->logic }
+                    < Hlc{ cell.hlc.wall, cell.hlc.logic }) {
+                    continue;
+                }
+
+                auto& cached = tableCache[cell.table];
+                if (!cached.has_value()) {
+                    auto entry = ensureTable(dataset, cell.table);
+                    if (entry.has_value())
+                        cached = *entry;
+                    else
+                        cached = TableEntry{};
+                }
+                auto const& entry = *cached;
+                bool knownTable = !entry.schema.name.empty();
+                bool columnValid = true;
+                bool rowExists = false;
+                if (knownTable) {
+                    if (cell.col >= 0) {
+                        auto slot = static_cast<std::size_t>(cell.col);
+                        columnValid = slot < entry.schema.columns.size();
+                    }
+                    if (entry.timeFold) {
+                        auto root = dataset.store->idOf(0, timeFoldRootName(cell.table));
+                        if (root.has_value() && root->has_value()) {
+                            auto id = dataset.store->idOf(**root, cell.key);
+                            if (id.has_value() && id->has_value()) {
+                                auto state = dataset.store->stateOf(**id);
+                                if (state.has_value() && *state != BlockLifecycle::Deleted)
+                                    rowExists = true;
+                            }
+                        }
+                    } else if (entry.core.has_value()) {
+                        auto core = *entry.core;
+                        std::string physical = resolvePhysicalKey(entry.schema, cell.key);
+                        auto id = dataset.store->idOf(core.root(), physical);
+                        if (id.has_value() && id->has_value()) {
+                            auto state = dataset.store->stateOf(**id);
+                            if (state.has_value() && *state != BlockLifecycle::Deleted)
+                                rowExists = true;
+                        }
+                    }
+                } else {
+                    columnValid = false;
+                }
+
+                bool reclaimable = rowExists ? !columnValid : true;
+                if (reclaimable)
+                    doomed.push_back(cell);
+            }
+            if (doomed.empty())
+                return std::size_t{ 0 };
+
+            auto batch = WriteBatch::begin(*dataset.store);
+            if (!batch.has_value())
+                return ll::forwardError(batch.error());
+            auto& conn = (*batch)->connection();
+            auto stmt = conn.statements().ensure(
+                "syncCellDelete",
+                "DELETE FROM _sync_cells WHERE tbl=? AND key=? AND col=?"
+            );
+            if (!stmt) {
+                (void)(*batch)->rollback();
+                return ll::makeStringError("prepare statement 'syncCellDelete' failed");
+            }
+            for (auto const& cell : doomed) {
+                stmt->reset();
+                stmt->bind(1, cell.table);
+                stmt->bind(2, cell.key);
+                stmt->bind(3, static_cast<std::int64_t>(cell.col));
+                int rc = stmt->tryExecuteStep();
+                stmt->reset();
+                if (rc != SQLITE_DONE) {
+                    (void)(*batch)->rollback();
+                    return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+                }
+            }
+            auto committed = (*batch)->commit();
+            if (!committed.has_value())
+                return ll::forwardError(committed.error());
+            return doomed.size();
+        }
+
         ll::Expected<bool> applyNormalRow(
-            WriteBatch& batch, SQLiteConnection& conn, TableEntry const& entry,
-            RowChange const& row, CellVersion incoming
+            WriteBatch& batch, SQLiteConnection& conn, DatasetState& dataset, TableEntry const& entry,
+            RowChange const& row, CellVersion incoming, std::optional<Hlc> const& retention
         ) {
             auto const& schema = entry.schema;
             auto core = *entry.core;
@@ -406,6 +574,11 @@ namespace LOICollection::data::sync::source {
             if (row.kind == ChangeKind::Delete || row.kind == ChangeKind::Clear) {
                 if (!wins(incomingVersion, tombstone))
                     return false;
+                if (!tombstone.has_value() && retention.has_value()
+                    && Hlc{ incomingVersion.wall, incomingVersion.logic } < *retention) {
+                    dataset.staleRejected.fetch_add(1);
+                    return false;
+                }
 
                 auto written = journal::writeCellVersion(conn, row.table, row.key, -1, incomingVersion);
                 if (!written.has_value())
@@ -448,8 +621,13 @@ namespace LOICollection::data::sync::source {
                     continue;
 
                 auto existing = findVersion(*versions, static_cast<std::int32_t>(slot));
-                if (!wins(cellVersion, existing))
+                if (existing.has_value() && !wins(cellVersion, existing))
                     continue;
+                if (!existing.has_value() && retention.has_value()
+                    && Hlc{ cellVersion.wall, cellVersion.logic } < *retention) {
+                    dataset.staleRejected.fetch_add(1);
+                    continue;
+                }
 
                 winning.emplace_back(slot, normalizeCell(raw, schema.columns[slot].affinity), cellVersion);
             }
@@ -479,10 +657,11 @@ namespace LOICollection::data::sync::source {
         }
 
         ll::Expected<bool> applyTimeFoldRow(
-            WriteBatch& batch, SQLiteConnection& conn, BlockStore& store, TableEntry const& entry,
-            RowChange const& row, CellVersion incoming
+            WriteBatch& batch, SQLiteConnection& conn, DatasetState& dataset, TableEntry const& entry,
+            RowChange const& row, CellVersion incoming, std::optional<Hlc> const& retention
         ) {
             auto const& schema = entry.schema;
+            auto& store = *dataset.store;
             auto foldName = timeFoldRootName(row.table);
             auto root = ensureFoldRoot(store, foldName);
             if (!root.has_value())
@@ -500,6 +679,11 @@ namespace LOICollection::data::sync::source {
             if (row.kind == ChangeKind::Delete || row.kind == ChangeKind::Clear) {
                 if (!wins(incoming, tombstone))
                     return false;
+                if (!tombstone.has_value() && retention.has_value()
+                    && Hlc{ incoming.wall, incoming.logic } < *retention) {
+                    dataset.staleRejected.fetch_add(1);
+                    return false;
+                }
 
                 auto written = journal::writeCellVersion(conn, row.table, row.key, -1, incoming);
                 if (!written.has_value())
@@ -538,8 +722,13 @@ namespace LOICollection::data::sync::source {
                     continue;
 
                 auto existing = findVersion(*versions, static_cast<std::int32_t>(slot));
-                if (!wins(incoming, existing))
+                if (existing.has_value() && !wins(incoming, existing))
                     continue;
+                if (!existing.has_value() && retention.has_value()
+                    && Hlc{ incoming.wall, incoming.logic } < *retention) {
+                    dataset.staleRejected.fetch_add(1);
+                    continue;
+                }
 
                 winning.emplace_back(slot, normalizeCell(raw, schema.columns[slot].affinity));
             }
@@ -663,7 +852,23 @@ namespace LOICollection::data::sync {
         return journal::journalExtents(*dataset.store);
     }
 
-    ll::Expected<void> SqliteSyncSource::trimJournal(
+    ll::Expected<Seq> SqliteSyncSource::journalCountCutoff(
+        DatasetState& dataset, OriginId origin, std::size_t keep
+    ) {
+        if (dataset.store == nullptr)
+            return ll::makeStringError("sync dataset store is missing");
+        return journal::journalCountCutoff(*dataset.store, origin, keep);
+    }
+
+    ll::Expected<Seq> SqliteSyncSource::journalWallCutoff(
+        DatasetState& dataset, OriginId origin, std::int64_t wallCutoff
+    ) {
+        if (dataset.store == nullptr)
+            return ll::makeStringError("sync dataset store is missing");
+        return journal::journalWallCutoff(*dataset.store, origin, wallCutoff);
+    }
+
+    ll::Expected<std::optional<CompactionFloor>> SqliteSyncSource::trimJournal(
         DatasetState& dataset, OriginId origin, Seq upTo
     ) {
         if (dataset.store == nullptr)
@@ -679,7 +884,14 @@ namespace LOICollection::data::sync {
         auto committed = (*batch)->commit();
         if (!committed.has_value())
             return ll::forwardError(committed.error());
-        return {};
+        if (trimmed->has_value()) {
+            auto gc = source::detail::gcCells(dataset);
+            if (!gc.has_value())
+                SyncRuntime::getInstance().logWarn(
+                    "DatabaseSync cell gc failed: " + gc.error().message()
+                );
+        }
+        return trimmed;
     }
 
     ll::Expected<void> SqliteSyncSource::applyBatch(
@@ -787,6 +999,7 @@ namespace LOICollection::data::sync {
                 tableIndex.emplace(name, &entry);
 
             ApplyGuard guard;
+            auto retention = detail::retentionHlcOf(dataset);
             auto batch = WriteBatch::begin(*dataset.store);
             if (!batch.has_value())
                 return ll::forwardError(batch.error());
@@ -818,8 +1031,8 @@ namespace LOICollection::data::sync {
                     incoming.node = row.origin;
 
                 ll::Expected<bool> applied = entry->timeFold
-                    ? applyTimeFoldRow(**batch, conn, *dataset.store, *entry, row, incoming)
-                    : applyNormalRow(**batch, conn, *entry, row, incoming);
+                    ? applyTimeFoldRow(**batch, conn, dataset, *entry, row, incoming, retention)
+                    : applyNormalRow(**batch, conn, dataset, *entry, row, incoming, retention);
                 if (!applied.has_value())
                     return ll::forwardError(applied.error());
                 if (applied.value())

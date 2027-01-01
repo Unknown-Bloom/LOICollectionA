@@ -305,7 +305,8 @@
             },
             "Journal": { // 变更日志配置
                 "RetentionHours": 72, // 日志保留时长（单位为小时）
-                "MaxEntries": 200000 // 单个数据集最大日志条数
+                "MaxEntries": 200000, // 单个数据集最大日志条数
+                "OfflineGraceMinutes": 30 // 离线节点不阻塞裁剪的宽限时长（单位为分钟，0 表示离线节点始终阻塞裁剪）
             },
             "Transport": { // 传输配置
                 "FlushIntervalMs": 50, // 发送队列刷出间隔（单位为毫秒）

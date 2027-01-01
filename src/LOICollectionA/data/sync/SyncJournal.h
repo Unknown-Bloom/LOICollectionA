@@ -64,8 +64,22 @@ namespace LOICollection::data::sync::journal {
         BlockStore& store, OriginId origin, Seq fromSeq, Seq toSeq, std::size_t limit
     );
     LOICOLLECTION_A_NDAPI ll::Expected<std::vector<JournalExtent>> journalExtents(BlockStore& store);
-    LOICOLLECTION_A_NDAPI ll::Expected<void> trimJournal(
+    LOICOLLECTION_A_NDAPI ll::Expected<Seq> journalCountCutoff(
+        BlockStore& store, OriginId origin, std::size_t keep
+    );
+    LOICOLLECTION_A_NDAPI ll::Expected<Seq> journalWallCutoff(
+        BlockStore& store, OriginId origin, std::int64_t wallCutoff
+    );
+    LOICOLLECTION_A_NDAPI ll::Expected<std::optional<CompactionFloor>> trimJournal(
         SQLiteConnection& conn, OriginId origin, Seq upTo
+    );
+
+    LOICOLLECTION_A_NDAPI ll::Expected<std::vector<CompactionFloor>> readCompactionFloors(BlockStore& store);
+    LOICOLLECTION_A_NDAPI ll::Expected<std::optional<CompactionFloor>> readCompactionFloor(
+        BlockStore& store, OriginId origin
+    );
+    LOICOLLECTION_A_NDAPI ll::Expected<void> writeCompactionFloor(
+        SQLiteConnection& conn, OriginId origin, Seq seq, Hlc hlc
     );
 
     LOICOLLECTION_A_NDAPI ll::Expected<void> writeSchema(BlockStore& store, TableSchema const& schema);

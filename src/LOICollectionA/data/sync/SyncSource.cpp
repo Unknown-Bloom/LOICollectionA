@@ -48,7 +48,17 @@ namespace LOICollection::data::sync {
         return source_detail_ns::unsupported();
     }
 
-    ll::Expected<void> ISyncSource::trimJournal(DatasetState&, OriginId, Seq) {
+    ll::Expected<Seq> ISyncSource::journalCountCutoff(DatasetState&, OriginId, std::size_t) {
+        return source_detail_ns::unsupported();
+    }
+
+    ll::Expected<Seq> ISyncSource::journalWallCutoff(DatasetState&, OriginId, std::int64_t) {
+        return source_detail_ns::unsupported();
+    }
+
+    ll::Expected<std::optional<CompactionFloor>> ISyncSource::trimJournal(
+        DatasetState&, OriginId, Seq
+    ) {
         return source_detail_ns::unsupported();
     }
 

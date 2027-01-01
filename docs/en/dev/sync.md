@@ -99,9 +99,11 @@ Capture happens when the outermost `WriteBatch` commits, inside the same SQLite 
 - When a node is too far behind and the needed range has already been trimmed, it locates the direct connection for the missing `origin` and sends `SnapshotRequest` only to that node (`origin` names the requested origin). That node streams the current cells **belonging to its own `origin` only** in chunks as `SnapshotBegin -> SnapshotChunk -> SnapshotEnd`; snapshot rows are also merged by cell-level LWW and applied idempotently. Gaps for an offline origin are filled once it comes online.
 - **Snapshot session state machine and origin ownership**: a receiver accepts `SnapshotBegin` only after it has issued a `SnapshotRequest` to the peer owning the missing `origin` (`origin` must equal the peer's identity), binding the session to a random token; subsequent `SnapshotChunk` and `SnapshotEnd` frames must carry the same token, the same `origin` and an active receiving session, otherwise they are rejected with throttled warnings. Chunk `ChangeSet.origin`, row-level `origin` and every cell's `CellVersion.node` must equal the serving peer's `conn->nodeId`; Upsert rows must have exactly as many `versions` as `cells`, delete rows must carry no cells or versions, and HLCs may not lead the local window. The `applied` vector in `SnapshotEnd` only accepts entries whose `origin` equals the peer's identity, and each entry is written atomically at session completion only when backed by an origin-signed `ChangeSet` with the same dataset, `origin` and `seq`; unproven entries are ignored with throttled warnings. Sessions expire after 30 seconds without progress so a fresh request can be issued.
 - **Snapshot chunk signature and own-origin restriction**: every `SnapshotChunk` `ChangeSet` is signed by the serving peer's node identity over a domain-separated payload containing the dataset name, `origin`, HLC and all rows; the receiver verifies each chunk against the pinned public key of `conn->nodeId` and rejects unsigned, invalid or unpinned chunks wholesale with throttled warnings. Each node only exports snapshots for its own `origin` (a `SnapshotRequest.origin` that differs from its identity is rejected outright), so even a malicious node signing a chunk with its own valid key is rejected wholesale when any cell/row `origin` or `CellVersion.node` does not belong to the provider; it cannot forge other origins' cells or rows through snapshots.
-- **Snapshot watermark proof**: `SnapshotEnd.changeSets` carries the latest signed `ChangeSet` for every `applied` entry (signed by that `origin`); the receiver verifies it against the pinned key of `origin`, checks the `origin`/`seq` match, journals the proven `ChangeSet` locally and only then advances the watermark; `applied` entries whose `origin` differs from the peer's identity are ignored outright. A provider cannot forge another `origin`'s signature or inflate sequence numbers, so a single malicious node can no longer use `SnapshotEnd` to suppress other origins' increments or freeze their watermarks; if the provider's own journal was trimmed, it signs an empty-row checkpoint `ChangeSet` with its own identity for its latest watermark.
-- The leader periodically computes a trim watermark: for each `origin`, it takes the minimum applied sequence across itself and all known nodes and trims below that watermark while always retaining the latest journal entry (the watermark proof and catch-up anchor), subject to `Journal.RetentionHours` / `Journal.MaxEntries`.
-- Trimming happens only on the leader and requires applied vectors from all nodes; unknown nodes never cause journal entries to be dropped by mistake.
+- **Snapshot watermark proof**: `SnapshotEnd.changeSets` carries a watermark proof for the provider's own `origin` (a signed `ChangeSet` issued by that `origin`); the receiver verifies it against the pinned public key of `origin` and accepts a proof whose `seq` is less than or equal to the watermark claimed by `applied` (when only a floor exists and no physical journal entry remains, `seq` is the floor value and `rows` is empty). After verification the proof `ChangeSet` is journaled locally and the watermark advances only to the `seq` covered by the signed proof; `applied` entries whose `origin` differs from the peer's identity are ignored outright. The provider no longer reads a journal entry or forges a checkpoint: proofs come only from the `origin` floor in `_sync_compaction` combined with the greater of the local applied sequence; no proof is fabricated when no floor is persisted. A provider cannot forge another `origin`'s signature, so a single malicious node cannot use `SnapshotEnd` to suppress other origins' increments or freeze their watermarks.
+- **Compaction floor**: each dataset persists a per-`origin` floor in `_sync_compaction(origin, seq, wall, logic)` (JSON datasets use the `floor:<origin>` metadata key in `js_state`). The semantics are that every journal entry with `seq <= floor.seq` for that `origin` has been deleted and is represented by the current business table state plus retained versions/tombstones. A floor is written only during trimming, in the same transaction as the journal deletion; its `(wall, logic)` is taken from the deleted entry with the largest sequence number.
+- **Journal trimming**: the leader periodically trims and computes for each `origin` a safe watermark `safe` as the minimum applied sequence across itself and all participating nodes. Only online nodes and offline nodes still inside the `Journal.OfflineGraceMinutes` grace window participate in `safe` (online or in-grace nodes that have not reported yet count as 0); offline nodes beyond the grace window do not block trimming and their lagging state is logged, while `OfflineGraceMinutes = 0` means offline nodes block trimming forever. The trim target is the greater of: the trim portion of entries whose `wall` is older than `now - Journal.RetentionHours` (bounded by `safe`); and, when an `origin` exceeds `Journal.MaxEntries` entries, forcibly keeping only the newest `MaxEntries` entries regardless of offline nodes (the overflow is covered by snapshots). Trimming deletes entries with `seq <= target` and advances the floor; it no longer retains the latest entry as an anchor.
+- **Version table GC and guard**: `retentionHlc = min(floor (wall, logic) across all seen origins)`; GC is skipped for the round whenever any known `origin` lacks a floor (conservative). Version rows for every column of a currently live row are retained, together with tombstones still needed for LWW comparison; reclaimable are `_sync_cells` rows whose `(tbl,key)` no longer exists in the current business table (or whose column is no longer in the schema) and whose `(wall,logic) <= retentionHlc`. Applying a remote write drops it as a stale write on a compacted tombstone and counts it in `staleRejected` when no local version record exists for that cell and the incoming `(wall,logic) < retentionHlc`.
+- **Incremental handling of trimmed ranges**: `Vectors` carries each `origin`'s `floorSeq`; when `pushDelta` or `checkSnapshotNeed` sees a peer's applied sequence below the floor, it triggers a snapshot request for that `origin` directly; `handleRequestRange` returns a gap error and re-sends `Vectors` for requests with `from <= floor.seq`, making the peer fall back to a snapshot instead of silently returning an empty result.
 
 ### 3.5 Aggregate Tables (TimeFold)
 
@@ -172,7 +174,7 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
         "ElectionTimeoutMaxMs": 2400,
         "LeaseTtlMs": 3000
     },
-    "Journal": { "RetentionHours": 72, "MaxEntries": 200000 },
+    "Journal": { "RetentionHours": 72, "MaxEntries": 200000, "OfflineGraceMinutes": 30 },
     "Transport": { "FlushIntervalMs": 50, "BatchBytes": 262144, "MaxFrameBytes": 8388608 }
 }
 ```
@@ -195,7 +197,7 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 | `Election.HeartbeatMs` | `500` | Leader heartbeat interval (milliseconds) |
 | `Election.ElectionTimeoutMinMs` / `MaxMs` | `1200` / `2400` | Lower and upper bounds of the election timeout (milliseconds) |
 | `Election.LeaseTtlMs` | `3000` | Leader lease and tree broadcast period (milliseconds) |
-| `Journal.RetentionHours` / `MaxEntries` | `72` / `200000` | Journal retention in hours and maximum entry count |
+| `Journal.RetentionHours` / `MaxEntries` / `OfflineGraceMinutes` | `72` / `200000` / `30` | Journal retention in hours, maximum entries per dataset (forced trim keeps the newest entries), and the grace window in minutes before offline nodes stop blocking trimming (0 means offline nodes always block trimming) |
 | `Transport.FlushIntervalMs` | `50` | Send-queue flush interval (milliseconds) |
 | `Transport.BatchBytes` | `262144` | Byte budget of one change batch |
 | `Transport.MaxFrameBytes` | `8388608` | Maximum size of one encrypted frame in bytes; larger frames are rejected |
@@ -293,7 +295,7 @@ Every connection generates a fresh ephemeral **X25519 ECDHE** keypair and wipes 
 
 ## 8. Operations and Troubleshooting
 
-Each dataset with sync enabled creates five internal sync tables (no manual maintenance required):
+Each dataset with sync enabled creates six internal sync tables (no manual maintenance required):
 
 | Table | Contents |
 | --- | --- |
@@ -302,8 +304,9 @@ Each dataset with sync enabled creates five internal sync tables (no manual main
 | `_sync_applied` | Largest contiguous sequence applied from each origin |
 | `_sync_schema` | Table schema fingerprints and column descriptors |
 | `_sync_state` | Dataset-level sync state (HLC, baseline marker, etc.) |
+| `_sync_compaction` | Compaction watermark floor per origin (`tbl, origin, seq, wall, logic`); journal entries with `seq <= floor.seq` have been trimmed |
 
-JSON datasets do not add these tables to business databases; they live in `data/sync/json_sync.db`: `js_cells` (slot LWW versions and tombstones), `js_journal` (change journal), `js_applied` (per-origin watermarks), and `js_state` (HLC and baseline flags).
+JSON datasets do not add these tables to business databases; they live in `data/sync/json_sync.db`: `js_cells` (slot LWW versions and tombstones), `js_journal` (change journal), `js_applied` (per-origin watermarks), and `js_state` (HLC, baseline flags, and `floor:<origin>` compaction watermarks).
 
 Key log lines:
 

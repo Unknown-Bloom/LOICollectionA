@@ -33,6 +33,7 @@ namespace LOICollection::data::sync {
     struct SyncJournalConfig {
         int retentionHours = 72;
         int maxEntries = 200000;
+        int offlineGraceMinutes = 30;
     };
 
     struct SyncTransportConfig {

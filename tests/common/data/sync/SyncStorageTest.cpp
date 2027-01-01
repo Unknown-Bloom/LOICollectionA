@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -56,6 +57,49 @@ namespace sync_test_support {
             out.push_back(digits[c & 0x0f]);
         }
         return out;
+    }
+
+    inline BlockProp textCell(std::int32_t key, std::string value) {
+        return BlockProp{ key, PayloadType::Text, 0, 0.0, std::move(value) };
+    }
+
+    inline RowChange upsertRow(
+        std::string table, std::string key, std::vector<BlockProp> cells
+    ) {
+        RowChange row;
+        row.table = std::move(table);
+        row.key = std::move(key);
+        row.kind = ChangeKind::Upsert;
+        row.cells = std::move(cells);
+        return row;
+    }
+
+    inline RowChange deleteRow(std::string table, std::string key) {
+        RowChange row;
+        row.table = std::move(table);
+        row.key = std::move(key);
+        row.kind = ChangeKind::Delete;
+        return row;
+    }
+
+    inline ChangeSet makeChange(
+        OriginId origin, Seq seq, std::int64_t wall, std::vector<RowChange> rows
+    ) {
+        ChangeSet changeSet;
+        changeSet.origin = origin;
+        changeSet.seq = seq;
+        changeSet.hlc = Hlc{ wall, 0 };
+        changeSet.rows = std::move(rows);
+        return changeSet;
+    }
+
+    inline std::optional<JournalExtent> findExtent(
+        std::vector<JournalExtent> const& extents, OriginId origin
+    ) {
+        for (auto const& extent : extents)
+            if (extent.origin == origin)
+                return extent;
+        return std::nullopt;
     }
 
     struct Env {
@@ -509,4 +553,296 @@ TEST(SyncStorageTest, TimeFoldCapturesAndAppliesAbsoluteValues) {
     EXPECT_EQ(value->sum, 30);
     EXPECT_EQ(value->min, 10);
     EXPECT_EQ(value->max, 20);
+}
+
+TEST(SyncStorageTest, TrimWritesFloorAndAdvancesExtent) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
+    sync_test_support::Env env("trim-floor", 1);
+    ASSERT_TRUE(env.repo != nullptr) << env.error;
+    auto& store = env.repo->store();
+    auto* dataset = SyncRuntime::getInstance().dataset("testds");
+    ASSERT_NE(dataset, nullptr);
+    auto table = Table::open(store, "Players");
+    ASSERT_TRUE(table.has_value()) << table.error().message();
+    auto source = SyncSourceRegistry::getInstance().source("sqlite");
+    ASSERT_TRUE(source != nullptr);
+
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(1, 1, 1000, { upsertRow("Players", "x:1", { textCell(0, "A") }) }),
+        true, true
+    ).has_value());
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(1, 2, 2000, { upsertRow("Players", "x:2", { textCell(0, "B") }) }),
+        true, true
+    ).has_value());
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(1, 3, 3000, { deleteRow("Players", "x:2") }),
+        true, true
+    ).has_value());
+
+    auto before = journal::journalExtents(store);
+    ASSERT_TRUE(before.has_value());
+    auto beforeExtent = findExtent(*before, 1);
+    ASSERT_TRUE(beforeExtent.has_value());
+    EXPECT_EQ(beforeExtent->minSeq, 1u);
+    EXPECT_EQ(beforeExtent->maxSeq, 3u);
+    EXPECT_EQ(beforeExtent->floorSeq, 0u);
+
+    auto trimmed = source->trimJournal(*dataset, 1, 1);
+    ASSERT_TRUE(trimmed.has_value()) << trimmed.error().message();
+    ASSERT_TRUE(trimmed.value().has_value());
+    EXPECT_EQ(trimmed.value()->seq, 1u);
+    EXPECT_EQ(trimmed.value()->hlc.wall, 1000);
+
+    auto floor = journal::readCompactionFloor(store, 1);
+    ASSERT_TRUE(floor.has_value());
+    ASSERT_TRUE(floor.value().has_value());
+    EXPECT_EQ(floor.value()->seq, 1u);
+
+    auto after = journal::journalExtents(store);
+    ASSERT_TRUE(after.has_value());
+    auto afterExtent = findExtent(*after, 1);
+    ASSERT_TRUE(afterExtent.has_value());
+    EXPECT_EQ(afterExtent->floorSeq, 1u);
+    EXPECT_EQ(afterExtent->floorHlc.wall, 1000);
+    EXPECT_EQ(afterExtent->minSeq, 2u);
+    EXPECT_EQ(afterExtent->maxSeq, 3u);
+
+    auto trimmedRange = journal::readJournal(store, 1, 1, 1, 16);
+    ASSERT_TRUE(trimmedRange.has_value());
+    EXPECT_TRUE(trimmedRange->empty());
+    auto remaining = journal::readJournal(store, 1, 2, 3, 16);
+    ASSERT_TRUE(remaining.has_value());
+    EXPECT_EQ(remaining->size(), 2u);
+
+    auto snapshot = source::snapshotTable(*dataset, "Players", 1);
+    ASSERT_TRUE(snapshot.has_value());
+    bool foundLive = false;
+    bool foundTombstone = false;
+    for (auto const& row : *snapshot) {
+        if (row.key == "x:1" && row.kind == ChangeKind::Upsert) {
+            foundLive = true;
+            EXPECT_FALSE(row.cells.empty());
+            EXPECT_EQ(row.cells.size(), row.versions.size());
+        }
+        if (row.key == "x:2" && row.kind == ChangeKind::Delete) {
+            foundTombstone = true;
+            EXPECT_TRUE(row.cells.empty());
+        }
+    }
+    EXPECT_TRUE(foundLive);
+    EXPECT_TRUE(foundTombstone);
+}
+
+TEST(SyncStorageTest, JournalCutoffsDriveForcedTrim) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
+    sync_test_support::Env env("trim-cutoff", 1);
+    ASSERT_TRUE(env.repo != nullptr) << env.error;
+    auto& store = env.repo->store();
+    auto* dataset = SyncRuntime::getInstance().dataset("testds");
+    ASSERT_NE(dataset, nullptr);
+    auto table = Table::open(store, "Players");
+    ASSERT_TRUE(table.has_value()) << table.error().message();
+    auto source = SyncSourceRegistry::getInstance().source("sqlite");
+    ASSERT_TRUE(source != nullptr);
+
+    for (Seq seq = 1; seq <= 5; ++seq) {
+        ASSERT_TRUE(source::applyChangeSet(
+            *dataset,
+            makeChange(1, seq, static_cast<std::int64_t>(seq) * 1000, {
+                upsertRow("Players", "x:1", {
+                    textCell(0, "v" + std::to_string(seq))
+                })
+            }),
+            true, true
+        ).has_value());
+    }
+
+    auto countCut = journal::journalCountCutoff(store, 1, 2);
+    ASSERT_TRUE(countCut.has_value());
+    EXPECT_EQ(countCut.value(), 3u);
+    auto wallCut = journal::journalWallCutoff(store, 1, 3001);
+    ASSERT_TRUE(wallCut.has_value());
+    EXPECT_EQ(wallCut.value(), 3u);
+    auto noWall = journal::journalWallCutoff(store, 1, 0);
+    ASSERT_TRUE(noWall.has_value());
+    EXPECT_EQ(noWall.value(), 0u);
+
+    auto trimmed = source->trimJournal(*dataset, 1, countCut.value());
+    ASSERT_TRUE(trimmed.has_value()) << trimmed.error().message();
+    ASSERT_TRUE(trimmed.value().has_value());
+    EXPECT_EQ(trimmed.value()->seq, 3u);
+
+    auto extents = journal::journalExtents(store);
+    ASSERT_TRUE(extents.has_value());
+    auto extent = findExtent(*extents, 1);
+    ASSERT_TRUE(extent.has_value());
+    EXPECT_EQ(extent->floorSeq, 3u);
+    EXPECT_EQ(extent->minSeq, 4u);
+    EXPECT_EQ(extent->maxSeq, 5u);
+
+    auto again = source->trimJournal(*dataset, 1, 2);
+    ASSERT_TRUE(again.has_value());
+    EXPECT_FALSE(again.value().has_value());
+
+    auto forced = source->trimJournal(*dataset, 1, journal::journalCountCutoff(store, 1, 1).value());
+    ASSERT_TRUE(forced.has_value()) << forced.error().message();
+    ASSERT_TRUE(forced.value().has_value());
+    EXPECT_EQ(forced.value()->seq, 4u);
+    auto tailExtents = journal::journalExtents(store);
+    ASSERT_TRUE(tailExtents.has_value());
+    auto tailExtent = findExtent(*tailExtents, 1);
+    ASSERT_TRUE(tailExtent.has_value());
+    EXPECT_EQ(tailExtent->floorSeq, 4u);
+    EXPECT_EQ(tailExtent->minSeq, 5u);
+    EXPECT_EQ(tailExtent->maxSeq, 5u);
+}
+
+TEST(SyncStorageTest, CellGcDropsOldRowsAndKeepsLiveOrAboveRetention) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
+    sync_test_support::Env env("cell-gc", 1, 3);
+    ASSERT_TRUE(env.repo != nullptr) << env.error;
+    auto& store = env.repo->store();
+    auto* dataset = SyncRuntime::getInstance().dataset("testds");
+    ASSERT_NE(dataset, nullptr);
+    auto table = Table::open(store, "Players");
+    ASSERT_TRUE(table.has_value()) << table.error().message();
+    auto source = SyncSourceRegistry::getInstance().source("sqlite");
+    ASSERT_TRUE(source != nullptr);
+
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(3, 1, 2500, { upsertRow("Players", "x:anchor", { textCell(0, "Anchor") }) }),
+        true, true
+    ).has_value());
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(2, 1, 1000, { upsertRow("Players", "x:old", { textCell(0, "Old") }) }),
+        true, true
+    ).has_value());
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(2, 2, 2000, { deleteRow("Players", "x:old") }),
+        true, true
+    ).has_value());
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(2, 3, 2800, { upsertRow("Players", "x:recent", { textCell(0, "Recent") }) }),
+        true, true
+    ).has_value());
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(2, 4, 2800, { deleteRow("Players", "x:recent") }),
+        true, true
+    ).has_value());
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(2, 5, 3000, { upsertRow("Players", "x:live", { textCell(0, "Live") }) }),
+        true, true
+    ).has_value());
+
+    auto firstTrim = source->trimJournal(*dataset, 3, 1);
+    ASSERT_TRUE(firstTrim.has_value()) << firstTrim.error().message();
+    ASSERT_TRUE(firstTrim.value().has_value());
+
+    auto beforeGc = journal::listCellVersions(store, "Players");
+    ASSERT_TRUE(beforeGc.has_value());
+    EXPECT_TRUE(beforeGc->contains("x:old"));
+    EXPECT_TRUE(beforeGc->contains("x:recent"));
+    EXPECT_TRUE(beforeGc->contains("x:live"));
+
+    auto secondTrim = source->trimJournal(*dataset, 2, 5);
+    ASSERT_TRUE(secondTrim.has_value()) << secondTrim.error().message();
+    ASSERT_TRUE(secondTrim.value().has_value());
+    EXPECT_EQ(secondTrim.value()->seq, 5u);
+
+    auto cells = journal::listCellVersions(store, "Players");
+    ASSERT_TRUE(cells.has_value());
+    EXPECT_FALSE(cells->contains("x:old"));
+    EXPECT_TRUE(cells->contains("x:anchor"));
+    EXPECT_TRUE(cells->contains("x:recent"));
+    ASSERT_TRUE(cells->contains("x:live"));
+
+    auto recent = cells->find("x:recent");
+    ASSERT_NE(recent, cells->end());
+    bool foundRecentTombstone = false;
+    for (auto const& [slot, version] : recent->second) {
+        if (slot == -1 && version.wall == 2800)
+            foundRecentTombstone = true;
+    }
+    EXPECT_TRUE(foundRecentTombstone);
+}
+
+TEST(SyncStorageTest, StaleWriteBelowRetentionIsRejected) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
+    sync_test_support::Env env("stale-guard", 1, 3);
+    ASSERT_TRUE(env.repo != nullptr) << env.error;
+    auto& store = env.repo->store();
+    auto* dataset = SyncRuntime::getInstance().dataset("testds");
+    ASSERT_NE(dataset, nullptr);
+    auto table = Table::open(store, "Players");
+    ASSERT_TRUE(table.has_value()) << table.error().message();
+    auto source = SyncSourceRegistry::getInstance().source("sqlite");
+    ASSERT_TRUE(source != nullptr);
+
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(3, 1, 2500, { upsertRow("Players", "x:anchor", { textCell(0, "Anchor") }) }),
+        true, true
+    ).has_value());
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(2, 1, 1000, { upsertRow("Players", "x:old", { textCell(0, "Old") }) }),
+        true, true
+    ).has_value());
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(2, 2, 2000, { deleteRow("Players", "x:old") }),
+        true, true
+    ).has_value());
+    auto anchorTrim = source->trimJournal(*dataset, 3, 1);
+    ASSERT_TRUE(anchorTrim.has_value()) << anchorTrim.error().message();
+    ASSERT_TRUE(anchorTrim.value().has_value());
+    auto oldTrim = source->trimJournal(*dataset, 2, 2);
+    ASSERT_TRUE(oldTrim.has_value()) << oldTrim.error().message();
+    ASSERT_TRUE(oldTrim.value().has_value());
+
+    auto cells = journal::listCellVersions(store, "Players");
+    ASSERT_TRUE(cells.has_value());
+    EXPECT_FALSE(cells->contains("x:old"));
+
+    auto before = dataset->staleRejected.load();
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(4, 1, 1500, { upsertRow("Players", "x:old", { textCell(0, "Ghost") }) }),
+        false, false
+    ).has_value());
+    EXPECT_GT(dataset->staleRejected.load(), before);
+    auto ghost = table->has("x:old");
+    ASSERT_TRUE(ghost.has_value());
+    EXPECT_FALSE(ghost.value());
+
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(4, 2, 2600, { upsertRow("Players", "x:old", { textCell(0, "Fresh") }) }),
+        false, false
+    ).has_value());
+    auto fresh = table->has("x:old");
+    ASSERT_TRUE(fresh.has_value());
+    EXPECT_TRUE(fresh.value());
 }

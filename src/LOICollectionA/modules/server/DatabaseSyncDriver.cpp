@@ -44,6 +44,7 @@ namespace LOICollection {
         syncConfig.election.leaseTtlMs = config.Election.LeaseTtlMs;
         syncConfig.journal.retentionHours = config.Journal.RetentionHours;
         syncConfig.journal.maxEntries = config.Journal.MaxEntries;
+        syncConfig.journal.offlineGraceMinutes = config.Journal.OfflineGraceMinutes;
         syncConfig.transport.flushIntervalMs = config.Transport.FlushIntervalMs;
         syncConfig.transport.batchBytes = config.Transport.BatchBytes;
         syncConfig.transport.maxFrameBytes = static_cast<std::size_t>(config.Transport.MaxFrameBytes);

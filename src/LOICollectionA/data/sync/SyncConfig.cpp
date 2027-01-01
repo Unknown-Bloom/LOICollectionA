@@ -63,6 +63,9 @@ namespace LOICollection::data::sync {
             || this->election.electionTimeoutMinMs <= 0
             || this->election.electionTimeoutMinMs > this->election.electionTimeoutMaxMs)
             return ll::makeStringError("database sync election timings are invalid");
+        if (this->journal.retentionHours < 0 || this->journal.maxEntries <= 0
+            || this->journal.offlineGraceMinutes < 0)
+            return ll::makeStringError("database sync journal limits are invalid");
 
         return {};
     }

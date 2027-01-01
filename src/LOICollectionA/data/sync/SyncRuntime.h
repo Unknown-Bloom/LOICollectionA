@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -37,6 +38,7 @@ namespace LOICollection::data::sync {
         HlcClock hlc;
         Seq lastSeq = 0;
         bool baselineReady = false;
+        std::atomic<std::uint64_t> staleRejected{ 0 };
         std::mutex mutex;
         std::unordered_map<std::string, TableEntry> tables;
     };

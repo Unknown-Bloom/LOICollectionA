@@ -632,6 +632,54 @@ namespace LOICollection::data::sync {
             return {};
         }
 
+        std::string compactionFloorKey(OriginId origin) {
+            return "floor:" + std::to_string(origin);
+        }
+
+        std::string compactionFloorText(Seq seq, Hlc hlc) {
+            return std::to_string(seq) + ":" + std::to_string(hlc.wall) + ":" + std::to_string(hlc.logic);
+        }
+
+        std::optional<CompactionFloor> parseCompactionFloor(
+            std::string const& key, std::string const& value
+        ) {
+            if (!key.starts_with("floor:"))
+                return std::nullopt;
+            CompactionFloor floor;
+            auto originText = std::string_view(key).substr(6);
+            auto [originPtr, originEc] = std::from_chars(
+                originText.data(), originText.data() + originText.size(), floor.origin
+            );
+            if (originEc != std::errc() || originPtr != originText.data() + originText.size())
+                return std::nullopt;
+            std::string_view rest(value);
+            auto first = rest.find(':');
+            if (first == std::string_view::npos)
+                return std::nullopt;
+            auto second = rest.find(':', first + 1);
+            if (second == std::string_view::npos)
+                return std::nullopt;
+            auto seqPart = rest.substr(0, first);
+            auto wallPart = rest.substr(first + 1, second - first - 1);
+            auto logicPart = rest.substr(second + 1);
+            std::uint32_t logic = 0;
+            auto [seqPtr, seqEc] = std::from_chars(
+                seqPart.data(), seqPart.data() + seqPart.size(), floor.seq
+            );
+            auto [wallPtr, wallEc] = std::from_chars(
+                wallPart.data(), wallPart.data() + wallPart.size(), floor.hlc.wall
+            );
+            auto [logicPtr, logicEc] = std::from_chars(
+                logicPart.data(), logicPart.data() + logicPart.size(), logic
+            );
+            if (seqEc != std::errc() || seqPtr != seqPart.data() + seqPart.size()
+                || wallEc != std::errc() || wallPtr != wallPart.data() + wallPart.size()
+                || logicEc != std::errc() || logicPtr != logicPart.data() + logicPart.size())
+                return std::nullopt;
+            floor.hlc.logic = logic;
+            return floor;
+        }
+
         class JsonSyncEngine {
         public:
             JsonSyncEngine() = default;
@@ -1029,6 +1077,29 @@ namespace LOICollection::data::sync {
                 return out;
             }
 
+            std::vector<CompactionFloor> floorsLocked(std::string const& ds) const {
+                std::vector<CompactionFloor> out;
+                SQLite::Statement q(
+                    *this->mDb, "SELECT key,value FROM js_state WHERE ds=? AND substr(key,1,6)='floor:'"
+                );
+                q.bind(1, ds);
+                while (q.executeStep()) {
+                    auto parsed = parseCompactionFloor(
+                        q.getColumn(0).getString(), q.getColumn(1).getString()
+                    );
+                    if (parsed.has_value())
+                        out.push_back(*parsed);
+                }
+                return out;
+            }
+
+            std::optional<CompactionFloor> floorLocked(std::string const& ds, OriginId origin) const {
+                auto value = this->stateValueLocked(ds, compactionFloorKey(origin));
+                if (!value.has_value())
+                    return std::nullopt;
+                return parseCompactionFloor(compactionFloorKey(origin), *value);
+            }
+
             ll::Expected<std::vector<JournalExtent>> journalExtents(DatasetState& dataset) {
                 std::lock_guard lock(this->mMutex);
                 if (!this->mDb)
@@ -1047,28 +1118,133 @@ namespace LOICollection::data::sync {
                         extent.maxSeq = static_cast<Seq>(q.getColumn(2).getInt64());
                         out.push_back(extent);
                     }
+                    for (auto const& floor : this->floorsLocked(dataset.name)) {
+                        bool matched = false;
+                        for (auto& extent : out) {
+                            if (extent.origin != floor.origin)
+                                continue;
+                            extent.floorSeq = floor.seq;
+                            extent.floorHlc = floor.hlc;
+                            matched = true;
+                            break;
+                        }
+                        if (!matched) {
+                            JournalExtent extent;
+                            extent.origin = floor.origin;
+                            extent.floorSeq = floor.seq;
+                            extent.floorHlc = floor.hlc;
+                            out.push_back(extent);
+                        }
+                    }
                 } catch (SQLite::Exception const& e) {
                     return ll::makeStringError(std::string("json journalExtents failed: ") + e.what());
                 }
                 return out;
             }
 
-            ll::Expected<void> trimJournal(DatasetState& dataset, OriginId origin, Seq upTo) {
+            ll::Expected<Seq> journalCountCutoff(
+                DatasetState& dataset, OriginId origin, std::size_t keep
+            ) {
                 std::lock_guard lock(this->mMutex);
                 if (!this->mDb)
                     return ll::makeStringError("json sync store is not open");
                 try {
-                    SQLite::Statement stmt(
-                        *this->mDb, "DELETE FROM js_journal WHERE ds=? AND origin=? AND seq<?"
+                    SQLite::Statement q(
+                        *this->mDb,
+                        "SELECT seq FROM js_journal WHERE ds=? AND origin=?"
+                        " ORDER BY seq DESC LIMIT 1 OFFSET ?"
                     );
-                    stmt.bind(1, dataset.name);
-                    stmt.bind(2, static_cast<long long>(origin));
-                    stmt.bind(3, static_cast<long long>(upTo));
-                    stmt.exec();
+                    q.bind(1, dataset.name);
+                    q.bind(2, static_cast<long long>(origin));
+                    q.bind(3, static_cast<long long>(keep));
+                    if (q.executeStep())
+                        return static_cast<Seq>(q.getColumn(0).getInt64());
+                } catch (SQLite::Exception const& e) {
+                    return ll::makeStringError(std::string("json journalCountCutoff failed: ") + e.what());
+                }
+                return Seq{ 0 };
+            }
+
+            ll::Expected<Seq> journalWallCutoff(
+                DatasetState& dataset, OriginId origin, std::int64_t wallCutoff
+            ) {
+                std::lock_guard lock(this->mMutex);
+                if (!this->mDb)
+                    return ll::makeStringError("json sync store is not open");
+                try {
+                    SQLite::Statement q(
+                        *this->mDb,
+                        "SELECT COALESCE(MAX(seq),0) FROM js_journal"
+                        " WHERE ds=? AND origin=? AND hlc_wall<?"
+                    );
+                    q.bind(1, dataset.name);
+                    q.bind(2, static_cast<long long>(origin));
+                    q.bind(3, static_cast<long long>(wallCutoff));
+                    if (q.executeStep())
+                        return static_cast<Seq>(q.getColumn(0).getInt64());
+                } catch (SQLite::Exception const& e) {
+                    return ll::makeStringError(std::string("json journalWallCutoff failed: ") + e.what());
+                }
+                return Seq{ 0 };
+            }
+
+            ll::Expected<std::optional<CompactionFloor>> trimJournal(
+                DatasetState& dataset, OriginId origin, Seq upTo
+            ) {
+                std::lock_guard lock(this->mMutex);
+                if (!this->mDb)
+                    return ll::makeStringError("json sync store is not open");
+                try {
+                    auto existing = this->floorLocked(dataset.name, origin);
+                    if (existing.has_value() && existing->seq >= upTo)
+                        return std::optional<CompactionFloor>{};
+
+                    SQLite::Statement q(
+                        *this->mDb,
+                        "SELECT seq,hlc_wall,hlc_logic FROM js_journal"
+                        " WHERE ds=? AND origin=? AND seq<=? ORDER BY seq DESC LIMIT 1"
+                    );
+                    q.bind(1, dataset.name);
+                    q.bind(2, static_cast<long long>(origin));
+                    q.bind(3, static_cast<long long>(upTo));
+                    if (!q.executeStep())
+                        return std::optional<CompactionFloor>{};
+                    Seq floorSeq = static_cast<Seq>(q.getColumn(0).getInt64());
+                    Hlc floorHlc;
+                    floorHlc.wall = q.getColumn(1).getInt64();
+                    floorHlc.logic = static_cast<std::uint32_t>(q.getColumn(2).getInt64());
+                    if (existing.has_value() && existing->seq >= floorSeq)
+                        return std::optional<CompactionFloor>{};
+                    q.reset();
+
+                    SQLite::Transaction txn(*this->mDb);
+                    SQLite::Statement del(
+                        *this->mDb,
+                        "DELETE FROM js_journal WHERE ds=? AND origin=? AND seq<=?"
+                    );
+                    del.bind(1, dataset.name);
+                    del.bind(2, static_cast<long long>(origin));
+                    del.bind(3, static_cast<long long>(floorSeq));
+                    del.exec();
+                    SQLite::Statement floorStmt(
+                        *this->mDb,
+                        "INSERT INTO js_state(ds,key,value) VALUES(?,?,?)"
+                        " ON CONFLICT(ds,key) DO UPDATE SET value=excluded.value"
+                    );
+                    floorStmt.bind(1, dataset.name);
+                    floorStmt.bind(2, compactionFloorKey(origin));
+                    floorStmt.bind(3, compactionFloorText(floorSeq, floorHlc));
+                    floorStmt.exec();
+                    txn.commit();
+
+                    CompactionFloor floor;
+                    floor.origin = origin;
+                    floor.seq = floorSeq;
+                    floor.hlc = floorHlc;
+                    return std::optional<CompactionFloor>{floor};
                 } catch (SQLite::Exception const& e) {
                     return ll::makeStringError(std::string("json trimJournal failed: ") + e.what());
                 }
-                return {};
             }
 
             ll::Expected<void> applyBatch(
@@ -2129,7 +2305,25 @@ namespace LOICollection::data::sync {
         return this->mEngine->journalExtents(dataset);
     }
 
-    ll::Expected<void> JsonSyncSource::trimJournal(DatasetState& dataset, OriginId origin, Seq upTo) {
+    ll::Expected<Seq> JsonSyncSource::journalCountCutoff(
+        DatasetState& dataset, OriginId origin, std::size_t keep
+    ) {
+        if (!this->mEngine)
+            return ll::makeStringError("json sync engine is not open");
+        return this->mEngine->journalCountCutoff(dataset, origin, keep);
+    }
+
+    ll::Expected<Seq> JsonSyncSource::journalWallCutoff(
+        DatasetState& dataset, OriginId origin, std::int64_t wallCutoff
+    ) {
+        if (!this->mEngine)
+            return ll::makeStringError("json sync engine is not open");
+        return this->mEngine->journalWallCutoff(dataset, origin, wallCutoff);
+    }
+
+    ll::Expected<std::optional<CompactionFloor>> JsonSyncSource::trimJournal(
+        DatasetState& dataset, OriginId origin, Seq upTo
+    ) {
         if (!this->mEngine)
             return ll::makeStringError("json sync engine is not open");
         return this->mEngine->trimJournal(dataset, origin, upTo);
