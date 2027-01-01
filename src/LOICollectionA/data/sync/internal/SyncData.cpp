@@ -637,7 +637,22 @@ namespace LOICollection::data::sync::service_detail {
         auto filteredPack = encodePack(forwardable);
         if (filteredPack.has_value())
             this->mLink->forwardPack(*filteredPack, fromNode);
-        for (auto& item : accepted)
+        std::vector<Accepted> merged;
+        merged.reserve(accepted.size());
+        for (auto& item : accepted) {
+            auto existing = std::find_if(
+                merged.begin(), merged.end(),
+                [&](Accepted const& candidate) -> bool { return candidate.dataset == item.dataset; }
+            );
+            if (existing == merged.end()) {
+                merged.push_back(std::move(item));
+                continue;
+            }
+            existing->changes.reserve(existing->changes.size() + item.changes.size());
+            for (auto& changeSet : item.changes)
+                existing->changes.push_back(std::move(changeSet));
+        }
+        for (auto& item : merged)
             this->ingestChangeSets(*item.dataset, fromNode, item.changes);
     }
 
@@ -935,8 +950,7 @@ namespace LOICollection::data::sync::service_detail {
                 for (auto& changeSet : *read) {
                     if (changeSet.origin != self)
                         continue;
-                    auto encoded = encodeChangeSet(changeSet);
-                    std::size_t size = encoded.has_value() ? encoded->size() : changeSetApproxBytes(changeSet);
+                    auto size = changeSetApproxBytes(changeSet);
                     if (!batch.empty() && bytes + size > byteBudget)
                         break;
                     bytes += size;

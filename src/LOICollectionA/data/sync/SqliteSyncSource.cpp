@@ -155,14 +155,14 @@ namespace LOICollection::data::sync::source {
         std::optional<Hlc> retentionHlcOf(DatasetState& dataset) {
             if (!dataset.store)
                 return std::nullopt;
+            auto floors = journal::readCompactionFloors(*dataset.store);
+            if (!floors.has_value() || floors->empty())
+                return std::nullopt;
             auto applied = journal::listApplied(*dataset.store);
             if (!applied.has_value())
                 return std::nullopt;
             auto extents = journal::journalExtents(*dataset.store);
             if (!extents.has_value())
-                return std::nullopt;
-            auto floors = journal::readCompactionFloors(*dataset.store);
-            if (!floors.has_value())
                 return std::nullopt;
 
             std::vector<OriginId> origins;
@@ -201,39 +201,6 @@ namespace LOICollection::data::sync::source {
                     return std::nullopt;
             }
             return retention;
-        }
-
-        ll::Expected<bool> hasNewerCell(
-            SQLiteConnection& conn, std::string_view table, std::string_view key, CellVersion incoming
-        ) {
-            auto stmt = conn.statements().ensure(
-                "syncNewerCell",
-                "SELECT 1 FROM _sync_cells WHERE tbl=? AND key=? AND col>=0 AND"
-                " (fence>? OR (fence=? AND (wall>? OR (wall=? AND logic>?)"
-                " OR (wall=? AND logic=? AND node>?)))) LIMIT 1"
-            );
-            if (!stmt)
-                return ll::makeStringError("prepare statement 'syncNewerCell' failed");
-
-            stmt->reset();
-            stmt->bind(1, std::string(table));
-            stmt->bind(2, std::string(key));
-            stmt->bind(3, static_cast<std::int64_t>(incoming.fence));
-            stmt->bind(4, static_cast<std::int64_t>(incoming.fence));
-            stmt->bind(5, incoming.wall);
-            stmt->bind(6, incoming.wall);
-            stmt->bind(7, static_cast<std::int64_t>(incoming.logic));
-            stmt->bind(8, incoming.wall);
-            stmt->bind(9, static_cast<std::int64_t>(incoming.logic));
-            stmt->bind(10, static_cast<std::int64_t>(incoming.node));
-
-            int rc = stmt->tryExecuteStep();
-            stmt->reset();
-            if (rc == SQLITE_ROW)
-                return true;
-            if (rc != SQLITE_DONE)
-                return ll::makeStringError(std::string(conn.database().getErrorMsg()));
-            return false;
         }
 
         ll::Expected<std::optional<BlockId>> findRowId(
@@ -427,25 +394,6 @@ namespace LOICollection::data::sync::source {
             return created.value();
         }
 
-        ll::Expected<void> writeSideCell(
-            WriteBatch& batch, std::string const& side, BlockId id, std::size_t slot,
-            std::string const& column, BlockProp const& cell
-        ) {
-            std::string sql = "INSERT INTO " + quoteIdent(side) + "(id," + quoteIdent(column) + ")"
-                            + " VALUES(?,?) ON CONFLICT(id) DO UPDATE SET "
-                            + quoteIdent(column) + "=excluded." + quoteIdent(column);
-            std::string key = "syncSide:" + side + ":" + std::to_string(slot);
-
-            std::vector<BlockProp> params;
-            params.reserve(2);
-            params.push_back(intCell(0, id));
-            params.push_back(cell);
-            auto written = batch.execCellsUntracked(key, sql, params);
-            if (!written.has_value())
-                return ll::forwardError(written.error());
-            return {};
-        }
-
         ll::Expected<void> clearSideRow(WriteBatch& batch, std::string const& side, BlockId id) {
             BlockProp param = intCell(0, id);
             auto removed = batch.execCellsUntracked(
@@ -575,14 +523,156 @@ namespace LOICollection::data::sync::source {
             return doomed.size();
         }
 
+        struct SideGroupKey {
+            BlockId root = 0;
+            std::size_t slot = 0;
+
+            [[nodiscard]] friend bool operator==(SideGroupKey const&, SideGroupKey const&) noexcept = default;
+        };
+
+        struct SideGroupKeyHash {
+            std::size_t operator()(SideGroupKey const& key) const noexcept {
+                auto rootHash = std::hash<BlockId>{}(key.root);
+                auto slotHash = std::hash<std::size_t>{}(key.slot);
+                return rootHash ^ (slotHash + 0x9e3779b97f4a7c15ULL + (rootHash << 6) + (rootHash >> 2));
+            }
+        };
+
+        struct SideCellWrite {
+            BlockId root = 0;
+            std::size_t slot = 0;
+            std::string column;
+            std::vector<std::pair<BlockId, BlockProp>> rows;
+        };
+
+        struct BatchApplyState {
+            std::unordered_map<std::string, journal::CellVersionMap> versionsByTable;
+            std::vector<journal::JournalEntryWrite> journals;
+            std::vector<journal::CellVersionWrite> cellVersions;
+            std::unordered_map<OriginId, Seq> applied;
+            std::unordered_map<SideGroupKey, std::size_t, SideGroupKeyHash> sideIndex;
+            std::vector<SideCellWrite> sideGroups;
+        };
+
+        void bindCellValue(SQLite::Statement& stmt, int index, BlockProp const& cell) {
+            switch (cell.type) {
+                case PayloadType::Int:
+                    stmt.bind(index, static_cast<std::int64_t>(cell.intValue));
+                    break;
+                case PayloadType::Double:
+                    stmt.bind(index, static_cast<double>(cell.realValue));
+                    break;
+                case PayloadType::Blob:
+                    stmt.bind(index, cell.textValue.data(), static_cast<int>(cell.textValue.size()));
+                    break;
+                case PayloadType::Text:
+                    stmt.bind(index, cell.textValue);
+                    break;
+                default:
+                    stmt.bind(index);
+                    break;
+            }
+        }
+
+        void queueSideCell(
+            BatchApplyState& state, BlockId root, std::size_t slot,
+            std::string_view column, BlockId id, BlockProp&& cell
+        ) {
+            SideGroupKey key{ root, slot };
+            auto located = state.sideIndex.find(key);
+            if (located == state.sideIndex.end()) {
+                SideCellWrite group;
+                group.root = root;
+                group.slot = slot;
+                group.column = std::string(column);
+                group.rows.emplace_back(id, std::move(cell));
+                auto index = state.sideGroups.size();
+                state.sideGroups.push_back(std::move(group));
+                state.sideIndex.emplace(key, index);
+                return;
+            }
+            state.sideGroups[located->second].rows.emplace_back(id, std::move(cell));
+        }
+
+        ll::Expected<void> flushSideCells(SQLiteConnection& conn, BatchApplyState& state) {
+            if (state.sideGroups.empty())
+                return {};
+            constexpr std::size_t kSideWriteBatch = 64;
+            for (auto& group : state.sideGroups) {
+                if (group.rows.empty())
+                    continue;
+                std::string side = "col_" + std::to_string(group.root);
+                std::string quotedSide = quoteIdent(side);
+                std::string quotedColumn = quoteIdent(group.column);
+                std::size_t offset = 0;
+                if (group.rows.size() >= kSideWriteBatch) {
+                    std::string sql = "INSERT INTO " + quotedSide + "(id," + quotedColumn + ") VALUES";
+                    for (std::size_t i = 0; i < kSideWriteBatch; ++i) {
+                        if (i)
+                            sql.push_back(',');
+                        sql += "(?,?)";
+                    }
+                    sql += " ON CONFLICT(id) DO UPDATE SET " + quotedColumn + "=excluded." + quotedColumn;
+                    std::string key = "syncSideBatch:" + side + ":" + std::to_string(group.slot)
+                        + ":" + std::to_string(kSideWriteBatch);
+                    auto stmt = conn.statements().ensure(key, sql);
+                    if (!stmt)
+                        return ll::makeStringError("prepare statement '" + key + "' failed");
+                    while (group.rows.size() - offset >= kSideWriteBatch) {
+                        stmt->reset();
+                        stmt->clearBindings();
+                        int index = 1;
+                        for (std::size_t i = 0; i < kSideWriteBatch; ++i) {
+                            auto const& row = group.rows[offset + i];
+                            stmt->bind(index++, static_cast<std::int64_t>(row.first));
+                            bindCellValue(*stmt, index++, row.second);
+                        }
+                        int rc = stmt->tryExecuteStep();
+                        stmt->reset();
+                        if (rc != SQLITE_DONE)
+                            return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+                        offset += kSideWriteBatch;
+                    }
+                }
+                if (offset < group.rows.size()) {
+                    std::string sql = "INSERT INTO " + quotedSide + "(id," + quotedColumn + ") VALUES(?,?)"
+                        " ON CONFLICT(id) DO UPDATE SET " + quotedColumn + "=excluded." + quotedColumn;
+                    std::string key = "syncSide:" + side + ":" + std::to_string(group.slot);
+                    auto stmt = conn.statements().ensure(key, sql);
+                    if (!stmt)
+                        return ll::makeStringError("prepare statement '" + key + "' failed");
+                    for (; offset < group.rows.size(); ++offset) {
+                        auto const& row = group.rows[offset];
+                        stmt->reset();
+                        stmt->clearBindings();
+                        int index = 1;
+                        stmt->bind(index++, static_cast<std::int64_t>(row.first));
+                        bindCellValue(*stmt, index++, row.second);
+                        int rc = stmt->tryExecuteStep();
+                        stmt->reset();
+                        if (rc != SQLITE_DONE)
+                            return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+                    }
+                }
+            }
+            state.sideGroups.clear();
+            state.sideIndex.clear();
+            return {};
+        }
+
         ll::Expected<bool> applyNormalRow(
             WriteBatch& batch, SQLiteConnection& conn, DatasetState& dataset, TableEntry const& entry,
             RowChange const& row, CellVersion incoming, std::optional<Hlc> const& retention,
-            journal::CellVersionMap& versionsByKey
+            journal::CellVersionMap& versionsByKey, BatchApplyState& state
         ) {
             auto const& schema = entry.schema;
             auto core = *entry.core;
-            std::string physical = resolvePhysicalKey(schema, row.key);
+            std::string physicalStorage;
+            std::string_view physical = row.key;
+            if (schema.rowXuidSlot().has_value()) {
+                physicalStorage = resolvePhysicalKey(schema, row.key);
+                physical = physicalStorage;
+            }
             CellVersion incomingVersion = incoming;
 
             auto& versions = versionsByKey[row.key];
@@ -598,16 +688,15 @@ namespace LOICollection::data::sync::source {
                     return false;
                 }
 
-                auto written = journal::writeCellVersion(conn, row.table, row.key, -1, incomingVersion);
-                if (!written.has_value())
-                    return ll::forwardError(written.error());
+                state.cellVersions.push_back(journal::CellVersionWrite{
+                    row.table, row.key, -1, incomingVersion
+                });
                 rememberVersion(versions, -1, incomingVersion);
 
-                auto newer = hasNewerCell(conn, row.table, row.key, incomingVersion);
-                if (!newer.has_value())
-                    return ll::forwardError(newer.error());
-                if (newer.value())
-                    return true;
+                for (auto const& [col, version] : versions) {
+                    if (col >= 0 && incomingVersion < version)
+                        return true;
+                }
 
                 BlockId root = core.root();
                 auto id = findRowId(conn, root, physical);
@@ -619,6 +708,10 @@ namespace LOICollection::data::sync::source {
                 auto removed = batch.control(**id, BlockLifecycle::Deleted);
                 if (!removed.has_value())
                     return ll::forwardError(removed.error());
+
+                auto flushed = flushSideCells(conn, state);
+                if (!flushed.has_value())
+                    return ll::forwardError(flushed.error());
 
                 auto cleared = clearSideRow(batch, sideTableOf(root), **id);
                 if (!cleared.has_value())
@@ -660,18 +753,12 @@ namespace LOICollection::data::sync::source {
             if (!id.has_value())
                 return ll::forwardError(id.error());
 
-            std::string side = sideTableOf(root);
-            for (auto const& [slot, cell, version] : winning) {
-                auto written = writeSideCell(batch, side, *id, slot, schema.columns[slot].name, cell);
-                if (!written.has_value())
-                    return ll::forwardError(written.error());
-
-                auto versioned = journal::writeCellVersion(
-                    conn, row.table, row.key, static_cast<std::int32_t>(slot), version
-                );
-                if (!versioned.has_value())
-                    return ll::forwardError(versioned.error());
+            for (auto& [slot, cell, version] : winning) {
+                state.cellVersions.push_back(journal::CellVersionWrite{
+                    row.table, row.key, static_cast<std::int32_t>(slot), version
+                });
                 rememberVersion(versions, static_cast<std::int32_t>(slot), version);
+                queueSideCell(state, root, slot, schema.columns[slot].name, *id, std::move(cell));
             }
 
             return true;
@@ -680,7 +767,7 @@ namespace LOICollection::data::sync::source {
         ll::Expected<bool> applyTimeFoldRow(
             WriteBatch& batch, SQLiteConnection& conn, DatasetState& dataset, TableEntry const& entry,
             RowChange const& row, CellVersion incoming, std::optional<Hlc> const& retention,
-            journal::CellVersionMap& versionsByKey
+            journal::CellVersionMap& versionsByKey, BatchApplyState& state
         ) {
             auto const& schema = entry.schema;
             auto& store = *dataset.store;
@@ -706,16 +793,15 @@ namespace LOICollection::data::sync::source {
                     return false;
                 }
 
-                auto written = journal::writeCellVersion(conn, row.table, row.key, -1, incoming);
-                if (!written.has_value())
-                    return ll::forwardError(written.error());
+                state.cellVersions.push_back(journal::CellVersionWrite{
+                    row.table, row.key, -1, incoming
+                });
                 rememberVersion(versions, -1, incoming);
 
-                auto newer = hasNewerCell(conn, row.table, row.key, incoming);
-                if (!newer.has_value())
-                    return ll::forwardError(newer.error());
-                if (newer.value())
-                    return true;
+                for (auto const& [col, version] : versions) {
+                    if (col >= 0 && incoming < version)
+                        return true;
+                }
 
                 auto id = findRowId(conn, root.value(), row.key);
                 if (!id.has_value())
@@ -773,11 +859,9 @@ namespace LOICollection::data::sync::source {
                 if (!set.has_value())
                     return ll::forwardError(set.error());
 
-                auto versioned = journal::writeCellVersion(
-                    conn, row.table, row.key, static_cast<std::int32_t>(slot), version
-                );
-                if (!versioned.has_value())
-                    return ll::forwardError(versioned.error());
+                state.cellVersions.push_back(journal::CellVersionWrite{
+                    row.table, row.key, static_cast<std::int32_t>(slot), version
+                });
                 rememberVersion(versions, static_cast<std::int32_t>(slot), version);
             }
 
@@ -1336,9 +1420,15 @@ namespace LOICollection::data::sync {
             return {};
         }
 
+        struct PreparedTable {
+            TableEntry entry;
+            SyncTablePolicy policy = SyncTablePolicy::Lww;
+            NodeId owner = 0;
+        };
+
         struct PreparedTables {
-            std::vector<std::pair<std::string, TableEntry>> tables;
-            std::unordered_map<std::string_view, TableEntry const*> index;
+            std::vector<std::pair<std::string, PreparedTable>> tables;
+            std::unordered_map<std::string_view, PreparedTable const*> index;
         };
 
         ll::Expected<PreparedTables> prepareTables(
@@ -1352,58 +1442,107 @@ namespace LOICollection::data::sync {
                         names.push_back(row.table);
                 }
             }
+            auto& runtime = SyncRuntime::getInstance();
+            bool needOwner = false;
             prepared.tables.reserve(names.size());
             for (auto const& table : names) {
                 auto entry = ensureTable(dataset, table);
                 if (!entry.has_value())
                     return ll::forwardError(entry.error());
-                prepared.tables.emplace_back(table, std::move(*entry));
+                PreparedTable preparedTable;
+                preparedTable.entry = std::move(*entry);
+                preparedTable.policy = runtime.tablePolicy(dataset.name, table);
+                needOwner = needOwner || preparedTable.policy == SyncTablePolicy::SingleWriter;
+                prepared.tables.emplace_back(table, std::move(preparedTable));
+            }
+            if (needOwner) {
+                NodeId owner = runtime.tableOwner(dataset.name);
+                for (auto& [name, table] : prepared.tables) {
+                    (void)name;
+                    if (table.policy == SyncTablePolicy::SingleWriter)
+                        table.owner = owner;
+                }
             }
             prepared.index.reserve(prepared.tables.size());
-            for (auto const& [name, entry] : prepared.tables)
-                prepared.index.emplace(name, &entry);
+            for (auto const& [name, table] : prepared.tables)
+                prepared.index.emplace(name, &table);
             return prepared;
+        }
+
+        ll::Expected<void> preloadVersions(
+            SQLiteConnection& conn, std::vector<ChangeSet const*> const& changeSets,
+            std::unordered_map<std::string, journal::CellVersionMap>& versionsByTable
+        ) {
+            std::unordered_map<std::string, std::vector<std::string>> keysByTable;
+            std::unordered_map<std::string, std::unordered_set<std::string>> seenByTable;
+            for (auto const* changeSet : changeSets) {
+                for (auto const& row : changeSet->rows) {
+                    auto& seen = seenByTable[row.table];
+                    if (seen.insert(row.key).second)
+                        keysByTable[row.table].push_back(row.key);
+                }
+            }
+            for (auto const& [table, keys] : keysByTable) {
+                auto loaded = journal::readCellVersionsBatch(conn, table, keys);
+                if (!loaded.has_value())
+                    return ll::forwardError(loaded.error());
+                auto& target = versionsByTable[table];
+                for (auto& [key, versions] : *loaded)
+                    target.emplace(std::move(key), std::move(versions));
+            }
+            return {};
+        }
+
+        ll::Expected<void> flushBatchState(
+            SQLiteConnection& conn, BatchApplyState& state
+        ) {
+            auto sides = flushSideCells(conn, state);
+            if (!sides.has_value())
+                return ll::forwardError(sides.error());
+            if (!state.journals.empty()) {
+                auto written = journal::writeJournalEntries(conn, state.journals);
+                if (!written.has_value())
+                    return ll::forwardError(written.error());
+            }
+            if (!state.cellVersions.empty()) {
+                auto written = journal::writeCellVersions(conn, state.cellVersions);
+                if (!written.has_value())
+                    return ll::forwardError(written.error());
+            }
+            for (auto const& [origin, seq] : state.applied) {
+                auto written = journal::writeApplied(conn, origin, seq);
+                if (!written.has_value())
+                    return ll::forwardError(written.error());
+            }
+            return {};
         }
 
         ll::Expected<bool> applyChangeSetInBatch(
             DatasetState& dataset, WriteBatch& batch, SQLiteConnection& conn,
             ChangeSet const& changeSet, bool writeJournal, bool updateApplied,
-            std::unordered_map<std::string_view, TableEntry const*> const& tableIndex,
+            PreparedTables const& tables, BatchApplyState& state,
             std::optional<Hlc> const& retention
         ) {
             if (changeSet.rows.empty() && !writeJournal && !updateApplied)
                 return false;
 
-            std::unordered_map<std::string, std::vector<std::string>> keysByTable;
-            std::unordered_map<std::string, std::unordered_set<std::string>> seenByTable;
-            for (auto const& row : changeSet.rows) {
-                auto& seen = seenByTable[row.table];
-                if (seen.insert(row.key).second)
-                    keysByTable[row.table].push_back(row.key);
-            }
-            std::unordered_map<std::string, journal::CellVersionMap> versionsByTable;
-            for (auto const& [table, keys] : keysByTable) {
-                auto loaded = journal::readCellVersionsBatch(conn, table, keys);
-                if (!loaded.has_value())
-                    return ll::forwardError(loaded.error());
-                versionsByTable.emplace(table, std::move(loaded.value()));
-            }
             if (writeJournal) {
                 auto encoded = encodeChangeSet(changeSet);
                 if (!encoded.has_value())
                     return ll::forwardError(encoded.error());
-                auto journalled = journal::writeJournalEntry(conn, changeSet, *encoded);
-                if (!journalled.has_value())
-                    return ll::forwardError(journalled.error());
+                state.journals.push_back(journal::JournalEntryWrite{
+                    changeSet.origin, changeSet.seq, changeSet.hlc, std::move(*encoded)
+                });
             }
 
             CellVersion baseIncoming{ changeSet.hlc.wall, changeSet.hlc.logic, changeSet.origin, 0 };
             bool changed = false;
             for (auto const& row : changeSet.rows) {
-                auto located = tableIndex.find(row.table);
-                if (located == tableIndex.end())
+                auto located = tables.index.find(row.table);
+                if (located == tables.index.end())
                     continue;
-                TableEntry const* entry = located->second;
+                PreparedTable const& table = *located->second;
+                TableEntry const* entry = &table.entry;
 
                 CellVersion incoming = baseIncoming;
                 if (row.hlc.wall != 0) {
@@ -1422,18 +1561,21 @@ namespace LOICollection::data::sync {
                     }
                 }
 
-                auto policy = SyncRuntime::getInstance().tablePolicy(dataset.name, row.table);
-                if (policy == SyncTablePolicy::LocalOnly
-                    || (policy == SyncTablePolicy::SingleWriter
-                        && incoming.node != SyncRuntime::getInstance().tableOwner(dataset.name))) {
+                if (table.policy == SyncTablePolicy::LocalOnly
+                    || (table.policy == SyncTablePolicy::SingleWriter
+                        && incoming.node != table.owner)) {
                     SyncRuntime::getInstance().recordPolicyRejected();
                     continue;
                 }
 
-                auto& versions = versionsByTable[row.table];
+                auto& versions = state.versionsByTable[row.table];
                 ll::Expected<bool> applied = entry->timeFold
-                    ? applyTimeFoldRow(batch, conn, dataset, *entry, row, incoming, retention, versions)
-                    : applyNormalRow(batch, conn, dataset, *entry, row, incoming, retention, versions);
+                    ? applyTimeFoldRow(
+                        batch, conn, dataset, *entry, row, incoming, retention, versions, state
+                    )
+                    : applyNormalRow(
+                        batch, conn, dataset, *entry, row, incoming, retention, versions, state
+                    );
                 if (!applied.has_value())
                     return ll::forwardError(applied.error());
                 if (applied.value()) {
@@ -1445,9 +1587,9 @@ namespace LOICollection::data::sync {
             }
 
             if (updateApplied) {
-                auto applied = journal::writeApplied(conn, changeSet.origin, changeSet.seq);
-                if (!applied.has_value())
-                    return ll::forwardError(applied.error());
+                auto& seq = state.applied[changeSet.origin];
+                if (changeSet.seq > seq)
+                    seq = changeSet.seq;
             }
             return changed;
         }
@@ -1472,12 +1614,21 @@ namespace LOICollection::data::sync {
                 return ll::forwardError(batch.error());
             auto& conn = (*batch)->connection();
 
+            BatchApplyState state;
+            auto preloaded = preloadVersions(conn, list, state.versionsByTable);
+            if (!preloaded.has_value())
+                return ll::forwardError(preloaded.error());
+
             auto applied = applyChangeSetInBatch(
                 dataset, **batch, conn, changeSet, writeJournal, updateApplied,
-                prepared->index, retention
+                *prepared, state, retention
             );
             if (!applied.has_value())
                 return ll::forwardError(applied.error());
+
+            auto flushed = flushBatchState(conn, state);
+            if (!flushed.has_value())
+                return ll::forwardError(flushed.error());
 
             auto committed = (*batch)->commit();
             if (!committed.has_value())
@@ -1519,16 +1670,25 @@ namespace LOICollection::data::sync {
                 return ll::forwardError(batch.error());
             auto& conn = (*batch)->connection();
 
+            BatchApplyState state;
+            auto preloaded = preloadVersions(conn, list, state.versionsByTable);
+            if (!preloaded.has_value())
+                return ll::forwardError(preloaded.error());
+
             bool changed = false;
             for (auto const* changeSet : list) {
                 auto applied = applyChangeSetInBatch(
                     dataset, **batch, conn, *changeSet, writeJournal, updateApplied,
-                    prepared->index, retention
+                    *prepared, state, retention
                 );
                 if (!applied.has_value())
                     return ll::forwardError(applied.error());
                 changed = changed || applied.value();
             }
+
+            auto flushed = flushBatchState(conn, state);
+            if (!flushed.has_value())
+                return ll::forwardError(flushed.error());
 
             auto committed = (*batch)->commit();
             if (!committed.has_value())

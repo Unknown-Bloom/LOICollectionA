@@ -33,6 +33,27 @@ namespace LOICollection::data::sync::journal {
         SQLiteConnection& conn, std::string_view table, std::string_view key,
         std::int32_t slot, CellVersion const& version
     );
+
+    struct CellVersionWrite {
+        std::string_view table;
+        std::string_view key;
+        std::int32_t slot = 0;
+        CellVersion version;
+    };
+
+    struct JournalEntryWrite {
+        OriginId origin = 0;
+        Seq seq = 0;
+        Hlc hlc;
+        std::string payload;
+    };
+
+    LOICOLLECTION_A_NDAPI ll::Expected<void> writeCellVersions(
+        SQLiteConnection& conn, std::span<CellVersionWrite const> writes
+    );
+    LOICOLLECTION_A_NDAPI ll::Expected<void> writeJournalEntries(
+        SQLiteConnection& conn, std::span<JournalEntryWrite const> entries
+    );
     using CellVersionMap = std::unordered_map<std::string, std::vector<std::pair<std::int32_t, CellVersion>>>;
 
     LOICOLLECTION_A_NDAPI ll::Expected<std::vector<std::pair<std::string, CellVersion>>> listTombstones(

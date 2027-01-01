@@ -126,15 +126,66 @@ namespace LOICollection::data::sync::journal {
 
         constexpr std::size_t kCellVersionChunk = 500;
 
-        std::string cellVersionBatchSql() {
-            std::string sql = "SELECT key,col,wall,logic,node,fence FROM _sync_cells WHERE tbl=? AND key IN (";
-            for (std::size_t i = 0; i < kCellVersionChunk; ++i) {
+        std::string const& cellVersionBatchSql() {
+            static const std::string sql = []() {
+                std::string text = "SELECT key,col,wall,logic,node,fence FROM _sync_cells WHERE tbl=? AND key IN (";
+                for (std::size_t i = 0; i < kCellVersionChunk; ++i) {
+                    if (i)
+                        text.push_back(',');
+                    text.push_back('?');
+                }
+                text.push_back(')');
+                return text;
+            }();
+            return sql;
+        }
+
+        constexpr std::size_t kCellVersionUpsertBatch = 64;
+        constexpr std::size_t kJournalInsertBatch = 64;
+
+        std::string cellVersionUpsertSql(std::size_t rows) {
+            std::string sql = "INSERT INTO _sync_cells(tbl,key,col,wall,logic,node,fence) VALUES";
+            for (std::size_t i = 0; i < rows; ++i) {
                 if (i)
                     sql.push_back(',');
-                sql.push_back('?');
+                sql += "(?,?,?,?,?,?,?)";
             }
-            sql.push_back(')');
+            sql += " ON CONFLICT(tbl,key,col) DO UPDATE SET"
+                   " wall=excluded.wall,logic=excluded.logic,node=excluded.node,fence=excluded.fence";
             return sql;
+        }
+
+        std::string const& cellVersionUpsertBatchSql() {
+            static const std::string sql = cellVersionUpsertSql(kCellVersionUpsertBatch);
+            return sql;
+        }
+
+        std::string journalInsertSql(std::size_t rows) {
+            std::string sql = "INSERT OR REPLACE INTO _sync_journal(origin,seq,hlc_wall,hlc_logic,payload) VALUES";
+            for (std::size_t i = 0; i < rows; ++i) {
+                if (i)
+                    sql.push_back(',');
+                sql += "(?,?,?,?,?)";
+            }
+            return sql;
+        }
+
+        std::string const& journalInsertBatchSql() {
+            static const std::string sql = journalInsertSql(kJournalInsertBatch);
+            return sql;
+        }
+
+        void bindCellVersion(
+            SQLite::Statement& stmt, int& index, std::string_view table,
+            std::string_view key, std::int32_t slot, CellVersion const& version
+        ) {
+            stmt.bind(index++, std::string(table));
+            stmt.bind(index++, std::string(key));
+            stmt.bind(index++, static_cast<std::int64_t>(slot));
+            stmt.bind(index++, version.wall);
+            stmt.bind(index++, static_cast<std::int64_t>(version.logic));
+            stmt.bind(index++, static_cast<std::int64_t>(version.node));
+            stmt.bind(index++, static_cast<std::int64_t>(version.fence));
         }
     }
 
@@ -151,7 +202,7 @@ namespace LOICollection::data::sync::journal {
             "wall INTEGER NOT NULL, logic INTEGER NOT NULL, node INTEGER NOT NULL,"
             "fence INTEGER NOT NULL DEFAULT 0,"
             "PRIMARY KEY(tbl, key, col)) WITHOUT ROWID",
-            "CREATE INDEX IF NOT EXISTS idx_sync_cells_tbl_key ON _sync_cells(tbl, key)",
+            "DROP INDEX IF EXISTS idx_sync_cells_tbl_key",
             "CREATE TABLE IF NOT EXISTS _sync_applied("
             "origin INTEGER PRIMARY KEY, seq INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS _sync_schema("
@@ -209,6 +260,117 @@ namespace LOICollection::data::sync::journal {
                 intParam(static_cast<std::int64_t>(version.fence))
             }
         );
+    }
+
+    ll::Expected<void> writeCellVersions(
+        SQLiteConnection& conn, std::span<CellVersionWrite const> writes
+    ) {
+        if (writes.empty())
+            return {};
+
+        std::size_t offset = 0;
+        if (writes.size() >= kCellVersionUpsertBatch) {
+            auto stmt = conn.statements().ensure(
+                "syncCellUpsertBatch64", cellVersionUpsertBatchSql()
+            );
+            if (!stmt)
+                return ll::makeStringError("prepare statement 'syncCellUpsertBatch64' failed");
+            while (writes.size() - offset >= kCellVersionUpsertBatch) {
+                stmt->reset();
+                stmt->clearBindings();
+                int index = 1;
+                for (std::size_t i = 0; i < kCellVersionUpsertBatch; ++i) {
+                    auto const& write = writes[offset + i];
+                    bindCellVersion(*stmt, index, write.table, write.key, write.slot, write.version);
+                }
+                int rc = stmt->tryExecuteStep();
+                stmt->reset();
+                if (rc != SQLITE_DONE)
+                    return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+                offset += kCellVersionUpsertBatch;
+            }
+        }
+        if (offset < writes.size()) {
+            auto stmt = conn.statements().ensure(
+                "syncCellUpsert",
+                "INSERT INTO _sync_cells(tbl,key,col,wall,logic,node,fence) VALUES(?,?,?,?,?,?,?)"
+                " ON CONFLICT(tbl,key,col) DO UPDATE SET"
+                " wall=excluded.wall, logic=excluded.logic, node=excluded.node, fence=excluded.fence"
+            );
+            if (!stmt)
+                return ll::makeStringError("prepare statement 'syncCellUpsert' failed");
+            for (; offset < writes.size(); ++offset) {
+                auto const& write = writes[offset];
+                stmt->reset();
+                stmt->clearBindings();
+                int index = 1;
+                bindCellVersion(*stmt, index, write.table, write.key, write.slot, write.version);
+                int rc = stmt->tryExecuteStep();
+                stmt->reset();
+                if (rc != SQLITE_DONE)
+                    return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+            }
+        }
+        return {};
+    }
+
+    ll::Expected<void> writeJournalEntries(
+        SQLiteConnection& conn, std::span<JournalEntryWrite const> entries
+    ) {
+        if (entries.empty())
+            return {};
+
+        std::size_t offset = 0;
+        if (entries.size() >= kJournalInsertBatch) {
+            auto stmt = conn.statements().ensure(
+                "syncJournalInsertBatch64", journalInsertBatchSql()
+            );
+            if (!stmt)
+                return ll::makeStringError("prepare statement 'syncJournalInsertBatch64' failed");
+            while (entries.size() - offset >= kJournalInsertBatch) {
+                stmt->reset();
+                stmt->clearBindings();
+                int index = 1;
+                for (std::size_t i = 0; i < kJournalInsertBatch; ++i) {
+                    auto const& entry = entries[offset + i];
+                    stmt->bind(index++, static_cast<std::int64_t>(entry.origin));
+                    stmt->bind(index++, static_cast<std::int64_t>(entry.seq));
+                    stmt->bind(index++, entry.hlc.wall);
+                    stmt->bind(index++, static_cast<std::int64_t>(entry.hlc.logic));
+                    stmt->bind(index++, entry.payload);
+                }
+                int rc = stmt->tryExecuteStep();
+                stmt->reset();
+                if (rc != SQLITE_DONE)
+                    return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+                offset += kJournalInsertBatch;
+            }
+        }
+        if (offset < entries.size()) {
+            auto stmt = conn.statements().ensure(
+                "syncJournalInsert",
+                "INSERT OR REPLACE INTO _sync_journal(origin,seq,hlc_wall,hlc_logic,payload)"
+                " VALUES(?,?,?,?,?)"
+            );
+            if (!stmt)
+                return ll::makeStringError("prepare statement 'syncJournalInsert' failed");
+            for (; offset < entries.size(); ++offset) {
+                auto const& entry = entries[offset];
+                stmt->reset();
+                stmt->clearBindings();
+                int index = 1;
+                stmt->bind(index++, static_cast<std::int64_t>(entry.origin));
+                stmt->bind(index++, static_cast<std::int64_t>(entry.seq));
+                stmt->bind(index++, entry.hlc.wall);
+                stmt->bind(index++, static_cast<std::int64_t>(entry.hlc.logic));
+                stmt->bind(index++, entry.payload);
+                int rc = stmt->tryExecuteStep();
+                stmt->reset();
+                if (rc != SQLITE_DONE)
+                    return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+            }
+        }
+        return {};
     }
 
     ll::Expected<void> writeChangeSet(
@@ -316,7 +478,7 @@ namespace LOICollection::data::sync::journal {
         CellVersionMap out;
         if (keys.empty())
             return out;
-        auto sql = cellVersionBatchSql();
+        auto const& sql = cellVersionBatchSql();
         for (std::size_t offset = 0; offset < keys.size(); offset += kCellVersionChunk) {
             std::size_t count = keys.size() - offset;
             if (count > kCellVersionChunk)
