@@ -109,6 +109,30 @@ namespace json_sync_test_support {
         return total;
     }
 
+    inline ll::Expected<std::vector<LOICollection::data::sync::RowChange>> jsSnapshotAll(
+        LOICollection::data::sync::ISyncSource& source,
+        LOICollection::data::sync::DatasetState& dataset,
+        LOICollection::data::sync::OriginId origin,
+        std::size_t pageSize = 64
+    ) {
+        std::vector<LOICollection::data::sync::RowChange> out;
+        std::string afterKey;
+        for (;;) {
+            auto page = source.snapshotPage(dataset, origin, afterKey, pageSize);
+            if (!page.has_value())
+                return ll::forwardError(page.error());
+            std::size_t count = page.value().rows.size();
+            if (count == 0)
+                break;
+            for (auto& row : page.value().rows)
+                out.push_back(std::move(row));
+            if (count < pageSize || page.value().nextKey.empty())
+                break;
+            afterKey = page.value().nextKey;
+        }
+        return out;
+    }
+
     inline bool jsHasArrayItem(nlohmann::ordered_json const& arr, std::string const& item) {
         if (!arr.is_array())
             return false;
@@ -212,7 +236,7 @@ TEST(JsonDatasetSyncTest, CdkLocalDiffAndJournalTrim) {
     ASSERT_FALSE(extents->empty());
     EXPECT_EQ((*extents)[0].origin, 1u);
 
-    auto snap = env.source->snapshot(*ds, 1);
+    auto snap = jsSnapshotAll(*env.source, *ds, 1);
     ASSERT_TRUE(snap.has_value());
     bool foundTombstone = false;
     for (auto const& row : *snap)
@@ -313,7 +337,7 @@ TEST(JsonDatasetSyncTest, InvalidRowsSkippedWithoutBlockingSeq) {
     ASSERT_EQ(extentRows.size(), 6u);
     EXPECT_EQ(extentRows.back().key, "/ok");
 
-    auto cells = env.source->snapshot(*ds, 2);
+    auto cells = jsSnapshotAll(*env.source, *ds, 2);
     ASSERT_TRUE(cells.has_value());
     ASSERT_EQ(cells->size(), 1u);
     EXPECT_EQ((*cells)[0].key, "/ok");
@@ -345,7 +369,7 @@ TEST(JsonDatasetSyncTest, SnapshotServesOnlyRequestedOriginWithVersions) {
     });
     ASSERT_TRUE(env.source->applyBatch(*ds, secondSet, false, true).has_value());
 
-    auto first = env.source->snapshot(*ds, 1);
+    auto first = jsSnapshotAll(*env.source, *ds, 1);
     ASSERT_TRUE(first.has_value());
     ASSERT_EQ(first->size(), 1u);
     EXPECT_EQ((*first)[0].key, "/one");
@@ -357,7 +381,7 @@ TEST(JsonDatasetSyncTest, SnapshotServesOnlyRequestedOriginWithVersions) {
         EXPECT_EQ(version.wall, 5000);
     }
 
-    auto second = env.source->snapshot(*ds, 2);
+    auto second = jsSnapshotAll(*env.source, *ds, 2);
     ASSERT_TRUE(second.has_value());
     ASSERT_EQ(second->size(), 1u);
     EXPECT_EQ((*second)[0].key, "/two");
@@ -368,7 +392,7 @@ TEST(JsonDatasetSyncTest, SnapshotServesOnlyRequestedOriginWithVersions) {
         EXPECT_EQ(version.wall, 5001);
     }
 
-    auto none = env.source->snapshot(*ds, 3);
+    auto none = jsSnapshotAll(*env.source, *ds, 3);
     ASSERT_TRUE(none.has_value());
     EXPECT_TRUE(none->empty());
 }
@@ -407,8 +431,8 @@ TEST(JsonDatasetSyncTest, SnapshotAndAppliedWatermarksConverge) {
     for (auto const& cs : localJournal.value())
         ASSERT_TRUE(replica.applyBatch(dsReplica, cs, true, true).has_value());
 
-    auto snapA = env.source->snapshot(*ds, 1);
-    auto snapB = replica.snapshot(dsReplica, 1);
+    auto snapA = jsSnapshotAll(*env.source, *ds, 1);
+    auto snapB = jsSnapshotAll(replica, dsReplica, 1);
     ASSERT_TRUE(snapA.has_value());
     ASSERT_TRUE(snapB.has_value());
     EXPECT_EQ(snapA->size(), snapB->size());
@@ -502,7 +526,7 @@ TEST(JsonDatasetSyncTest, PlayerDataStashClaimAndFallbackMigration) {
     SyncRuntime::getInstance().claimPlayer("67890", uuid2);
 
     EXPECT_EQ(storage2->get<int>("score").value_or(0), 7);
-    auto snap = env.source->snapshot(*ds, 1);
+    auto snap = jsSnapshotAll(*env.source, *ds, 1);
     ASSERT_TRUE(snap.has_value());
     bool foundCanonicalM = false;
     for (auto const& row : *snap) {
@@ -510,4 +534,58 @@ TEST(JsonDatasetSyncTest, PlayerDataStashClaimAndFallbackMigration) {
             foundCanonicalM = true;
     }
     EXPECT_TRUE(foundCanonicalM);
+}
+
+TEST(JsonDatasetSyncTest, SnapshotPaginationMatchesWhole) {
+    using namespace LOICollection::data::sync;
+    using namespace json_sync_test_support;
+
+    JsonSyncEnv env("snapshot-pages", 1);
+    ASSERT_TRUE(env.source != nullptr) << env.error;
+    auto* ds = env.dataset("json:notice");
+    ASSERT_NE(ds, nullptr);
+
+    std::vector<RowChange> rows;
+    for (int i = 1; i <= 5; ++i)
+        rows.push_back(jsUpsertRow(
+            "notice.json", "/k" + std::to_string(i), 0, nlohmann::ordered_json(i).dump()
+        ));
+    rows.push_back(jsDeleteRow("notice.json", "/k3"));
+    rows.push_back(jsDeleteRow("notice.json", "/k5"));
+    auto cs = jsMakeChangeSet(1, 1, 5000, rows);
+    ASSERT_TRUE(env.source->applyBatch(*ds, cs, false, true).has_value());
+
+    auto full = jsSnapshotAll(*env.source, *ds, 1, 100);
+    ASSERT_TRUE(full.has_value()) << full.error().message();
+    ASSERT_EQ(full->size(), 5u);
+    EXPECT_EQ((*full)[0].key, "/k1");
+    EXPECT_EQ((*full)[2].key, "/k3");
+    EXPECT_EQ((*full)[2].kind, ChangeKind::Delete);
+    EXPECT_EQ((*full)[4].key, "/k5");
+    EXPECT_EQ((*full)[4].kind, ChangeKind::Delete);
+
+    std::vector<std::size_t> sizes = { 1, 2, 3, 7 };
+    for (std::size_t pageSize : sizes) {
+        auto paged = jsSnapshotAll(*env.source, *ds, 1, pageSize);
+        ASSERT_TRUE(paged.has_value()) << paged.error().message();
+        ASSERT_EQ(paged->size(), full->size());
+        for (std::size_t i = 0; i < paged->size(); ++i) {
+            EXPECT_EQ((*paged)[i].table, (*full)[i].table);
+            EXPECT_EQ((*paged)[i].key, (*full)[i].key);
+            EXPECT_EQ((*paged)[i].kind, (*full)[i].kind);
+            EXPECT_EQ((*paged)[i].origin, (*full)[i].origin);
+            EXPECT_EQ((*paged)[i].hlc.wall, (*full)[i].hlc.wall);
+            EXPECT_EQ((*paged)[i].cells.size(), (*full)[i].cells.size());
+            EXPECT_EQ((*paged)[i].versions.size(), (*full)[i].versions.size());
+        }
+    }
+
+    auto firstPage = env.source->snapshotPage(*ds, 1, "", 2);
+    ASSERT_TRUE(firstPage.has_value());
+    EXPECT_EQ(firstPage->rows.size(), 2u);
+    EXPECT_FALSE(firstPage->nextKey.empty());
+    auto emptyPage = env.source->snapshotPage(*ds, 99, "", 2);
+    ASSERT_TRUE(emptyPage.has_value());
+    EXPECT_TRUE(emptyPage->rows.empty());
+    EXPECT_TRUE(emptyPage->nextKey.empty());
 }

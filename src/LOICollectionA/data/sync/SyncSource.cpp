@@ -68,7 +68,9 @@ namespace LOICollection::data::sync {
         return source_detail_ns::unsupported();
     }
 
-    ll::Expected<std::vector<RowChange>> ISyncSource::snapshot(DatasetState&, OriginId) {
+    ll::Expected<SnapshotPage> ISyncSource::snapshotPage(
+        DatasetState&, OriginId, std::string const&, std::size_t
+    ) {
         return source_detail_ns::unsupported();
     }
 

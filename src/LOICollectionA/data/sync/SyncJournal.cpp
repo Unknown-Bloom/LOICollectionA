@@ -123,6 +123,19 @@ namespace LOICollection::data::sync::journal {
                 return ll::makeStringError(std::string(conn.database().getErrorMsg()));
             return out;
         }
+
+        constexpr std::size_t kCellVersionChunk = 500;
+
+        std::string cellVersionBatchSql() {
+            std::string sql = "SELECT key,col,wall,logic,node FROM _sync_cells WHERE tbl=? AND key IN (";
+            for (std::size_t i = 0; i < kCellVersionChunk; ++i) {
+                if (i)
+                    sql.push_back(',');
+                sql.push_back('?');
+            }
+            sql.push_back(')');
+            return sql;
+        }
     }
 
     using namespace detail;
@@ -137,6 +150,7 @@ namespace LOICollection::data::sync::journal {
             "tbl TEXT NOT NULL, key TEXT NOT NULL, col INTEGER NOT NULL,"
             "wall INTEGER NOT NULL, logic INTEGER NOT NULL, node INTEGER NOT NULL,"
             "PRIMARY KEY(tbl, key, col)) WITHOUT ROWID",
+            "CREATE INDEX IF NOT EXISTS idx_sync_cells_tbl_key ON _sync_cells(tbl, key)",
             "CREATE TABLE IF NOT EXISTS _sync_applied("
             "origin INTEGER PRIMARY KEY, seq INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS _sync_schema("
@@ -228,35 +242,6 @@ namespace LOICollection::data::sync::journal {
         return {};
     }
 
-    ll::Expected<std::vector<std::pair<std::int32_t, CellVersion>>> readCellVersions(
-        SQLiteConnection& conn, std::string_view table, std::string_view key
-    ) {
-        auto stmt = conn.statements().ensure(
-            "syncVersionsRead",
-            "SELECT col,wall,logic,node FROM _sync_cells WHERE tbl=? AND key=?"
-        );
-        if (!stmt)
-            return ll::makeStringError("prepare statement 'syncVersionsRead' failed");
-
-        stmt->reset();
-        stmt->bind(1, std::string(table));
-        stmt->bind(2, std::string(key));
-
-        std::vector<std::pair<std::int32_t, CellVersion>> out;
-        int rc = 0;
-        while ((rc = stmt->tryExecuteStep()) == SQLITE_ROW) {
-            CellVersion version;
-            version.wall = stmt->getColumn(1).getInt64();
-            version.logic = static_cast<std::uint32_t>(stmt->getColumn(2).getInt64());
-            version.node = static_cast<NodeId>(stmt->getColumn(3).getInt64());
-            out.emplace_back(static_cast<std::int32_t>(stmt->getColumn(0).getInt64()), version);
-        }
-        stmt->reset();
-        if (rc != SQLITE_DONE)
-            return ll::makeStringError(std::string(conn.database().getErrorMsg()));
-
-        return out;
-    }
 
     ll::Expected<CellVersionMap> listCellVersions(BlockStore& store, std::string_view table) {
         BlockProp param{ 0, PayloadType::Text, 0, 0.0, std::string(table) };
@@ -277,6 +262,86 @@ namespace LOICollection::data::sync::journal {
         );
         if (!result.has_value())
             return ll::forwardError(result.error());
+        return out;
+    }
+
+    ll::Expected<CellVersionMap> readCellVersionsBatch(
+        SQLiteConnection& conn, std::string_view table, std::span<const std::string> keys
+    ) {
+        CellVersionMap out;
+        if (keys.empty())
+            return out;
+        auto stmt = conn.statements().ensure("syncCellVersionsBatchConn", cellVersionBatchSql());
+        if (!stmt)
+            return ll::makeStringError("prepare statement 'syncCellVersionsBatchConn' failed");
+        for (std::size_t offset = 0; offset < keys.size(); offset += kCellVersionChunk) {
+            std::size_t count = keys.size() - offset;
+            if (count > kCellVersionChunk)
+                count = kCellVersionChunk;
+            stmt->reset();
+            stmt->clearBindings();
+            stmt->bind(1, std::string(table));
+            for (std::size_t i = 0; i < kCellVersionChunk; ++i)
+                stmt->bind(
+                    static_cast<int>(i + 2),
+                    keys[offset + (i < count ? i : count - 1)]
+                );
+            int rc = 0;
+            while ((rc = stmt->tryExecuteStep()) == SQLITE_ROW) {
+                std::string key = stmt->getColumn(0).getString();
+                CellVersion version;
+                version.wall = stmt->getColumn(2).getInt64();
+                version.logic = static_cast<std::uint32_t>(stmt->getColumn(3).getInt64());
+                version.node = static_cast<NodeId>(stmt->getColumn(4).getInt64());
+                out[key].emplace_back(
+                    static_cast<std::int32_t>(stmt->getColumn(1).getInt64()), version
+                );
+            }
+            if (rc != SQLITE_DONE) {
+                stmt->reset();
+                return ll::makeStringError(std::string(conn.database().getErrorMsg()));
+            }
+        }
+        return out;
+    }
+
+    ll::Expected<CellVersionMap> readCellVersionsBatch(
+        BlockStore& store, std::string_view table, std::span<const std::string> keys
+    ) {
+        CellVersionMap out;
+        if (keys.empty())
+            return out;
+        auto sql = cellVersionBatchSql();
+        for (std::size_t offset = 0; offset < keys.size(); offset += kCellVersionChunk) {
+            std::size_t count = keys.size() - offset;
+            if (count > kCellVersionChunk)
+                count = kCellVersionChunk;
+            std::vector<BlockProp> params;
+            params.reserve(kCellVersionChunk + 1);
+            params.push_back(BlockProp{ 0, PayloadType::Text, 0, 0.0, std::string(table) });
+            for (std::size_t i = 0; i < kCellVersionChunk; ++i)
+                params.push_back(BlockProp{
+                    0, PayloadType::Text, 0, 0.0,
+                    keys[offset + (i < count ? i : count - 1)]
+                });
+            auto result = store.withQuery(
+                "syncCellVersionsBatchStore",
+                sql,
+                params,
+                [&](SQLite::Statement& statement) {
+                    std::string key = statement.getColumn(0).getString();
+                    CellVersion version;
+                    version.wall = statement.getColumn(2).getInt64();
+                    version.logic = static_cast<std::uint32_t>(statement.getColumn(3).getInt64());
+                    version.node = static_cast<NodeId>(statement.getColumn(4).getInt64());
+                    out[key].emplace_back(
+                        static_cast<std::int32_t>(statement.getColumn(1).getInt64()), version
+                    );
+                }
+            );
+            if (!result.has_value())
+                return ll::forwardError(result.error());
+        }
         return out;
     }
 

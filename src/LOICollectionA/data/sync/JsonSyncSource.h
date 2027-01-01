@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -74,8 +75,9 @@ namespace LOICollection::data::sync {
             DatasetState& dataset, ChangeSet const& changeSet,
             bool writeJournal, bool updateApplied
         ) override;
-        LOICOLLECTION_A_NDAPI ll::Expected<std::vector<RowChange>> snapshot(
-            DatasetState& dataset, OriginId onlyOrigin
+        LOICOLLECTION_A_NDAPI ll::Expected<SnapshotPage> snapshotPage(
+            DatasetState& dataset, OriginId onlyOrigin,
+            std::string const& afterKey, std::size_t limit
         ) override;
 
     private:

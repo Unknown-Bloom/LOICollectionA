@@ -49,6 +49,7 @@ namespace LOICollection::data::sync {
     namespace service_detail {
         constexpr std::size_t kMaxQueueBytes = 8u << 20;
         constexpr std::size_t kSnapshotRowsPerChunk = 256;
+        constexpr std::size_t kSnapshotPageSize = 256;
         constexpr std::size_t kSnapshotChunkBytes = 180u << 10;
         constexpr std::size_t kChangeBatchRows = 64;
         constexpr std::size_t kHandshakeMaxFrameBytes = 64u << 10;
@@ -2121,43 +2122,56 @@ namespace LOICollection::data::sync {
                 + "' to node " + std::to_string(conn->nodeId)
             );
 
-            auto rows = src->snapshot(*dataset, this->config.nodeId);
-            if (!rows.has_value()) {
-                this->runtime.logWarn(
-                    "DatabaseSync snapshot for '" + dataset->name + "' failed: " + rows.error().message()
+            std::string afterKey;
+            for (;;) {
+                auto page = src->snapshotPage(
+                    *dataset, this->config.nodeId, afterKey, kSnapshotPageSize
                 );
-                return;
-            }
-
-            std::size_t offset = 0;
-            while (offset < rows->size()) {
-                ChangeSet chunk;
-                chunk.origin = this->config.nodeId;
-                chunk.seq = 0;
-                chunk.hlc = this->runtime.nextHlc(dataset->name);
-                std::size_t bytes = 0;
-                while (offset < rows->size()
-                       && chunk.rows.size() < kSnapshotRowsPerChunk
-                       && bytes < kSnapshotChunkBytes) {
-                    bytes += approximateRowBytes((*rows)[offset]);
-                    chunk.rows.push_back(std::move((*rows)[offset]));
-                    ++offset;
+                if (!page.has_value()) {
+                    this->runtime.logWarn(
+                        "DatabaseSync snapshot for '" + dataset->name + "' failed: "
+                        + page.error().message()
+                    );
+                    return;
                 }
-                signChangeSet(dataset->name, chunk, this->identity);
+                auto& rows = page.value().rows;
+                if (rows.empty())
+                    break;
+                std::size_t offset = 0;
+                while (offset < rows.size()) {
+                    ChangeSet chunk;
+                    chunk.origin = this->config.nodeId;
+                    chunk.seq = 0;
+                    chunk.hlc = this->runtime.nextHlc(dataset->name);
+                    std::size_t bytes = 0;
+                    while (offset < rows.size()
+                           && chunk.rows.size() < kSnapshotRowsPerChunk
+                           && bytes < kSnapshotChunkBytes) {
+                        bytes += approximateRowBytes(rows[offset]);
+                        chunk.rows.push_back(std::move(rows[offset]));
+                        ++offset;
+                    }
+                    signChangeSet(dataset->name, chunk, this->identity);
 
-                SyncMessage chunkMessage;
-                chunkMessage.dataset = dataset->name;
-                chunkMessage.nodeId = this->config.nodeId;
-                chunkMessage.origin = this->config.nodeId;
-                chunkMessage.valueA = token;
-                {
-                    std::lock_guard lock(this->controlMutex);
-                    chunkMessage.term = this->term;
-                    chunkMessage.epoch = this->epoch;
-                    chunkMessage.leaderId = this->leaderId;
+                    SyncMessage chunkMessage;
+                    chunkMessage.dataset = dataset->name;
+                    chunkMessage.nodeId = this->config.nodeId;
+                    chunkMessage.origin = this->config.nodeId;
+                    chunkMessage.valueA = token;
+                    {
+                        std::lock_guard lock(this->controlMutex);
+                        chunkMessage.term = this->term;
+                        chunkMessage.epoch = this->epoch;
+                        chunkMessage.leaderId = this->leaderId;
+                    }
+                    chunkMessage.changeSets.push_back(std::move(chunk));
+                    this->sendMessage(conn, MessageType::SnapshotChunk, std::move(chunkMessage));
                 }
-                chunkMessage.changeSets.push_back(std::move(chunk));
-                this->sendMessage(conn, MessageType::SnapshotChunk, std::move(chunkMessage));
+                if (rows.size() < kSnapshotPageSize)
+                    break;
+                if (page.value().nextKey.empty())
+                    break;
+                afterKey = page.value().nextKey;
             }
 
             SyncMessage end;

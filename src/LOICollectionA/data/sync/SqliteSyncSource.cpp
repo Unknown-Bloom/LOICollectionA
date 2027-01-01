@@ -9,6 +9,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -135,6 +136,19 @@ namespace LOICollection::data::sync::source {
                 if (col == slot)
                     return version;
             return {};
+        }
+
+        void rememberVersion(
+            std::vector<std::pair<std::int32_t, CellVersion>>& versions,
+            std::int32_t slot, CellVersion const& version
+        ) {
+            for (auto& [col, existing] : versions) {
+                if (col == slot) {
+                    existing = version;
+                    return;
+                }
+            }
+            versions.emplace_back(slot, version);
         }
 
         std::optional<Hlc> retentionHlcOf(DatasetState& dataset) {
@@ -559,17 +573,16 @@ namespace LOICollection::data::sync::source {
 
         ll::Expected<bool> applyNormalRow(
             WriteBatch& batch, SQLiteConnection& conn, DatasetState& dataset, TableEntry const& entry,
-            RowChange const& row, CellVersion incoming, std::optional<Hlc> const& retention
+            RowChange const& row, CellVersion incoming, std::optional<Hlc> const& retention,
+            CellVersionMap& versionsByKey
         ) {
             auto const& schema = entry.schema;
             auto core = *entry.core;
             std::string physical = resolvePhysicalKey(schema, row.key);
             CellVersion incomingVersion = incoming;
 
-            auto versions = journal::readCellVersions(conn, row.table, row.key);
-            if (!versions.has_value())
-                return ll::forwardError(versions.error());
-            auto tombstone = findVersion(*versions, -1);
+            auto& versions = versionsByKey[row.key];
+            auto tombstone = findVersion(versions, -1);
 
             if (row.kind == ChangeKind::Delete || row.kind == ChangeKind::Clear) {
                 if (!wins(incomingVersion, tombstone))
@@ -583,6 +596,7 @@ namespace LOICollection::data::sync::source {
                 auto written = journal::writeCellVersion(conn, row.table, row.key, -1, incomingVersion);
                 if (!written.has_value())
                     return ll::forwardError(written.error());
+                rememberVersion(versions, -1, incomingVersion);
 
                 auto newer = hasNewerCell(conn, row.table, row.key, incomingVersion);
                 if (!newer.has_value())
@@ -620,7 +634,7 @@ namespace LOICollection::data::sync::source {
                 if (slot >= schema.columns.size())
                     continue;
 
-                auto existing = findVersion(*versions, static_cast<std::int32_t>(slot));
+                auto existing = findVersion(versions, static_cast<std::int32_t>(slot));
                 if (existing.has_value() && !wins(cellVersion, existing))
                     continue;
                 if (!existing.has_value() && retention.has_value()
@@ -651,6 +665,7 @@ namespace LOICollection::data::sync::source {
                 );
                 if (!versioned.has_value())
                     return ll::forwardError(versioned.error());
+                rememberVersion(versions, static_cast<std::int32_t>(slot), version);
             }
 
             return true;
@@ -658,7 +673,8 @@ namespace LOICollection::data::sync::source {
 
         ll::Expected<bool> applyTimeFoldRow(
             WriteBatch& batch, SQLiteConnection& conn, DatasetState& dataset, TableEntry const& entry,
-            RowChange const& row, CellVersion incoming, std::optional<Hlc> const& retention
+            RowChange const& row, CellVersion incoming, std::optional<Hlc> const& retention,
+            CellVersionMap& versionsByKey
         ) {
             auto const& schema = entry.schema;
             auto& store = *dataset.store;
@@ -671,10 +687,8 @@ namespace LOICollection::data::sync::source {
             if (!columns.has_value())
                 return ll::forwardError(columns.error());
 
-            auto versions = journal::readCellVersions(conn, row.table, row.key);
-            if (!versions.has_value())
-                return ll::forwardError(versions.error());
-            auto tombstone = findVersion(*versions, -1);
+            auto& versions = versionsByKey[row.key];
+            auto tombstone = findVersion(versions, -1);
 
             if (row.kind == ChangeKind::Delete || row.kind == ChangeKind::Clear) {
                 if (!wins(incoming, tombstone))
@@ -688,6 +702,7 @@ namespace LOICollection::data::sync::source {
                 auto written = journal::writeCellVersion(conn, row.table, row.key, -1, incoming);
                 if (!written.has_value())
                     return ll::forwardError(written.error());
+                rememberVersion(versions, -1, incoming);
 
                 auto newer = hasNewerCell(conn, row.table, row.key, incoming);
                 if (!newer.has_value())
@@ -721,7 +736,7 @@ namespace LOICollection::data::sync::source {
                 if (slot >= schema.columns.size())
                     continue;
 
-                auto existing = findVersion(*versions, static_cast<std::int32_t>(slot));
+                auto existing = findVersion(versions, static_cast<std::int32_t>(slot));
                 if (existing.has_value() && !wins(incoming, existing))
                     continue;
                 if (!existing.has_value() && retention.has_value()
@@ -751,6 +766,7 @@ namespace LOICollection::data::sync::source {
                 );
                 if (!versioned.has_value())
                     return ll::forwardError(versioned.error());
+                rememberVersion(versions, static_cast<std::int32_t>(slot), incoming);
             }
 
             return true;
@@ -901,36 +917,11 @@ namespace LOICollection::data::sync {
         return source::applyChangeSet(dataset, changeSet, writeJournal, updateApplied);
     }
 
-    ll::Expected<std::vector<RowChange>> SqliteSyncSource::snapshot(
-        DatasetState& dataset, OriginId onlyOrigin
+    ll::Expected<SnapshotPage> SqliteSyncSource::snapshotPage(
+        DatasetState& dataset, OriginId onlyOrigin,
+        std::string const& afterKey, std::size_t limit
     ) {
-        std::vector<RowChange> out;
-        if (dataset.store == nullptr)
-            return ll::makeStringError("sync dataset store is missing");
-
-        std::vector<std::string> tableNames;
-        for (auto const& [tableName, schema] : SyncRuntime::getInstance().tableList(dataset.name))
-            tableNames.push_back(tableName);
-        auto storedSchemas = journal::listSchemas(*dataset.store);
-        if (storedSchemas.has_value()) {
-            for (auto const& schema : storedSchemas.value()) {
-                if (std::find(tableNames.begin(), tableNames.end(), schema.name) == tableNames.end())
-                    tableNames.push_back(schema.name);
-            }
-        }
-
-        for (auto const& tableName : tableNames) {
-            auto rows = source::snapshotTable(dataset, tableName, onlyOrigin);
-            if (!rows.has_value()) {
-                SyncRuntime::getInstance().logWarn(
-                    "DatabaseSync snapshot table '" + tableName + "' failed: " + rows.error().message()
-                );
-                continue;
-            }
-            for (auto& row : *rows)
-                out.push_back(std::move(row));
-        }
-        return out;
+        return source::snapshotPage(dataset, onlyOrigin, afterKey, limit);
     }
 
     namespace source {
@@ -1005,6 +996,23 @@ namespace LOICollection::data::sync {
                 return ll::forwardError(batch.error());
 
             auto& conn = (*batch)->connection();
+            std::unordered_map<std::string, std::vector<std::string>> keysByTable;
+            std::unordered_map<std::string, std::unordered_set<std::string>> seenByTable;
+            for (auto const& row : changeSet.rows) {
+                auto& seen = seenByTable[row.table];
+                if (seen.insert(row.key).second)
+                    keysByTable[row.table].push_back(row.key);
+            }
+            std::unordered_map<std::string, CellVersionMap> versionsByTable;
+            for (auto const& table : tableNames) {
+                std::vector<std::string> emptyKeys;
+                auto keyIt = keysByTable.find(table);
+                auto const& keys = keyIt == keysByTable.end() ? emptyKeys : keyIt->second;
+                auto loaded = journal::readCellVersionsBatch(conn, table, keys);
+                if (!loaded.has_value())
+                    return ll::forwardError(loaded.error());
+                versionsByTable.emplace(table, std::move(loaded.value()));
+            }
             if (writeJournal) {
                 auto encoded = encodeChangeSet(changeSet);
                 if (!encoded.has_value())
@@ -1030,9 +1038,10 @@ namespace LOICollection::data::sync {
                 if (row.origin != 0)
                     incoming.node = row.origin;
 
+                auto& versions = versionsByTable[row.table];
                 ll::Expected<bool> applied = entry->timeFold
-                    ? applyTimeFoldRow(**batch, conn, dataset, *entry, row, incoming, retention)
-                    : applyNormalRow(**batch, conn, dataset, *entry, row, incoming, retention);
+                    ? applyTimeFoldRow(**batch, conn, dataset, *entry, row, incoming, retention, versions)
+                    : applyNormalRow(**batch, conn, dataset, *entry, row, incoming, retention, versions);
                 if (!applied.has_value())
                     return ll::forwardError(applied.error());
                 if (applied.value())
@@ -1380,5 +1389,371 @@ namespace LOICollection::data::sync {
                 return ll::forwardError(appended.error());
             return out;
         }
+        namespace detail {
+            std::string encodeSnapshotCursor(std::string_view table, std::string_view key) {
+                std::string out = std::to_string(table.size());
+                out.push_back(':');
+                out.append(table);
+                out.append(key);
+                return out;
+            }
+
+            bool decodeSnapshotCursor(
+                std::string const& cursor, std::string& table, std::string& key
+            ) {
+                auto colon = cursor.find(':');
+                if (colon == std::string::npos || colon == 0 || colon > 10)
+                    return false;
+                std::size_t len = 0;
+                auto [ptr, ec] = std::from_chars(
+                    cursor.data(), cursor.data() + colon, len
+                );
+                if (ec != std::errc() || ptr != cursor.data() + colon)
+                    return false;
+                if (cursor.size() < colon + 1 + len)
+                    return false;
+                table = cursor.substr(colon + 1, len);
+                key = cursor.substr(colon + 1 + len);
+                return true;
+            }
+
+            ll::Expected<std::vector<std::string>> snapshotTableNames(DatasetState& dataset) {
+                std::vector<std::string> tables;
+                for (auto const& entry : SyncRuntime::getInstance().tableList(dataset.name)) {
+                    if (std::find(tables.begin(), tables.end(), entry.first) == tables.end())
+                        tables.push_back(entry.first);
+                }
+                auto stored = journal::listSchemas(*dataset.store);
+                if (!stored.has_value())
+                    return ll::forwardError(stored.error());
+                for (auto const& schema : stored.value()) {
+                    if (std::find(tables.begin(), tables.end(), schema.name) == tables.end())
+                        tables.push_back(schema.name);
+                }
+                std::sort(tables.begin(), tables.end());
+                return tables;
+            }
+
+            struct SnapshotLiveKey {
+                std::string physical;
+                std::string logical;
+            };
+
+            struct SnapshotTombstone {
+                std::string key;
+                CellVersion version;
+            };
+
+            ll::Expected<std::vector<SnapshotLiveKey>> snapshotLiveKeys(
+                DatasetState& dataset, TableEntry const& entry, std::string const& table,
+                OriginId onlyOrigin, std::string const& afterKey, std::size_t limit
+            ) {
+                std::vector<SnapshotLiveKey> out;
+                BlockId rootId = 0;
+                std::string keyExpr = "b.name";
+                std::string sideName;
+                if (entry.timeFold) {
+                    auto root = dataset.store->idOf(0, timeFoldRootName(table));
+                    if (!root.has_value())
+                        return ll::forwardError(root.error());
+                    if (!root->has_value())
+                        return out;
+                    rootId = **root;
+                } else {
+                    if (!entry.core.has_value())
+                        return ll::makeStringError("sync table has no typed core: " + table);
+                    auto core = *entry.core;
+                    rootId = core.root();
+                    if (rootId == 0)
+                        return ll::makeStringError("sync table root is missing: " + table);
+                    if (auto slot = entry.schema.rowXuidSlot(); slot.has_value()) {
+                        sideName = sideTableOf(rootId);
+                        std::string column = quoteIdent(entry.schema.columns[*slot].name);
+                        keyExpr = "CASE WHEN COALESCE(s." + column + ",'')<>''"
+                                  " THEN 'x:'||s." + column
+                                  + " ELSE 'l:"
+                                  + std::to_string(SyncRuntime::getInstance().config().nodeId)
+                                  + ":'||b.name END";
+                    }
+                }
+                std::string sql = "SELECT b.name, " + keyExpr + " AS k FROM block b";
+                if (!sideName.empty())
+                    sql += " LEFT JOIN " + quoteIdent(sideName) + " s ON s.id=b.id";
+                sql += " WHERE b.parent=? AND b.kind=? AND b.state<8 AND (" + keyExpr + ")>?";
+                std::vector<BlockProp> params;
+                params.push_back(intCell(0, static_cast<std::int64_t>(rootId)));
+                params.push_back(intCell(0, static_cast<std::int64_t>(kTypedRowKind)));
+                params.push_back(textCell(0, afterKey));
+                if (onlyOrigin != 0) {
+                    sql += " AND EXISTS (SELECT 1 FROM _sync_cells c WHERE c.tbl=? AND c.key=("
+                        + keyExpr + ") AND c.col>=0 AND c.node=?)";
+                    params.push_back(textCell(0, table));
+                    params.push_back(intCell(0, static_cast<std::int64_t>(onlyOrigin)));
+                }
+                sql += " ORDER BY k LIMIT ?";
+                params.push_back(intCell(0, static_cast<std::int64_t>(limit)));
+                auto result = dataset.store->withQuery(
+                    "syncSnapLive:" + table, sql, params,
+                    [&](SQLite::Statement& statement) {
+                        SnapshotLiveKey key;
+                        key.physical = statement.getColumn(0).getString();
+                        key.logical = statement.getColumn(1).getString();
+                        out.push_back(std::move(key));
+                    }
+                );
+                if (!result.has_value())
+                    return ll::forwardError(result.error());
+                return out;
+            }
+
+            ll::Expected<std::vector<SnapshotTombstone>> snapshotTombstones(
+                BlockStore& store, std::string const& table, OriginId onlyOrigin,
+                std::string const& afterKey, std::size_t limit
+            ) {
+                std::vector<SnapshotTombstone> out;
+                if (onlyOrigin == 0 || limit == 0)
+                    return out;
+                std::vector<BlockProp> params;
+                params.push_back(textCell(0, table));
+                params.push_back(intCell(0, static_cast<std::int64_t>(onlyOrigin)));
+                params.push_back(textCell(0, afterKey));
+                params.push_back(intCell(0, static_cast<std::int64_t>(limit)));
+                auto result = store.withQuery(
+                    "syncSnapTombs:" + table,
+                    "SELECT key,wall,logic,node FROM _sync_cells"
+                    " WHERE tbl=? AND col=-1 AND node=? AND key>? ORDER BY key LIMIT ?",
+                    params,
+                    [&](SQLite::Statement& statement) {
+                        SnapshotTombstone tomb;
+                        tomb.key = statement.getColumn(0).getString();
+                        tomb.version.wall = statement.getColumn(1).getInt64();
+                        tomb.version.logic = static_cast<std::uint32_t>(statement.getColumn(2).getInt64());
+                        tomb.version.node = static_cast<NodeId>(statement.getColumn(3).getInt64());
+                        out.push_back(std::move(tomb));
+                    }
+                );
+                if (!result.has_value())
+                    return ll::forwardError(result.error());
+                return out;
+            }
+
+            ll::Expected<std::vector<RowChange>> snapshotTablePage(
+                DatasetState& dataset, TableEntry const& entry, std::string const& table,
+                OriginId onlyOrigin, std::string const& afterKey, std::size_t limit
+            ) {
+                std::vector<RowChange> out;
+                if (limit == 0)
+                    return out;
+                auto lives = snapshotLiveKeys(dataset, entry, table, onlyOrigin, afterKey, limit);
+                if (!lives.has_value())
+                    return ll::forwardError(lives.error());
+                auto tombs = snapshotTombstones(*dataset.store, table, onlyOrigin, afterKey, limit);
+                if (!tombs.has_value())
+                    return ll::forwardError(tombs.error());
+                if (lives->empty() && tombs->empty())
+                    return out;
+
+                std::vector<std::string> liveKeys;
+                liveKeys.reserve(lives->size());
+                for (auto const& live : *lives)
+                    liveKeys.push_back(live.logical);
+                auto versions = journal::readCellVersionsBatch(*dataset.store, table, liveKeys);
+                if (!versions.has_value())
+                    return ll::forwardError(versions.error());
+                auto versionOf = [&](std::string const& key, std::int32_t slot) -> CellVersion {
+                    auto found = versions->find(key);
+                    if (found == versions->end())
+                        return {};
+                    auto version = findVersion(found->second, slot);
+                    return version.has_value() ? *version : CellVersion{};
+                };
+
+                std::optional<LOICollection::data::detail::TypedTableCore> core;
+                if (!entry.timeFold) {
+                    if (!entry.core.has_value())
+                        return ll::makeStringError("sync table has no typed core: " + table);
+                    core = *entry.core;
+                }
+                TimeFoldColumns timeColumns{};
+                BlockId timeRoot = 0;
+                if (entry.timeFold) {
+                    auto root = dataset.store->idOf(0, timeFoldRootName(table));
+                    if (!root.has_value())
+                        return ll::forwardError(root.error());
+                    if (!root->has_value())
+                        return out;
+                    timeRoot = **root;
+                    auto columns = timeFoldColumns(*dataset.store);
+                    if (!columns.has_value())
+                        return ll::forwardError(columns.error());
+                    timeColumns = *columns;
+                }
+
+                auto buildLive = [&](SnapshotLiveKey const& live) -> ll::Expected<std::optional<RowChange>> {
+                    RowChange change;
+                    change.table = table;
+                    change.key = live.logical;
+                    change.kind = ChangeKind::Upsert;
+                    change.origin = 0;
+                    if (entry.timeFold) {
+                        auto record = dataset.store->load(timeRoot, live.physical);
+                        if (!record.has_value())
+                            return std::optional<RowChange>{};
+                        if (record->state == BlockLifecycle::Deleted)
+                            return std::optional<RowChange>{};
+                        PropKey keys[] = {
+                            timeColumns.bucket, timeColumns.count, timeColumns.sum,
+                            timeColumns.min, timeColumns.max
+                        };
+                        for (std::size_t slot = 0; slot < 5; ++slot) {
+                            bool found = false;
+                            std::int64_t value = 0;
+                            for (auto const& prop : record->props) {
+                                if (prop.key != keys[slot])
+                                    continue;
+                                found = true;
+                                value = prop.intValue;
+                                break;
+                            }
+                            if (!found)
+                                continue;
+                            auto cv = versionOf(change.key, static_cast<std::int32_t>(slot));
+                            if (onlyOrigin != 0 && cv.node != onlyOrigin)
+                                continue;
+                            change.cells.push_back(intCell(static_cast<PropKey>(slot), value));
+                            change.versions.push_back(cv);
+                            if (cv.wall > change.hlc.wall
+                                || (cv.wall == change.hlc.wall && cv.logic > change.hlc.logic)) {
+                                change.hlc.wall = cv.wall;
+                                change.hlc.logic = cv.logic;
+                                change.origin = cv.node;
+                            }
+                        }
+                        if (onlyOrigin != 0 && change.cells.empty())
+                            return std::optional<RowChange>{};
+                        if (onlyOrigin != 0)
+                            change.origin = onlyOrigin;
+                        return std::optional<RowChange>{ std::move(change) };
+                    }
+
+                    auto data = core->getRowMap(live.physical);
+                    if (!data.has_value())
+                        return ll::forwardError(data.error());
+                    auto const& schema = entry.schema;
+                    for (std::size_t slot = 0; slot < schema.columns.size(); ++slot) {
+                        auto it = data->find(schema.columns[slot].name);
+                        if (it == data->end())
+                            continue;
+                        auto cell = normalizeCell(
+                            textCell(static_cast<PropKey>(slot), it->second),
+                            schema.columns[slot].affinity
+                        );
+                        auto cv = versionOf(change.key, static_cast<std::int32_t>(cell.key));
+                        if (onlyOrigin != 0 && cv.node != onlyOrigin)
+                            continue;
+                        if (cv.wall > change.hlc.wall
+                            || (cv.wall == change.hlc.wall && cv.logic > change.hlc.logic)) {
+                            change.hlc.wall = cv.wall;
+                            change.hlc.logic = cv.logic;
+                            change.origin = cv.node;
+                        }
+                        change.cells.push_back(std::move(cell));
+                        change.versions.push_back(cv);
+                    }
+                    if (onlyOrigin != 0 && change.cells.empty())
+                        return std::optional<RowChange>{};
+                    if (onlyOrigin != 0)
+                        change.origin = onlyOrigin;
+                    return std::optional<RowChange>{ std::move(change) };
+                };
+
+                std::size_t li = 0;
+                std::size_t ti = 0;
+                std::string lastLiveKey;
+                while (out.size() < limit && (li < lives->size() || ti < tombs->size())) {
+                    bool takeLive = li < lives->size()
+                        && (ti >= tombs->size() || (*lives)[li].logical <= (*tombs)[ti].key);
+                    if (takeLive) {
+                        auto const& live = (*lives)[li++];
+                        if (!lastLiveKey.empty() && live.logical == lastLiveKey)
+                            continue;
+                        lastLiveKey = live.logical;
+                        auto built = buildLive(live);
+                        if (!built.has_value())
+                            return ll::forwardError(built.error());
+                        if (!built->has_value())
+                            continue;
+                        out.push_back(std::move(**built));
+                        if (ti < tombs->size() && (*tombs)[ti].key == live.logical)
+                            ++ti;
+                        continue;
+                    }
+                    auto const& tomb = (*tombs)[ti++];
+                    RowChange change;
+                    change.table = table;
+                    change.key = tomb.key;
+                    change.kind = ChangeKind::Delete;
+                    change.origin = onlyOrigin;
+                    change.hlc = Hlc{ tomb.version.wall, tomb.version.logic };
+                    out.push_back(std::move(change));
+                }
+                return out;
+            }
+        }
+
+        ll::Expected<SnapshotPage> snapshotPage(
+            DatasetState& dataset, OriginId onlyOrigin,
+            std::string const& afterKey, std::size_t limit
+        ) {
+            SnapshotPage page;
+            if (dataset.store == nullptr)
+                return ll::makeStringError("sync dataset store is missing");
+            if (limit == 0)
+                return page;
+            std::string afterTable;
+            std::string afterRowKey;
+            bool hasCursor = !afterKey.empty();
+            if (hasCursor
+                && !detail::decodeSnapshotCursor(afterKey, afterTable, afterRowKey))
+                return ll::makeStringError("invalid snapshot cursor");
+            auto tables = detail::snapshotTableNames(dataset);
+            if (!tables.has_value())
+                return ll::forwardError(tables.error());
+            for (auto const& table : tables.value()) {
+                if (hasCursor && table < afterTable)
+                    continue;
+                auto entry = ensureTable(dataset, table);
+                if (!entry.has_value()) {
+                    SyncRuntime::getInstance().logWarn(
+                        "DatabaseSync snapshot table '" + table + "' failed: "
+                        + entry.error().message()
+                    );
+                    continue;
+                }
+                std::string startKey;
+                if (hasCursor && table == afterTable)
+                    startKey = afterRowKey;
+                auto rows = detail::snapshotTablePage(
+                    dataset, *entry, table, onlyOrigin, startKey, limit - page.rows.size()
+                );
+                if (!rows.has_value()) {
+                    SyncRuntime::getInstance().logWarn(
+                        "DatabaseSync snapshot table '" + table + "' failed: "
+                        + rows.error().message()
+                    );
+                    continue;
+                }
+                for (auto& row : rows.value())
+                    page.rows.push_back(std::move(row));
+                if (page.rows.size() >= limit)
+                    break;
+            }
+            if (!page.rows.empty()) {
+                auto const& last = page.rows.back();
+                page.nextKey = detail::encodeSnapshotCursor(last.table, last.key);
+            }
+            return page;
+        }
+
     }
 }

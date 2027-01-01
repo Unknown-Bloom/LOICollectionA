@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -40,8 +41,11 @@ namespace LOICollection::data::sync::journal {
     LOICOLLECTION_A_NDAPI ll::Expected<CellVersionMap> listCellVersions(
         BlockStore& store, std::string_view table
     );
-    LOICOLLECTION_A_NDAPI ll::Expected<std::vector<std::pair<std::int32_t, CellVersion>>> readCellVersions(
-        SQLiteConnection& conn, std::string_view table, std::string_view key
+    LOICOLLECTION_A_NDAPI ll::Expected<CellVersionMap> readCellVersionsBatch(
+        SQLiteConnection& conn, std::string_view table, std::span<const std::string> keys
+    );
+    LOICOLLECTION_A_NDAPI ll::Expected<CellVersionMap> readCellVersionsBatch(
+        BlockStore& store, std::string_view table, std::span<const std::string> keys
     );
 
     LOICOLLECTION_A_NDAPI ll::Expected<std::optional<std::string>> readState(

@@ -17,6 +17,11 @@
 namespace LOICollection::data::sync {
     struct DatasetState;
 
+    struct SnapshotPage {
+        std::vector<RowChange> rows;
+        std::string nextKey;
+    };
+
     class ISyncSource {
     public:
         virtual ~ISyncSource() = default;
@@ -61,8 +66,9 @@ namespace LOICollection::data::sync {
             DatasetState& dataset, ChangeSet const& changeSet,
             bool writeJournal, bool updateApplied
         );
-        LOICOLLECTION_A_NDAPI virtual ll::Expected<std::vector<RowChange>> snapshot(
-            DatasetState& dataset, OriginId onlyOrigin
+        LOICOLLECTION_A_NDAPI virtual ll::Expected<SnapshotPage> snapshotPage(
+            DatasetState& dataset, OriginId onlyOrigin,
+            std::string const& afterKey, std::size_t limit
         );
     };
 

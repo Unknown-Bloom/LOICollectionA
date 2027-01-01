@@ -680,6 +680,33 @@ namespace LOICollection::data::sync {
             return floor;
         }
 
+        std::string encodeSnapshotCursor(std::string_view table, std::string_view key) {
+            std::string out = std::to_string(table.size());
+            out.push_back(':');
+            out.append(table);
+            out.append(key);
+            return out;
+        }
+
+        bool decodeSnapshotCursor(
+            std::string const& cursor, std::string& table, std::string& key
+        ) {
+            auto colon = cursor.find(':');
+            if (colon == std::string::npos || colon == 0 || colon > 10)
+                return false;
+            std::size_t len = 0;
+            auto [ptr, ec] = std::from_chars(
+                cursor.data(), cursor.data() + colon, len
+            );
+            if (ec != std::errc() || ptr != cursor.data() + colon)
+                return false;
+            if (cursor.size() < colon + 1 + len)
+                return false;
+            table = cursor.substr(colon + 1, len);
+            key = cursor.substr(colon + 1 + len);
+            return true;
+        }
+
         class JsonSyncEngine {
         public:
             JsonSyncEngine() = default;
@@ -1405,19 +1432,35 @@ namespace LOICollection::data::sync {
                 return {};
             }
 
-            ll::Expected<std::vector<RowChange>> snapshot(DatasetState& dataset, OriginId onlyOrigin) {
+            ll::Expected<SnapshotPage> snapshotPage(
+                DatasetState& dataset, OriginId onlyOrigin,
+                std::string const& afterKey, std::size_t limit
+            ) {
                 std::lock_guard lock(this->mMutex);
                 if (!this->mDb)
                     return ll::makeStringError("json sync store is not open");
-                std::vector<RowChange> out;
+                SnapshotPage page;
+                if (limit == 0)
+                    return page;
+                std::string afterTable;
+                std::string afterRowKey;
+                if (!afterKey.empty()
+                    && !decodeSnapshotCursor(afterKey, afterTable, afterRowKey))
+                    return ll::makeStringError("invalid snapshot cursor");
                 try {
-                    SQLite::Statement q(
-                        *this->mDb,
-                        "SELECT tbl,key,tomb,tag,val,wall,logic,node FROM js_cells"
-                        " WHERE ds=? AND node=? ORDER BY tbl,key"
-                    );
-                    q.bind(1, dataset.name);
-                    q.bind(2, static_cast<long long>(onlyOrigin));
+                    std::string sql = "SELECT tbl,key,tomb,tag,val,wall,logic,node FROM js_cells WHERE ds=?";
+                    if (onlyOrigin != 0)
+                        sql += " AND node=?";
+                    sql += " AND (tbl>? OR (tbl=? AND key>?)) ORDER BY tbl,key LIMIT ?";
+                    SQLite::Statement q(*this->mDb, sql);
+                    int index = 1;
+                    q.bind(index++, dataset.name);
+                    if (onlyOrigin != 0)
+                        q.bind(index++, static_cast<long long>(onlyOrigin));
+                    q.bind(index++, afterTable);
+                    q.bind(index++, afterTable);
+                    q.bind(index++, afterRowKey);
+                    q.bind(index++, static_cast<long long>(limit));
                     while (q.executeStep()) {
                         RowChange row;
                         row.table = q.getColumn(0).getString();
@@ -1437,12 +1480,16 @@ namespace LOICollection::data::sync {
                             row.cells.push_back(slotTextCell(1, tag <= kTagSetMember ? std::move(val) : std::string{}));
                             row.versions.assign(row.cells.size(), version);
                         }
-                        out.push_back(std::move(row));
+                        page.rows.push_back(std::move(row));
                     }
                 } catch (SQLite::Exception const& e) {
                     return ll::makeStringError(std::string("json snapshot failed: ") + e.what());
                 }
-                return out;
+                if (!page.rows.empty()) {
+                    auto const& last = page.rows.back();
+                    page.nextKey = encodeSnapshotCursor(last.table, last.key);
+                }
+                return page;
             }
 
             static bool isSupportedDatasetName(std::string_view name) noexcept {
@@ -2338,12 +2385,13 @@ namespace LOICollection::data::sync {
         return this->mEngine->applyBatch(dataset, changeSet, writeJournal, updateApplied);
     }
 
-    ll::Expected<std::vector<RowChange>> JsonSyncSource::snapshot(
-        DatasetState& dataset, OriginId onlyOrigin
+    ll::Expected<SnapshotPage> JsonSyncSource::snapshotPage(
+        DatasetState& dataset, OriginId onlyOrigin,
+        std::string const& afterKey, std::size_t limit
     ) {
         if (!this->mEngine)
             return ll::makeStringError("json sync engine is not open");
-        return this->mEngine->snapshot(dataset, onlyOrigin);
+        return this->mEngine->snapshotPage(dataset, onlyOrigin, afterKey, limit);
     }
 
     namespace json_sync_detail {

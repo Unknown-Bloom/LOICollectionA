@@ -93,6 +93,27 @@ namespace sync_test_support {
         return changeSet;
     }
 
+    inline ll::Expected<std::vector<RowChange>> sqliteSnapshotAll(
+        ISyncSource& source, DatasetState& dataset, OriginId origin, std::size_t pageSize
+    ) {
+        std::vector<RowChange> out;
+        std::string afterKey;
+        for (;;) {
+            auto page = source.snapshotPage(dataset, origin, afterKey, pageSize);
+            if (!page.has_value())
+                return ll::forwardError(page.error());
+            std::size_t count = page.value().rows.size();
+            if (count == 0)
+                break;
+            for (auto& row : page.value().rows)
+                out.push_back(std::move(row));
+            if (count < pageSize || page.value().nextKey.empty())
+                break;
+            afterKey = page.value().nextKey;
+        }
+        return out;
+    }
+
     inline std::optional<JournalExtent> findExtent(
         std::vector<JournalExtent> const& extents, OriginId origin
     ) {
@@ -845,4 +866,192 @@ TEST(SyncStorageTest, StaleWriteBelowRetentionIsRejected) {
     auto fresh = table->has("x:old");
     ASSERT_TRUE(fresh.has_value());
     EXPECT_TRUE(fresh.value());
+}
+
+TEST(SyncStorageTest, SnapshotPaginationMatchesWhole) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
+    sync_test_support::Env env("snapshot-pages", 1);
+    ASSERT_TRUE(env.repo != nullptr) << env.error;
+    auto& store = env.repo->store();
+    auto* dataset = SyncRuntime::getInstance().dataset("testds");
+    ASSERT_NE(dataset, nullptr);
+    auto players = Table::open(store, "Players");
+    ASSERT_TRUE(players.has_value()) << players.error().message();
+    auto records = Table::open(store, "Records");
+    ASSERT_TRUE(records.has_value()) << records.error().message();
+    auto source = SyncSourceRegistry::getInstance().source("sqlite");
+    ASSERT_TRUE(source != nullptr);
+
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(1, 1, 5000, {
+            upsertRow("Players", "x:1", { textCell(0, "a"), textCell(2, "1") }),
+            upsertRow("Players", "x:2", { textCell(0, "b"), textCell(2, "2") }),
+            upsertRow("Players", "x:3", { textCell(0, "c"), textCell(2, "3") }),
+            upsertRow("Records", "x:r1", { textCell(0, "r1"), textCell(2, "r1") }),
+            upsertRow("Records", "x:r2", { textCell(0, "r2"), textCell(2, "r2") })
+        }),
+        true, true
+    ).has_value());
+    ASSERT_TRUE(source::applyChangeSet(
+        *dataset,
+        makeChange(1, 2, 6000, { deleteRow("Players", "x:2") }),
+        true, true
+    ).has_value());
+
+    auto full = sqliteSnapshotAll(*source, *dataset, 1, 100);
+    ASSERT_TRUE(full.has_value()) << full.error().message();
+    ASSERT_EQ(full->size(), 5u);
+    EXPECT_EQ((*full)[0].table, "Players");
+    EXPECT_EQ((*full)[0].key, "x:1");
+    EXPECT_EQ((*full)[0].kind, ChangeKind::Upsert);
+    EXPECT_EQ((*full)[1].key, "x:2");
+    EXPECT_EQ((*full)[1].kind, ChangeKind::Delete);
+    EXPECT_EQ((*full)[2].key, "x:3");
+    EXPECT_EQ((*full)[3].table, "Records");
+    EXPECT_EQ((*full)[3].key, "x:r1");
+    EXPECT_EQ((*full)[4].key, "x:r2");
+
+    std::vector<std::size_t> sizes = { 1, 2, 3, 4, 8 };
+    for (std::size_t pageSize : sizes) {
+        auto paged = sqliteSnapshotAll(*source, *dataset, 1, pageSize);
+        ASSERT_TRUE(paged.has_value()) << paged.error().message();
+        ASSERT_EQ(paged->size(), full->size());
+        for (std::size_t i = 0; i < paged->size(); ++i) {
+            EXPECT_EQ((*paged)[i].table, (*full)[i].table);
+            EXPECT_EQ((*paged)[i].key, (*full)[i].key);
+            EXPECT_EQ((*paged)[i].kind, (*full)[i].kind);
+            EXPECT_EQ((*paged)[i].origin, (*full)[i].origin);
+            EXPECT_EQ((*paged)[i].hlc.wall, (*full)[i].hlc.wall);
+            EXPECT_EQ((*paged)[i].cells.size(), (*full)[i].cells.size());
+            EXPECT_EQ((*paged)[i].versions.size(), (*full)[i].versions.size());
+        }
+    }
+
+    auto other = sqliteSnapshotAll(*source, *dataset, 9, 2);
+    ASSERT_TRUE(other.has_value());
+    EXPECT_TRUE(other->empty());
+    auto emptyPage = source->snapshotPage(*dataset, 9, "", 2);
+    ASSERT_TRUE(emptyPage.has_value());
+    EXPECT_TRUE(emptyPage->rows.empty());
+    EXPECT_TRUE(emptyPage->nextKey.empty());
+}
+
+TEST(SyncStorageTest, BatchVersionPreloadAppliesMultipleRowsPerTable) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
+    sync_test_support::Env env("batch-preload", 1);
+    ASSERT_TRUE(env.repo != nullptr) << env.error;
+    auto& store = env.repo->store();
+    auto* dataset = SyncRuntime::getInstance().dataset("testds");
+    ASSERT_NE(dataset, nullptr);
+    auto table = Table::open(store, "Players");
+    ASSERT_TRUE(table.has_value()) << table.error().message();
+
+    auto first = makeChange(2, 1, 5000, {
+        upsertRow("Players", "x:10", {
+            textCell(0, "A"), BlockProp{ 1, PayloadType::Int, 10, 0.0, {} }, textCell(2, "10")
+        }),
+        upsertRow("Players", "x:11", {
+            textCell(0, "B"), BlockProp{ 1, PayloadType::Int, 11, 0.0, {} }, textCell(2, "11")
+        })
+    });
+    ASSERT_TRUE(source::applyChangeSet(*dataset, first, true, true).has_value());
+
+    auto second = makeChange(2, 2, 6000, {
+        upsertRow("Players", "x:10", { textCell(0, "A2"), textCell(2, "10") })
+    });
+    ASSERT_TRUE(source::applyChangeSet(*dataset, second, true, true).has_value());
+
+    auto stale = makeChange(2, 3, 4000, {
+        upsertRow("Players", "x:10", { textCell(0, "StaleA"), textCell(2, "10") }),
+        upsertRow("Players", "x:11", { textCell(0, "StaleB"), textCell(2, "11") })
+    });
+    ASSERT_TRUE(source::applyChangeSet(*dataset, stale, true, true).has_value());
+
+    auto row10 = table->getRow("x:10");
+    ASSERT_TRUE(row10.has_value());
+    EXPECT_EQ(row10->at("name"), "A2");
+    EXPECT_EQ(row10->at("count"), "10");
+    auto row11 = table->getRow("x:11");
+    ASSERT_TRUE(row11.has_value());
+    EXPECT_EQ(row11->at("name"), "B");
+    EXPECT_EQ(row11->at("count"), "11");
+
+    auto cells = journal::listCellVersions(store, "Players");
+    ASSERT_TRUE(cells.has_value());
+    auto found = cells->find("x:10");
+    ASSERT_NE(found, cells->end());
+    long long nameVersion = 0;
+    long long countVersion = 0;
+    for (auto const& [slot, version] : found->second) {
+        if (slot == 0)
+            nameVersion = version.wall;
+        if (slot == 1)
+            countVersion = version.wall;
+    }
+    EXPECT_EQ(nameVersion, 6000);
+    EXPECT_EQ(countVersion, 5000);
+}
+
+TEST(SyncStorageTest, BatchVersionPreloadAppliesMultipleTimeFoldRows) {
+    using namespace LOICollection::data;
+    using namespace LOICollection::data::sync;
+    using namespace sync_test_support;
+
+    sync_test_support::Env env("batch-preload-tf", 1);
+    ASSERT_TRUE(env.repo != nullptr) << env.error;
+    auto& store = env.repo->store();
+    auto* dataset = SyncRuntime::getInstance().dataset("testds");
+    ASSERT_NE(dataset, nullptr);
+    auto fold = TimeFold::open(*env.repo, "WalletOutDaily", TimeBucket::Day);
+    ASSERT_TRUE(fold.has_value()) << fold.error().message();
+
+    std::int64_t bucket = fold->bucketStart(0);
+    std::string keyG = "1:g:" + std::to_string(bucket);
+    std::string keyH = "1:h:" + std::to_string(bucket);
+    auto makeFoldRow = [&](std::string key, std::int64_t sum, std::int64_t minValue, std::int64_t maxValue) {
+        RowChange row;
+        row.table = timeFoldTable("WalletOutDaily");
+        row.key = std::move(key);
+        row.kind = ChangeKind::Upsert;
+        row.cells = {
+            BlockProp{ 0, PayloadType::Int, bucket, 0.0, {} },
+            BlockProp{ 1, PayloadType::Int, 2, 0.0, {} },
+            BlockProp{ 2, PayloadType::Int, sum, 0.0, {} },
+            BlockProp{ 3, PayloadType::Int, minValue, 0.0, {} },
+            BlockProp{ 4, PayloadType::Int, maxValue, 0.0, {} }
+        };
+        return row;
+    };
+    auto first = makeChange(2, 1, 5000, {
+        makeFoldRow(keyG, 30, 10, 20),
+        makeFoldRow(keyH, 70, 30, 40)
+    });
+    ASSERT_TRUE(source::applyChangeSet(*dataset, first, true, true).has_value());
+
+    auto valueG = fold->get("g", 0);
+    ASSERT_TRUE(valueG.has_value()) << valueG.error().message();
+    EXPECT_EQ(valueG->count, 2);
+    EXPECT_EQ(valueG->sum, 30);
+    auto valueH = fold->get("h", 0);
+    ASSERT_TRUE(valueH.has_value()) << valueH.error().message();
+    EXPECT_EQ(valueH->sum, 70);
+
+    auto stale = makeChange(2, 2, 4000, {
+        makeFoldRow(keyG, 99, 1, 99),
+        makeFoldRow(keyH, 99, 1, 99)
+    });
+    ASSERT_TRUE(source::applyChangeSet(*dataset, stale, true, true).has_value());
+    auto afterStaleG = fold->get("g", 0);
+    ASSERT_TRUE(afterStaleG.has_value());
+    EXPECT_EQ(afterStaleG->sum, 30);
+    auto afterStaleH = fold->get("h", 0);
+    ASSERT_TRUE(afterStaleH.has_value());
+    EXPECT_EQ(afterStaleH->sum, 70);
 }
