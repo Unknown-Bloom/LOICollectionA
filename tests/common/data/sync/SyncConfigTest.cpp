@@ -33,7 +33,7 @@ TEST(SyncConfigTest, AcceptsValidConfiguration) {
 
 TEST(SyncConfigTest, DefaultsMatchDocumentedOperationalValues) {
     LOICollection::data::sync::SyncConfig config;
-    EXPECT_EQ(config.bindAddress, "0.0.0.0");
+    EXPECT_EQ(config.bindAddress, "127.0.0.1");
     EXPECT_EQ(config.port, 0);
     EXPECT_EQ(config.diagnostics.format, "Text");
     EXPECT_EQ(config.repair.maxInboundSnapshotBytesPerSecond, 0);

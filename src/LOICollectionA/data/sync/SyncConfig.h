@@ -91,7 +91,7 @@ namespace LOICollection::data::sync {
 
         bool enabled = false;
         NodeId nodeId = 1;
-        std::string bindAddress = "0.0.0.0";
+        std::string bindAddress = "127.0.0.1";
         std::uint16_t port = 0;
         std::string secret;
         std::string identityFile;

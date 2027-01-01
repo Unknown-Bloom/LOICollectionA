@@ -197,7 +197,7 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 "DatabaseSync": {
     "Enabled": false,
     "NodeId": 1,
-    "BindAddress": "0.0.0.0",
+    "BindAddress": "127.0.0.1",
     "Port": 0,
     "Secret": "",
     "TrustOnFirstUse": true,
@@ -252,14 +252,14 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 | --- | --- | --- |
 | `Enabled` | `false` | Whether database sync is enabled |
 | `NodeId` | `1` | Unique ID of this node; must appear in `Nodes` and be non-zero |
-| `BindAddress` / `Port` | `0.0.0.0` / `0` | Listen address and port of this node; `Port: 0` derives `24457 + NodeId - 1` automatically (NodeId up to 41079) |
+| `BindAddress` / `Port` | `127.0.0.1` / `0` | Listen address and port of this node; bound to loopback by default, so multi-host deployments should set an internal address (e.g. `10.0.0.3`) or `0.0.0.0` with firewall source restrictions; `Port: 0` derives `24457 + NodeId - 1` automatically (NodeId up to 41079) |
 | `Secret` | empty | Pre-shared key (PSK) factor; at least 32 bytes when enabled and it must pass an entropy check (at least 10 distinct characters and Shannon entropy >= 3.5, otherwise startup is refused); identical on all nodes. Generate a high-entropy value with `openssl rand -hex 32` |
 | `TrustOnFirstUse` | `true` | Allow pinning a peer's public key on first verified handshake (signature + PSK); when `false`, only keys in `Nodes.PublicKey` or `trusted_nodes.json` are accepted |
 | `HandshakeTimeoutMs` | `8000` | Per-frame stall budget during the handshake in ms (config must be >= 1000; the effective value is min(value, 800)), slow trickles cannot extend it |
 | `MaxConcurrentHandshakes` | `64` | Maximum simultaneous in-progress handshakes; excess connections are closed immediately |
 | `HandshakeClockSkewMs` | `60000` | Maximum allowed handshake timestamp skew in ms; out-of-window timestamps and replayed nonces are rejected |
 | `MaxHlcSkewMs` | `60000` | Maximum allowed wall-clock offset of remote change HLCs in ms; out-of-window batches are rejected to prevent clock poisoning (0 disables) |
-| `Nodes` | `[]` | Static cluster membership; each entry has `NodeId`, `Address`, `Port`, and optional `PublicKey` (64 hex chars of peer Ed25519 key); a missing or `0` `Port` derives `24457 + NodeId - 1`, and a missing local entry is appended automatically (address taken from `BindAddress`, or `127.0.0.1` when binding `0.0.0.0`) |
+| `Nodes` | `[]` | Static cluster membership; each entry has `NodeId`, `Address`, `Port`, and optional `PublicKey` (64 hex chars of peer Ed25519 key); a missing or `0` `Port` derives `24457 + NodeId - 1`, and a missing local entry is appended automatically (address taken from `BindAddress`; `0.0.0.0` becomes `127.0.0.1`) |
 | `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite datasets as `data:<file stem>` (e.g. `data:settings`; legacy bare names like `settings` are normalized automatically), JSON datasets as `json:cdk` / `json:notice` / `json:script` / `json:playerdata` (must be added explicitly; not in defaults); replicated in full without sharding |
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | Retained fields, only validated as positive; the data-plane topology is driven by `Spine.Fanout` |
 | `Election.HeartbeatMs` | `500` | Leader heartbeat interval (milliseconds) |
@@ -288,7 +288,7 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 
 Deployment requirements:
 
-1. All nodes must share the same `Secret` and `Nodes` list, with unique `NodeId` values and listening ports; for multi-host deployments every node may keep the same config and only change `NodeId` (leaving `Port` at `0`), where `Nodes` entries usually need only `NodeId` and `Address` since ports derive as `24457 + NodeId - 1`, and the local entry may be omitted; view each node's public key in the startup log line `DatabaseSync node Ed25519 public key: <hex>`;
+1. All nodes must share the same `Secret` and `Nodes` list, with unique `NodeId` values and listening ports; for multi-host deployments every node may keep the same config and only change `NodeId` and `BindAddress` (set to that host's internal address; leave `Port` at `0`), where `Nodes` entries usually need only `NodeId` and `Address` since ports derive as `24457 + NodeId - 1`, and the local entry may be omitted; view each node's public key in the startup log line `DatabaseSync node Ed25519 public key: <hex>`;
 2. TCP ports must be reachable between nodes; binding `BindAddress` to an internal address or restricting sources with a firewall is recommended;
 3. Keep the same `datasets` list (including enabled `json:*` datasets) on all nodes; an odd number of voters is recommended;
 4. Back up the `data` directory before enabling it for the first time. Existing data on each node is merged by cell-level LWW through journals or snapshots during the first sync, so whole databases are not wiped.

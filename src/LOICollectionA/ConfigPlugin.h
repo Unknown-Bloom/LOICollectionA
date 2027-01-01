@@ -380,7 +380,7 @@ namespace Config {
     struct C_DatabaseSync {
         bool Enabled = false;
         std::uint64_t NodeId = 1;
-        std::string BindAddress = "0.0.0.0";
+        std::string BindAddress = "127.0.0.1";
         std::uint16_t Port = 0;
         std::string Secret;
         bool TrustOnFirstUse = true;
