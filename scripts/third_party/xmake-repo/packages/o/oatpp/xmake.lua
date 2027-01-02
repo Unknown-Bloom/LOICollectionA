@@ -31,14 +31,16 @@ package("oatpp")
 
     on_test(function (package)
         assert(package:check_cxxsnippets({test = [[
+            #include <cassert>
+
             #include "oatpp/encoding/Base64.hpp"
             void test() {
                 oatpp::String message = "oat++ web framework";
                 oatpp::String messageEncoded = "b2F0Kysgd2ViIGZyYW1ld29yaw==";
                 oatpp::String encoded = oatpp::encoding::Base64::encode(message);
-                OATPP_ASSERT(encoded == messageEncoded);
+                assert(encoded == messageEncoded);
                 oatpp::String decoded = oatpp::encoding::Base64::decode(encoded);
-                OATPP_ASSERT(message == decoded);
+                assert(message == decoded);
             }
         ]]}, {configs = {languages = "cxx11"}}))
     end)
