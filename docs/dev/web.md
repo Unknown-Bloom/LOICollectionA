@@ -111,6 +111,7 @@
 - `tests/server/modules/Plugins/WebStoreTest.cpp`：绑定码生命周期、会话淘汰与清理、幂等状态机、待领取队列。
 - `tests/server/modules/Plugins/WebAuthTest.cpp`：校验函数、绑定/会话流程、Host/Origin 判定。
 - `tests/server/modules/Plugins/WebRateLimiterTest.cpp`：令牌桶阈值、时间窗与 LRU 上限。
+- `tests/server/modules/Plugins/WebDtoTest.cpp`：严格 JSON 字段校验与统一错误包序列化。
 - `tests/server/modules/Plugins/WebDispatchTest.cpp`：游戏线程超时与停止完成结果槽。
 - `tests/server/modules/Plugins/WalletHeadlessTest.cpp`：离线余额不变量、转账风控、流水游标。
 - `tests/server/modules/Plugins/ChatHeadlessTest.cpp`：网页广播、事件发布与禁言拒绝。

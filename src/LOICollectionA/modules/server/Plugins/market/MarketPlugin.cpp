@@ -529,7 +529,7 @@ namespace LOICollection::server::Plugins {
         ));
 
         if (this->getLogger())
-            this->getLogger()->info(fmt::runtime(tr({}, "market.log2")), buyerName, data.at("name"));
+            this->getLogger()->info("Market listing sold: buyer={} listing={} item={} price={}", buyerName, id, data.at("name"), price);
 
         return ListingPurchase{ id, data.at("name"), data.at("data"), sellerUuid, sellerName, price };
     }
@@ -675,6 +675,9 @@ namespace LOICollection::server::Plugins {
         ItemStack itemStack = ItemStack::fromTag(CompoundTag::fromSnbt(data.itemData)->mTags);
         InventoryUtils::giveItem(player, itemStack, static_cast<int>(itemStack.mCount));
         player.refreshInventory();
+
+        if (this->getLogger())
+            this->getLogger()->info(fmt::runtime(LOICollectionAPI::CallbackUtils::getInstance().translate(tr({}, "market.log2"), player)), data.itemName);
 
         if (auto seller = ll::service::getLevel()->getPlayer(mce::UUID::fromString(data.sellerUuid))) {
             LanguagePlugin::getShared()->getLanguage(*seller)

@@ -185,7 +185,7 @@ namespace LOICollection::server::Plugins {
         };
 
         std::size_t historySize = 200;
-        mutable std::mutex mutex;
+        mutable std::recursive_mutex mutex;
         std::unordered_map<std::string, std::shared_ptr<Connection>> connections;
         std::deque<WebChatMessage> chat;
         std::shared_ptr<oatpp::async::Executor> executor;
@@ -352,31 +352,38 @@ namespace LOICollection::server::Plugins {
 
     WebHub::OutboundState WebHub::nextOutbound(const std::string& connectionId) {
         OutboundState state;
-        std::lock_guard lock(this->mImpl->mutex);
-        auto it = this->mImpl->connections.find(connectionId);
-        if (it == this->mImpl->connections.end() || it->second->closed) {
-            state.status = OutboundState::Status::Closed;
-            return state;
+        std::shared_ptr<oatpp::websocket::AsyncWebSocket> expiredSocket;
+        {
+            std::lock_guard lock(this->mImpl->mutex);
+            auto it = this->mImpl->connections.find(connectionId);
+            if (it == this->mImpl->connections.end() || it->second->closed) {
+                state.status = OutboundState::Status::Closed;
+                return state;
+            }
+
+            auto& connection = it->second;
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::seconds>(now - connection->lastActivity).count() >= WebHubDetail::kIdleSeconds) {
+                connection->closed = true;
+                connection->outbound.clear();
+                expiredSocket = connection->socket;
+                this->mImpl->connections.erase(it);
+                state.status = OutboundState::Status::Closed;
+            } else if (connection->outbound.empty()) {
+                state.status = OutboundState::Status::Empty;
+                return state;
+            } else {
+                state.status = OutboundState::Status::Message;
+                state.payload = connection->outbound.front();
+                connection->outbound.pop_front();
+            }
         }
 
-        auto& connection = it->second;
-        auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::seconds>(now - connection->lastActivity).count() >= WebHubDetail::kIdleSeconds) {
-            connection->closed = true;
-            connection->outbound.clear();
-            this->mImpl->connections.erase(it);
-            state.status = OutboundState::Status::Closed;
-            return state;
+        if (expiredSocket) {
+            auto connection = expiredSocket->getConnection();
+            if (connection.invalidator)
+                connection.invalidator->invalidate(connection.object);
         }
-
-        if (connection->outbound.empty()) {
-            state.status = OutboundState::Status::Empty;
-            return state;
-        }
-
-        state.status = OutboundState::Status::Message;
-        state.payload = connection->outbound.front();
-        connection->outbound.pop_front();
         return state;
     }
 

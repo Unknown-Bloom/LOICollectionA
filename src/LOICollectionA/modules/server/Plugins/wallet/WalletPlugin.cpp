@@ -178,7 +178,10 @@ namespace LOICollection::server::Plugins {
     }
 
     observer<Player> WalletPlugin::findOnlinePlayer(const std::string& uuid) {
-        if (!this->isValid() || uuid.empty())
+        if (!this->isValid() || uuid.size() != 36)
+            return nullptr;
+
+        if (uuid[8] != '-' || uuid[13] != '-' || uuid[18] != '-' || uuid[23] != '-')
             return nullptr;
 
         auto level = ll::service::getLevel();

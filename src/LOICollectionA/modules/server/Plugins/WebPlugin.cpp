@@ -513,6 +513,20 @@ namespace LOICollection::server::Plugins {
         this->mImpl->mTimerManager->loopSchedule("web_snapshot_refresh", std::chrono::seconds(2), [this]() -> void {
             this->refreshSnapshots();
         });
+        this->mImpl->mTimerManager->loopSchedule("web_cleanup", std::chrono::minutes(5), [this]() -> void {
+            if (!this->mImpl->mStore)
+                return;
+            auto expired = this->mImpl->mStore->purgeExpired(SystemUtils::getEpochSeconds());
+            if (!expired.has_value()) {
+                if (this->mImpl->logger)
+                    expired.error().log(*this->mImpl->logger);
+                return;
+            }
+            if (this->mImpl->mHub) {
+                for (const auto& token : expired.value())
+                    this->mImpl->mHub->disconnectSession(token);
+            }
+        });
 
         this->mImpl->mRegistered.store(true, std::memory_order_release);
         return true;

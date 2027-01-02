@@ -111,6 +111,7 @@ Transfers and purchases require `Idempotency-Key` (`[A-Za-z0-9_-]{8,64}`). State
 - `tests/server/modules/Plugins/WebStoreTest.cpp`: bind lifecycle, session eviction/purge, idempotency state machine, delivery queue.
 - `tests/server/modules/Plugins/WebAuthTest.cpp`: validation helpers, bind/session flow, Host/Origin checks.
 - `tests/server/modules/Plugins/WebRateLimiterTest.cpp`: token bucket thresholds, time windows and LRU cap.
+- `tests/server/modules/Plugins/WebDtoTest.cpp`: strict JSON field validation and error envelope serialization.
 - `tests/server/modules/Plugins/WebDispatchTest.cpp`: game-thread timeout and stop completion.
 - `tests/server/modules/Plugins/WalletHeadlessTest.cpp`: offline balance invariants, transfer risk controls, ledger cursor.
 - `tests/server/modules/Plugins/ChatHeadlessTest.cpp`: headless broadcast, event publication and mute rejection.

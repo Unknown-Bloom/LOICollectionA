@@ -1081,7 +1081,8 @@ namespace LOICollection::server::Plugins {
                 return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
 
             const auto& session = auth.value().session;
-            if (this->mRuntime.hub->sessionConnectionCount(session.tokenHash) >= 2)
+            if (this->mRuntime.hub->sessionConnectionCount(session.tokenHash) >= 2
+                || this->mRuntime.hub->connectionCount() >= static_cast<std::size_t>(std::max(1, options.MaxConnections)))
                 return this->fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many connections");
 
             std::string connectionId = this->mRuntime.hub->nextConnectionId();
@@ -1385,7 +1386,9 @@ namespace LOICollection::server::Plugins {
                 return request->readBodyToStringAsync().callbackTo(&Logout::onBody);
             }
 
-            Action onBody(const oatpp::String&) {
+            Action onBody(const oatpp::String& body) {
+                if (body && body->size() > 64 * 1024)
+                    return _return(controller->fail(oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large"));
                 return _return(controller->handleLogout(request));
             }
         };
@@ -1485,7 +1488,9 @@ namespace LOICollection::server::Plugins {
                 return request->readBodyToStringAsync().callbackTo(&BankWithdraw::onBody);
             }
 
-            Action onBody(const oatpp::String&) {
+            Action onBody(const oatpp::String& body) {
+                if (body && body->size() > 64 * 1024)
+                    return _return(controller->fail(oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large"));
                 if (auto immediate = controller->startBankWithdraw(request, mSlot))
                     return _return(immediate);
                 return yieldTo(&BankWithdraw::awaitResult);
@@ -1553,7 +1558,9 @@ namespace LOICollection::server::Plugins {
                 return request->readBodyToStringAsync().callbackTo(&MarketBuy::onBody);
             }
 
-            Action onBody(const oatpp::String&) {
+            Action onBody(const oatpp::String& body) {
+                if (body && body->size() > 64 * 1024)
+                    return _return(controller->fail(oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large"));
                 if (auto immediate = controller->startMarketBuy(request, mSlot))
                     return _return(immediate);
                 return yieldTo(&MarketBuy::awaitResult);

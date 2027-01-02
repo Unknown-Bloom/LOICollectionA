@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -11,6 +12,7 @@
 
 #include "LOICollectionA/modules/server/Plugins/web/WebStore.h"
 
+#include "common/TestSupport.h"
 #include "common/data/StorageTestSupport.h"
 
 using namespace LOICollection::server::Plugins;
@@ -148,6 +150,28 @@ TEST_F(WebStoreTest, IdempotencyStateMachine) {
     auto retried = this->mStore->beginIdempotency("key1", "u1", "transfer", 810, 1410);
     ASSERT_TRUE(retried.has_value());
     EXPECT_EQ(retried->state, WebIdempotencyState::Acquired);
+}
+
+TEST_F(WebStoreTest, ConcurrentIdempotencyAcquiresOnce) {
+    std::atomic<int> acquired{ 0 };
+    std::atomic<int> pending{ 0 };
+    std::atomic<int> failed{ 0 };
+
+    test_support::runConcurrently(8, [this, &acquired, &pending, &failed](std::size_t) {
+        auto result = this->mStore->beginIdempotency("race-key", "u1", "transfer", 100, 700);
+        if (!result.has_value()) {
+            failed.fetch_add(1);
+            return;
+        }
+        if (result->state == WebIdempotencyState::Acquired)
+            acquired.fetch_add(1);
+        else if (result->state == WebIdempotencyState::Pending)
+            pending.fetch_add(1);
+    });
+
+    EXPECT_EQ(failed.load(), 0);
+    EXPECT_EQ(acquired.load(), 1);
+    EXPECT_EQ(pending.load(), 7);
 }
 
 TEST_F(WebStoreTest, DeliveryQueueOrdering) {
