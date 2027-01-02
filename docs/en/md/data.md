@@ -254,6 +254,28 @@ When you upgrade the plugin version, newly added configuration items are automat
                     "Interaction": true, // Whether to enable block interaction statistics
                     "Progress": true // Whether to enable progress statistics (experience, chat, commands)
                 }
+            },
+            "Web": { // Web console configuration
+                "ModuleEnabled": false, // Whether to enable the web console (disabled by default; no port or web.db when off)
+                "ListenAddress": "127.0.0.1", // Listen address; loopback only by default, 0.0.0.0 exposes plaintext
+                "ListenPort": 8130, // Listen port
+                "ProcessorThreads": 2, // Coroutine processor threads
+                "IoThreads": 2, // Async IO threads
+                "MaxConnections": 64, // Maximum connections (HTTP and WebSocket)
+                "DispatchTimeoutMs": 3000, // Timeout waiting for the game thread (milliseconds)
+                "BindCodeTtlSeconds": 300, // Bind code lifetime (seconds)
+                "BindCodeMaxAttempts": 5, // Maximum attempts per bind code
+                "SessionTtlHours": 72, // Session lifetime (hours)
+                "MaxSessionsPerPlayer": 3, // Maximum active sessions per player, oldest evicted first
+                "CookieSecure": true, // True behind HTTPS reverse proxy; set false for local HTTP debugging
+                "PublicUrl": "", // Public URL; derived from the Host header when empty (CSP and Origin checks)
+                "TrustedProxies": [], // Only trust X-Forwarded-For from these addresses
+                "AllowTransfer": true, // Allow web transfers
+                "AllowMarket": true, // Allow web market purchases
+                "AllowChat": true, // Allow web chat
+                "AllowBank": true, // Allow web bank operations (player must be online)
+                "ChatMaxLength": 256, // Maximum characters per chat message
+                "ChatHistorySize": 200 // In-memory chat ring buffer size
             }
         },
         "ProtableTool": { // Portable tool configuration

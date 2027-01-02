@@ -167,3 +167,66 @@ TEST_F(WalletLedgerTest, CleanupDropsExpiredLedgerRows) {
     ASSERT_TRUE(fresh.has_value()) << fresh.error().message();
     EXPECT_FALSE(fresh->empty());
 }
+
+TEST_F(WalletLedgerTest, PageCursorWalksAllEntries) {
+    auto table = WalletLedgerTable::open(*this->mRepo, "WalletLedger");
+    ASSERT_TRUE(table.has_value()) << table.error().message();
+
+    long long at = wallet_ledger_test_support::nowNs();
+    for (int i = 1; i <= 5; ++i) {
+        ASSERT_TRUE(wallet_ledger_test_support::seed(
+            table.value(), "page_" + std::to_string(i), "transfer",
+            "uPage", "alice", "uOther", "bob", i * 10, 0, at - (6 - i) * 1000LL));
+    }
+
+    WalletLedger ledger(this->mRepo, this->mOptions, this->mLogger, *this->mTimerManager);
+    ASSERT_TRUE(ledger.createTables().has_value());
+
+    auto first = ledger.getLedgerPage("uPage", "", 2);
+    ASSERT_TRUE(first.has_value()) << first.error().message();
+    ASSERT_EQ(first->entries.size(), 2u);
+    EXPECT_EQ(first->entries[0].id, "page_5");
+    EXPECT_EQ(first->entries[1].id, "page_4");
+    EXPECT_TRUE(first->hasMore);
+    EXPECT_FALSE(first->nextCursor.empty());
+
+    auto second = ledger.getLedgerPage("uPage", first->nextCursor, 2);
+    ASSERT_TRUE(second.has_value());
+    ASSERT_EQ(second->entries.size(), 2u);
+    EXPECT_EQ(second->entries[0].id, "page_3");
+    EXPECT_EQ(second->entries[1].id, "page_2");
+    EXPECT_TRUE(second->hasMore);
+
+    auto third = ledger.getLedgerPage("uPage", second->nextCursor, 2);
+    ASSERT_TRUE(third.has_value());
+    ASSERT_EQ(third->entries.size(), 1u);
+    EXPECT_EQ(third->entries[0].id, "page_1");
+    EXPECT_FALSE(third->hasMore);
+    EXPECT_TRUE(third->nextCursor.empty());
+}
+
+TEST_F(WalletLedgerTest, PageCursorTieBreaksOnId) {
+    auto table = WalletLedgerTable::open(*this->mRepo, "WalletLedger");
+    ASSERT_TRUE(table.has_value()) << table.error().message();
+
+    long long at = wallet_ledger_test_support::nowNs();
+    ASSERT_TRUE(wallet_ledger_test_support::seed(
+        table.value(), "tie_a", "transfer", "uTie", "alice", "u2", "bob", 10, 0, at));
+    ASSERT_TRUE(wallet_ledger_test_support::seed(
+        table.value(), "tie_b", "transfer", "uTie", "alice", "u2", "bob", 20, 0, at));
+
+    WalletLedger ledger(this->mRepo, this->mOptions, this->mLogger, *this->mTimerManager);
+    ASSERT_TRUE(ledger.createTables().has_value());
+
+    auto first = ledger.getLedgerPage("uTie", "", 1);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_EQ(first->entries.size(), 1u);
+    EXPECT_EQ(first->entries[0].id, "tie_b");
+    EXPECT_TRUE(first->hasMore);
+
+    auto second = ledger.getLedgerPage("uTie", first->nextCursor, 1);
+    ASSERT_TRUE(second.has_value());
+    ASSERT_EQ(second->entries.size(), 1u);
+    EXPECT_EQ(second->entries[0].id, "tie_a");
+    EXPECT_FALSE(second->hasMore);
+}

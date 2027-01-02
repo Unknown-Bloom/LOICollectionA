@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -40,6 +41,8 @@ namespace LOICollection::server::Plugins {
 
     public:
         LOICOLLECTION_A_NDAPI void attach(std::shared_ptr<oatpp::async::Executor> executor);
+
+        LOICOLLECTION_A_NDAPI void setPresenceProvider(std::function<std::string()> provider);
 
         LOICOLLECTION_A_NDAPI std::shared_ptr<oatpp::websocket::AsyncConnectionHandler> createHandler();
 

@@ -394,7 +394,10 @@ namespace LOICollection::server::Plugins {
                 this->mRuntime.hub->disconnectSession(tokenHash);
 
             const Config::C_Web& options = this->mRuntime.config.ServerConfig.Plugins.Web;
-            auto response = this->ok(WebEmptyResponse::createShared());
+            auto empty = WebEmptyResponse::createShared();
+            empty->ok = true;
+            empty->data = WebEmptyData::createShared();
+            auto response = this->ok(empty);
             response = this->withCookie(response, WebAuth::sessionCookie({}, 0, options.CookieSecure));
 
             if (this->mRuntime.plugin && this->mRuntime.plugin->getLogger())
@@ -1379,6 +1382,10 @@ namespace LOICollection::server::Plugins {
             ENDPOINT_ASYNC_INIT(Logout)
 
             Action act() override {
+                return request->readBodyToStringAsync().callbackTo(&Logout::onBody);
+            }
+
+            Action onBody(const oatpp::String&) {
                 return _return(controller->handleLogout(request));
             }
         };
@@ -1475,6 +1482,10 @@ namespace LOICollection::server::Plugins {
             std::shared_ptr<WebDispatchSlot> mSlot;
 
             Action act() override {
+                return request->readBodyToStringAsync().callbackTo(&BankWithdraw::onBody);
+            }
+
+            Action onBody(const oatpp::String&) {
                 if (auto immediate = controller->startBankWithdraw(request, mSlot))
                     return _return(immediate);
                 return yieldTo(&BankWithdraw::awaitResult);
@@ -1539,6 +1550,10 @@ namespace LOICollection::server::Plugins {
             std::shared_ptr<WebDispatchSlot> mSlot;
 
             Action act() override {
+                return request->readBodyToStringAsync().callbackTo(&MarketBuy::onBody);
+            }
+
+            Action onBody(const oatpp::String&) {
                 if (auto immediate = controller->startMarketBuy(request, mSlot))
                     return _return(immediate);
                 return yieldTo(&MarketBuy::awaitResult);

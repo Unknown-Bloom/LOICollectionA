@@ -254,6 +254,28 @@
                     "Interaction": true, // 是否启用方块交互统计
                     "Progress": true // 是否启用进度统计（经验、聊天、命令）
                 }
+            },
+            "Web": { // 网页控制台配置
+                "ModuleEnabled": false, // 是否启用网页控制台（默认关闭，不监听端口、不创建 web.db）
+                "ListenAddress": "127.0.0.1", // 监听地址，默认仅回环；改为 0.0.0.0 需自行承担明文风险
+                "ListenPort": 8130, // 监听端口
+                "ProcessorThreads": 2, // 协程处理线程数
+                "IoThreads": 2, // 异步 IO 线程数
+                "MaxConnections": 64, // 最大连接数（HTTP 与 WebSocket）
+                "DispatchTimeoutMs": 3000, // 等待游戏线程的超时时间（毫秒）
+                "BindCodeTtlSeconds": 300, // 绑定码有效期（秒）
+                "BindCodeMaxAttempts": 5, // 单个绑定码最大尝试次数
+                "SessionTtlHours": 72, // 会话有效期（小时）
+                "MaxSessionsPerPlayer": 3, // 每位玩家最大活跃会话数，超出淘汰最旧会话
+                "CookieSecure": true, // 反向代理 HTTPS 时为 true；本地 HTTP 调试需改为 false
+                "PublicUrl": "", // 对外访问地址，为空时按请求 Host 推导（用于 CSP 与 Origin 校验）
+                "TrustedProxies": [], // 仅信任这些地址的 X-Forwarded-For
+                "AllowTransfer": true, // 是否允许网页转账
+                "AllowMarket": true, // 是否允许网页购买市场物品
+                "AllowChat": true, // 是否允许网页聊天
+                "AllowBank": true, // 是否允许网页银行存取（仍需玩家在线）
+                "ChatMaxLength": 256, // 单条聊天最大字符数
+                "ChatHistorySize": 200 // 内存聊天环形缓冲条数
             }
         },
         "ProtableTool": { // 便携工具配置

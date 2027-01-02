@@ -53,6 +53,7 @@ LOICollectionA 是运行在 [LeviLamina](https://github.com/LiteLDev/LeviLamina)
 | Language | 玩家语言偏好，配套语言选择 GUI | ➖ |
 | Notice | 创建带优先级的公告与通知 | ✅ |
 | Market | 玩家之间的交易市场 | ✅ |
+| Web | 浏览器网页控制台，支持钱包、市场、聊天与排行榜 | ✅ |
 | BehaviorEvent | 将玩家与世界的行为事件记录到数据库 | ✅ |
 | Statistics | 统计在线时长、击杀、死亡、破坏方块等数据 | ✅ |
 

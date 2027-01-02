@@ -1,0 +1,184 @@
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <ll/api/io/LoggerRegistry.h>
+
+#include "LOICollectionA/data/sqlite/block/BlockRepository.h"
+
+#include "LOICollectionA/modules/server/Plugins/web/WebStore.h"
+
+#include "common/data/StorageTestSupport.h"
+
+using namespace LOICollection::server::Plugins;
+
+class WebStoreTest : public testing::Test {
+protected:
+    void SetUp() override {
+        this->mPath = storage_test_support::tempDb("web-store", "main");
+        auto repo = BlockRepository::open(this->mPath.string(), 2);
+        ASSERT_TRUE(repo.has_value()) << repo.error().message();
+        this->mRepo = repo.value();
+        this->mLogger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
+        ASSERT_NE(this->mLogger, nullptr);
+        this->mStore = std::make_unique<WebStore>(this->mRepo, this->mLogger);
+        auto created = this->mStore->createTables();
+        ASSERT_TRUE(created.has_value()) << created.error().message();
+    }
+
+    void TearDown() override {
+        this->mStore.reset();
+        this->mRepo.reset();
+        storage_test_support::dropDb(this->mPath);
+    }
+
+    std::filesystem::path mPath;
+    std::shared_ptr<BlockRepository> mRepo;
+    std::shared_ptr<ll::io::Logger> mLogger;
+    std::unique_ptr<WebStore> mStore;
+};
+
+TEST_F(WebStoreTest, BindCodeLifecycle) {
+    auto created = this->mStore->createBindCode("hash_a", "u1", "alice", 1000, 100);
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+
+    auto fetched = this->mStore->getBindCode("hash_a");
+    ASSERT_TRUE(fetched.has_value());
+    ASSERT_TRUE(fetched->has_value());
+    EXPECT_EQ(fetched->value().uuid, "u1");
+    EXPECT_EQ(fetched->value().name, "alice");
+    EXPECT_EQ(fetched->value().expireAt, 1000);
+    EXPECT_EQ(fetched->value().attempts, 0);
+
+    auto replaced = this->mStore->createBindCode("hash_b", "u1", "alice", 2000, 150);
+    ASSERT_TRUE(replaced.has_value());
+    auto oldCode = this->mStore->getBindCode("hash_a");
+    ASSERT_TRUE(oldCode.has_value());
+    EXPECT_FALSE(oldCode->has_value());
+
+    auto kept = this->mStore->incrementBindAttempt("hash_b", 2);
+    ASSERT_TRUE(kept.has_value());
+    EXPECT_TRUE(kept.value());
+    auto removed = this->mStore->incrementBindAttempt("hash_b", 2);
+    ASSERT_TRUE(removed.has_value());
+    EXPECT_FALSE(removed.value());
+    auto gone = this->mStore->getBindCode("hash_b");
+    ASSERT_TRUE(gone.has_value());
+    EXPECT_FALSE(gone->has_value());
+
+    ASSERT_TRUE(this->mStore->createBindCode("hash_c", "u2", "bob", 500, 100).has_value());
+    auto purged = this->mStore->purgeExpired(600);
+    ASSERT_TRUE(purged.has_value());
+    EXPECT_TRUE(purged->empty());
+    auto expired = this->mStore->getBindCode("hash_c");
+    ASSERT_TRUE(expired.has_value());
+    EXPECT_FALSE(expired->has_value());
+}
+
+TEST_F(WebStoreTest, SessionLifecycleAndEviction) {
+    WebSession session;
+    session.uuid = "u1";
+    session.name = "alice";
+
+    for (int i = 0; i < 3; ++i) {
+        session.tokenHash = "token_" + std::to_string(i);
+        session.createdAt = 100 + i;
+        session.expireAt = 1000 + i;
+        auto evicted = this->mStore->createSession(session, 3);
+        ASSERT_TRUE(evicted.has_value()) << evicted.error().message();
+        EXPECT_TRUE(evicted->empty());
+    }
+
+    session.tokenHash = "token_3";
+    session.createdAt = 200;
+    session.expireAt = 2000;
+    auto evicted = this->mStore->createSession(session, 3);
+    ASSERT_TRUE(evicted.has_value());
+    ASSERT_EQ(evicted->size(), 1u);
+    EXPECT_EQ(evicted->front(), "token_0");
+
+    auto oldest = this->mStore->getSession("token_0");
+    ASSERT_TRUE(oldest.has_value());
+    EXPECT_FALSE(oldest->has_value());
+
+    auto touched = this->mStore->touchSession("token_3", 777);
+    ASSERT_TRUE(touched.has_value());
+    auto loaded = this->mStore->getSession("token_3");
+    ASSERT_TRUE(loaded.has_value());
+    ASSERT_TRUE(loaded->has_value());
+    EXPECT_EQ(loaded->value().lastSeenAt, 777);
+
+    auto purged = this->mStore->purgeExpired(3000);
+    ASSERT_TRUE(purged.has_value());
+    ASSERT_EQ(purged->size(), 3u);
+    auto after = this->mStore->getSession("token_3");
+    ASSERT_TRUE(after.has_value());
+    EXPECT_FALSE(after->has_value());
+
+    ASSERT_TRUE(this->mStore->createSession(session, 3).has_value());
+    ASSERT_TRUE(this->mStore->deleteSession("token_3").has_value());
+    auto deleted = this->mStore->getSession("token_3");
+    ASSERT_TRUE(deleted.has_value());
+    EXPECT_FALSE(deleted->has_value());
+}
+
+TEST_F(WebStoreTest, IdempotencyStateMachine) {
+    auto first = this->mStore->beginIdempotency("key1", "u1", "transfer", 100, 700);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(first->state, WebIdempotencyState::Acquired);
+
+    auto pending = this->mStore->beginIdempotency("key1", "u1", "transfer", 110, 700);
+    ASSERT_TRUE(pending.has_value());
+    EXPECT_EQ(pending->state, WebIdempotencyState::Pending);
+
+    ASSERT_TRUE(this->mStore->completeIdempotency("key1", "{\"ok\":true}").has_value());
+    auto completed = this->mStore->beginIdempotency("key1", "u1", "transfer", 120, 700);
+    ASSERT_TRUE(completed.has_value());
+    EXPECT_EQ(completed->state, WebIdempotencyState::Completed);
+    EXPECT_EQ(completed->response, "{\"ok\":true}");
+
+    auto expired = this->mStore->beginIdempotency("key1", "u1", "transfer", 800, 1400);
+    ASSERT_TRUE(expired.has_value());
+    EXPECT_EQ(expired->state, WebIdempotencyState::Acquired);
+
+    ASSERT_TRUE(this->mStore->failIdempotency("key1").has_value());
+    auto retried = this->mStore->beginIdempotency("key1", "u1", "transfer", 810, 1410);
+    ASSERT_TRUE(retried.has_value());
+    EXPECT_EQ(retried->state, WebIdempotencyState::Acquired);
+}
+
+TEST_F(WebStoreTest, DeliveryQueueOrdering) {
+    WebDelivery first;
+    first.id = "d1";
+    first.uuid = "u1";
+    first.name = "alice";
+    first.itemData = "{Count:1}";
+    first.source = "listing1";
+    first.createdAt = 200;
+
+    WebDelivery second = first;
+    second.id = "d2";
+    second.createdAt = 100;
+
+    ASSERT_TRUE(this->mStore->enqueueDelivery(first).has_value());
+    ASSERT_TRUE(this->mStore->enqueueDelivery(second).has_value());
+
+    auto listed = this->mStore->listDeliveries("u1");
+    ASSERT_TRUE(listed.has_value());
+    ASSERT_EQ(listed->size(), 2u);
+    EXPECT_EQ(listed->at(0).id, "d2");
+    EXPECT_EQ(listed->at(1).id, "d1");
+
+    ASSERT_TRUE(this->mStore->deleteDelivery("d2").has_value());
+    auto after = this->mStore->listDeliveries("u1");
+    ASSERT_TRUE(after.has_value());
+    ASSERT_EQ(after->size(), 1u);
+    EXPECT_EQ(after->front().id, "d1");
+
+    auto other = this->mStore->listDeliveries("u2");
+    ASSERT_TRUE(other.has_value());
+    EXPECT_TRUE(other->empty());
+}

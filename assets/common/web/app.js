@@ -500,8 +500,8 @@ body.amount = amount;
 try {
 await api(`/api/wallet/bank/${action}`, { method: 'POST', body });
 toast(t(action === 'deposit' ? 'wallet.bankSuccess' : 'wallet.withdrawSuccess'), 'ok');
+await loadOverviewQuietly();
 renderWallet();
-loadOverviewQuietly();
 } catch (err) {
 if (errEl) errEl.textContent = errorText(err);
 }
@@ -531,8 +531,6 @@ return 'gem';
 }
 function renderMarket() {
 const view = $('#view');
-const sortOptions = ['new', 'price_asc', 'price_desc', 'name'].map((key) =>
-`<option value="${key}" ${state.marketSort === key ? 'selected' : ''}>${esc(t(`market.sort.${key}`))}</option>`).join('');
 view.innerHTML = `${pageHead(t('market.title'), t('market.sub'))}
 <section class="card">
 <div class="card-head">
@@ -548,6 +546,8 @@ $$('#market-tabs button').forEach((btn) => btn.addEventListener('click', () => {
 state.marketTab = btn.dataset.tab;
 $$('#market-tabs button').forEach((node) => node.classList.toggle('active', node === btn));
 renderMarketBody();
+if (state.marketTab === 'items') loadMarket(true);
+else loadStores();
 }));
 renderMarketBody();
 if (state.marketTab === 'items') loadMarket(true);
@@ -940,6 +940,7 @@ socket.addEventListener('close', () => {
 if (state.wsPing) { clearInterval(state.wsPing); state.wsPing = null; }
 if (state.ws === socket) state.ws = null;
 if (!state.session || state.wsClosedByUser) return;
+api('/api/session', { noAuthRedirect: true }).catch((err) => { if (err && err.code === 'unauthorized') expireSession(); });
 const delay = Math.min(10000, 1000 * (2 ** state.wsRetry++));
 setTimeout(() => { if (state.session) connectWs(); }, delay);
 });

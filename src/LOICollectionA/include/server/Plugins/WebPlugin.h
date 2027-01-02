@@ -98,6 +98,7 @@ namespace LOICollection::server::Plugins {
         void listenEvent();
         void unlistenEvent();
         void broadcastPresence();
+        std::string buildPresenceJson() const;
 
         struct Impl;
         std::unique_ptr<Impl> mImpl;

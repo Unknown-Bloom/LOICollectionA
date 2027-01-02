@@ -53,6 +53,7 @@ All modules below can be enabled or disabled in the configuration file.
 | Language | Per-player language preference with a selection GUI | ➖ |
 | Notice | Create and schedule announcements with priorities | ✅ |
 | Market | Player-to-player marketplace | ✅ |
+| Web | Browser console for wallet, market, chat, and rankings | ✅ |
 | BehaviorEvent | Record player and world behavior events to a database | ✅ |
 | Statistics | Track online time, kills, deaths, blocks, and more | ✅ |
 

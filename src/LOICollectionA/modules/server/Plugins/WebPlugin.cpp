@@ -96,6 +96,7 @@ namespace LOICollection::server::Plugins {
         std::unordered_set<std::string> mOnlineUuids;
         std::vector<std::pair<std::string, long long>> mWealthRanking;
         std::vector<WebStoreSnapshot> mStoreRanking;
+        std::string mLastPresence;
 
         Impl() : mTimerManager(std::make_shared<TimerManager>(ll::thread::ServerThreadExecutor::getDefault())) {}
     };
@@ -201,11 +202,23 @@ namespace LOICollection::server::Plugins {
             }
         }
 
-        std::unique_lock lock(this->mImpl->mSnapshotMutex);
-        this->mImpl->mOnlineNames = std::move(names);
-        this->mImpl->mOnlineUuids = std::move(uuids);
-        this->mImpl->mWealthRanking = std::move(wealth);
-        this->mImpl->mStoreRanking = std::move(stores);
+        std::string presenceKey;
+        {
+            std::unique_lock lock(this->mImpl->mSnapshotMutex);
+            this->mImpl->mOnlineNames = std::move(names);
+            this->mImpl->mOnlineUuids = std::move(uuids);
+            this->mImpl->mWealthRanking = std::move(wealth);
+            this->mImpl->mStoreRanking = std::move(stores);
+
+            presenceKey = std::to_string(this->mImpl->mOnlineNames.size());
+            for (const auto& name : this->mImpl->mOnlineNames)
+                presenceKey += "|" + name;
+        }
+
+        if (presenceKey != this->mImpl->mLastPresence) {
+            this->mImpl->mLastPresence = presenceKey;
+            this->broadcastPresence();
+        }
     }
 
     void WebPlugin::registeryCommand() {
@@ -315,10 +328,7 @@ namespace LOICollection::server::Plugins {
         }
     }
 
-    void WebPlugin::broadcastPresence() {
-        if (!this->mImpl->mHub)
-            return;
-
+    std::string WebPlugin::buildPresenceJson() const {
         std::string namesJson;
         int count = 0;
         {
@@ -330,9 +340,13 @@ namespace LOICollection::server::Plugins {
                 namesJson += "\"" + WebPluginDetail::jsonEscape(name) + "\"";
             }
         }
+        return "{\"online\":" + std::to_string(count) + ",\"players\":[" + namesJson + "]}";
+    }
 
-        std::string data = "{\"online\":" + std::to_string(count) + ",\"players\":[" + namesJson + "]}";
-        this->mImpl->mHub->broadcast("presence", data);
+    void WebPlugin::broadcastPresence() {
+        if (!this->mImpl->mHub)
+            return;
+        this->mImpl->mHub->broadcast("presence", this->buildPresenceJson());
     }
 
     void WebPlugin::listenEvent() {
@@ -341,7 +355,6 @@ namespace LOICollection::server::Plugins {
             if (event.self().isSimulatedPlayer())
                 return;
             this->refreshSnapshots();
-            this->broadcastPresence();
             if (this->mImpl->mStore)
                 WebPluginDetail::processDeliveries(*this->mImpl->mStore, event.self(), this->mImpl->logger.get());
         });
@@ -349,7 +362,6 @@ namespace LOICollection::server::Plugins {
             if (event.self().isSimulatedPlayer())
                 return;
             this->refreshSnapshots();
-            this->broadcastPresence();
         });
         this->mImpl->ChatBroadcastEventListener = eventBus.emplaceListener<LOICollection::server::Events::ChatBroadcastEvent>([this](LOICollection::server::Events::ChatBroadcastEvent& event) mutable -> void {
             if (!this->mImpl->mHub)
@@ -469,6 +481,10 @@ namespace LOICollection::server::Plugins {
 
         auto config = ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get();
 
+        if (this->mImpl->mDispatch)
+            this->mImpl->mDispatch->stop();
+        this->mImpl->mDispatch = std::make_shared<WebDispatch>(this->mImpl->options.DispatchTimeoutMs);
+
         WebRuntime runtime;
         runtime.store = this->mImpl->mStore;
         runtime.auth = this->mImpl->mAuth;
@@ -480,6 +496,13 @@ namespace LOICollection::server::Plugins {
         runtime.webRoot = std::filesystem::path(LOICollection::A::getInstance().getSelf().getModDir()) / "web";
 
         this->mImpl->mServer = std::make_shared<WebServer>(std::move(runtime));
+        if (this->mImpl->mHub) {
+            this->mImpl->mHub->setPresenceProvider([weak = this->weak_from_this()]() -> std::string {
+                if (auto self = weak.lock())
+                    return self->buildPresenceJson();
+                return {};
+            });
+        }
         if (!this->mImpl->mServer->start())
             return ll::makeStringError("failed to start web server");
 
@@ -501,6 +524,8 @@ namespace LOICollection::server::Plugins {
 
         this->unlistenEvent();
         this->mImpl->mTimerManager->cancelAndWaitAll();
+        if (this->mImpl->mDispatch)
+            this->mImpl->mDispatch->stop();
         if (this->mImpl->mServer)
             this->mImpl->mServer->stop();
 
@@ -516,6 +541,8 @@ namespace LOICollection::server::Plugins {
             this->unlistenEvent();
 
         this->mImpl->mTimerManager->cancelAndWaitAll();
+        if (this->mImpl->mDispatch)
+            this->mImpl->mDispatch->stop();
         if (this->mImpl->mServer) {
             this->mImpl->mServer->stop();
             this->mImpl->mServer.reset();

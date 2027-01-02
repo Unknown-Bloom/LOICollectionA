@@ -619,19 +619,25 @@ namespace LOICollection::server::Plugins {
             return ll::makeErrorCodeError(makeErrorCode(ChatPluginErrorCode::Muted));
 
         std::string format = this->mImpl->options.FormatText;
-        std::string translated = sender
-            ? LOICollectionAPI::CallbackUtils::getInstance().translate(format, *sender)
-            : LOICollectionAPI::CallbackUtils::getInstance().translate(format);
-
         std::string fallback = name + ": " + content;
         std::string formatted;
-        if (translated.empty() || translated == format || translated.find("{player") != std::string::npos) {
+
+        bool needsPlayer = format.find("{player") != std::string::npos;
+        if (!sender && needsPlayer) {
             formatted = fallback;
         } else {
-            try {
-                formatted = fmt::format(fmt::runtime(translated), content);
-            } catch (...) {
+            std::string translated = sender
+                ? LOICollectionAPI::CallbackUtils::getInstance().translate(format, *sender)
+                : LOICollectionAPI::CallbackUtils::getInstance().translate(format);
+
+            if (translated.empty() || translated == format || translated.find("{player") != std::string::npos) {
                 formatted = fallback;
+            } else {
+                try {
+                    formatted = fmt::format(fmt::runtime(translated), content);
+                } catch (...) {
+                    formatted = fallback;
+                }
             }
         }
 

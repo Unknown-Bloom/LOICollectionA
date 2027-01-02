@@ -402,56 +402,69 @@ namespace LOICollection::server::Plugins {
         const Config::C_Web& options = this->mImpl->runtime.config.ServerConfig.Plugins.Web;
         auto logger = WebPlugin::getShared()->getLogger();
 
-        this->mImpl->assets.load(this->mImpl->runtime.webRoot);
-        this->mImpl->runtime.assets = &this->mImpl->assets;
+        try {
+            this->mImpl->assets.load(this->mImpl->runtime.webRoot);
+            this->mImpl->runtime.assets = &this->mImpl->assets;
 
-        auto serializerConfig = oatpp::parser::json::mapping::Serializer::Config::createShared();
-        serializerConfig->includeNullFields = false;
-        auto deserializerConfig = oatpp::parser::json::mapping::Deserializer::Config::createShared();
-        deserializerConfig->allowUnknownFields = false;
-        this->mImpl->mapper = oatpp::parser::json::mapping::ObjectMapper::createShared(serializerConfig, deserializerConfig);
+            auto serializerConfig = oatpp::parser::json::mapping::Serializer::Config::createShared();
+            serializerConfig->includeNullFields = false;
+            auto deserializerConfig = oatpp::parser::json::mapping::Deserializer::Config::createShared();
+            deserializerConfig->allowUnknownFields = false;
+            this->mImpl->mapper = oatpp::parser::json::mapping::ObjectMapper::createShared(serializerConfig, deserializerConfig);
 
-        int processorThreads = std::max(1, options.ProcessorThreads);
-        int ioThreads = std::max(1, options.IoThreads);
-        this->mImpl->executor = std::make_shared<oatpp::async::Executor>(processorThreads, ioThreads, 1);
+            int processorThreads = std::max(1, options.ProcessorThreads);
+            int ioThreads = std::max(1, options.IoThreads);
+            this->mImpl->executor = std::make_shared<oatpp::async::Executor>(processorThreads, ioThreads, 1);
 
-        if (this->mImpl->runtime.hub)
-            this->mImpl->runtime.hub->attach(this->mImpl->executor);
+            if (this->mImpl->runtime.hub)
+                this->mImpl->runtime.hub->attach(this->mImpl->executor);
 
-        this->mImpl->router = oatpp::web::server::HttpRouter::createShared();
-        this->mImpl->controller = createWebController(this->mImpl->runtime, this->mImpl->mapper);
-        this->mImpl->router->addController(this->mImpl->controller);
+            this->mImpl->router = oatpp::web::server::HttpRouter::createShared();
+            this->mImpl->controller = createWebController(this->mImpl->runtime, this->mImpl->mapper);
+            this->mImpl->router->addController(this->mImpl->controller);
 
-        this->mImpl->httpHandler = std::make_shared<WebServerDetail::WebHttpConnectionHandler>(
-            this->mImpl->router, this->mImpl->executor, static_cast<std::size_t>(std::max(1, options.MaxConnections))
-        );
-        this->mImpl->httpHandler->setErrorHandler(std::make_shared<WebServerDetail::WebErrorHandler>(this->mImpl->mapper));
-        this->mImpl->httpHandler->addRequestInterceptor(std::make_shared<WebServerDetail::WebRequestInterceptor>(this->mImpl->runtime, this->mImpl->mapper));
-        this->mImpl->httpHandler->addResponseInterceptor(std::make_shared<WebServerDetail::WebResponseInterceptor>(this->mImpl->runtime));
+            this->mImpl->httpHandler = std::make_shared<WebServerDetail::WebHttpConnectionHandler>(
+                this->mImpl->router, this->mImpl->executor, static_cast<std::size_t>(std::max(1, options.MaxConnections))
+            );
+            this->mImpl->httpHandler->setErrorHandler(std::make_shared<WebServerDetail::WebErrorHandler>(this->mImpl->mapper));
+            this->mImpl->httpHandler->addRequestInterceptor(std::make_shared<WebServerDetail::WebRequestInterceptor>(this->mImpl->runtime, this->mImpl->mapper));
+            this->mImpl->httpHandler->addResponseInterceptor(std::make_shared<WebServerDetail::WebResponseInterceptor>(this->mImpl->runtime));
 
-        if (this->mImpl->runtime.hub)
-            this->mImpl->wsHandler = this->mImpl->runtime.hub->createHandler();
+            if (this->mImpl->runtime.hub)
+                this->mImpl->wsHandler = this->mImpl->runtime.hub->createHandler();
 
-        oatpp::network::Address address(
-            options.ListenAddress.empty() ? "127.0.0.1" : options.ListenAddress.c_str(),
-            static_cast<v_uint16>(std::clamp(options.ListenPort, 1, 65535)),
-            oatpp::network::Address::IP_4
-        );
-        this->mImpl->provider = oatpp::network::tcp::server::ConnectionProvider::createShared(address, true);
-        this->mImpl->server = std::make_shared<oatpp::network::Server>(this->mImpl->provider, this->mImpl->httpHandler);
+            oatpp::network::Address address(
+                options.ListenAddress.empty() ? "127.0.0.1" : options.ListenAddress.c_str(),
+                static_cast<v_uint16>(std::clamp(options.ListenPort, 1, 65535)),
+                oatpp::network::Address::IP_4
+            );
+            this->mImpl->provider = oatpp::network::tcp::server::ConnectionProvider::createShared(address, true);
+            this->mImpl->server = std::make_shared<oatpp::network::Server>(this->mImpl->provider, this->mImpl->httpHandler);
 
-        this->mImpl->running.store(true, std::memory_order_release);
-        this->mImpl->acceptThread = std::jthread([this]() -> void {
-            try {
-                this->mImpl->server->run();
-            } catch (...) {
-            }
-        });
+            this->mImpl->running.store(true, std::memory_order_release);
+            this->mImpl->acceptThread = std::jthread([this]() -> void {
+                try {
+                    this->mImpl->server->run();
+                } catch (...) {
+                }
+            });
 
-        if (logger)
-            logger->info("Web console listening on {}:{}", options.ListenAddress, options.ListenPort);
+            if (logger)
+                logger->info("Web console listening on {}:{}", options.ListenAddress, options.ListenPort);
 
-        return true;
+            return true;
+        } catch (...) {
+            if (logger)
+                logger->error("Failed to start web console on {}:{}", options.ListenAddress, options.ListenPort);
+            this->mImpl->server.reset();
+            this->mImpl->provider.reset();
+            this->mImpl->wsHandler.reset();
+            this->mImpl->httpHandler.reset();
+            this->mImpl->controller.reset();
+            this->mImpl->router.reset();
+            this->mImpl->executor.reset();
+            return false;
+        }
     }
 
     void WebServer::stop() {
