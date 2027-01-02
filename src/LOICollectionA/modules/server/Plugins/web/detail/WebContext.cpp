@@ -87,7 +87,7 @@ namespace LOICollection::server::Plugins::WebDetail {
         return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
     }
 
-    std::shared_ptr<OutgoingResponse> WebApiContext::failAuth(const ll::Error& error) const {
+    std::shared_ptr<OutgoingResponse> WebApiContext::failAuth(ll::Error error) const {
         if (error.isA<ll::ErrorCodeError>()) {
             auto ec = error.as<ll::ErrorCodeError>().ec;
             if (ec == WebAuth::makeErrorCode(WebAuthErrorCode::Unauthorized))
@@ -106,14 +106,14 @@ namespace LOICollection::server::Plugins::WebDetail {
         return this->failInternal();
     }
 
-    std::shared_ptr<OutgoingResponse> WebApiContext::failWallet(const ll::Error& error) const {
+    std::shared_ptr<OutgoingResponse> WebApiContext::failWallet(ll::Error error) const {
         auto info = walletErrorInfo(error);
         if (info.status == 500 && this->mRuntime.plugin && this->mRuntime.plugin->getLogger())
             error.log(*this->mRuntime.plugin->getLogger());
         return this->failStatus(info.status, info.code, info.message);
     }
 
-    std::shared_ptr<OutgoingResponse> WebApiContext::failMarket(const ll::Error& error) const {
+    std::shared_ptr<OutgoingResponse> WebApiContext::failMarket(ll::Error error) const {
         auto info = marketErrorInfo(error);
         if (info.status == 500 && this->mRuntime.plugin && this->mRuntime.plugin->getLogger())
             error.log(*this->mRuntime.plugin->getLogger());

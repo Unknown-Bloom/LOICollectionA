@@ -127,19 +127,19 @@ namespace LOICollection::server::Plugins::WebDetail {
         std::vector<InventoryItemPayload> items;
     };
 
-    LOICOLLECTION_A_NDAPI ErrorInfo chatErrorInfo(const ll::Error& error);
+    LOICOLLECTION_A_NDAPI ErrorInfo chatErrorInfo(ll::Error error);
 
-    LOICOLLECTION_A_NDAPI ErrorInfo marketErrorInfo(const ll::Error& error);
+    LOICOLLECTION_A_NDAPI ErrorInfo marketErrorInfo(ll::Error error);
 
-    LOICOLLECTION_A_NDAPI ErrorInfo walletErrorInfo(const ll::Error& error);
+    LOICOLLECTION_A_NDAPI ErrorInfo walletErrorInfo(ll::Error error);
 
-    LOICOLLECTION_A_NDAPI WebDispatchOutcome marketErrorOutcome(const ll::Error& error, observer<WebPlugin> plugin);
+    LOICOLLECTION_A_NDAPI WebDispatchOutcome marketErrorOutcome(ll::Error error, observer<WebPlugin> plugin);
 
     LOICOLLECTION_A_NDAPI WebDispatchOutcome marketActionResult(const ll::Expected<bool>& result, observer<WebPlugin> plugin);
 
-    LOICOLLECTION_A_NDAPI WebDispatchOutcome walletErrorOutcome(const ll::Error& error, observer<WebPlugin> plugin);
+    LOICOLLECTION_A_NDAPI WebDispatchOutcome walletErrorOutcome(ll::Error error, observer<WebPlugin> plugin);
 
-    LOICOLLECTION_A_NDAPI WebDispatchOutcome chatErrorOutcome(const ll::Error& error, observer<WebPlugin> plugin);
+    LOICOLLECTION_A_NDAPI WebDispatchOutcome chatErrorOutcome(ll::Error error, observer<WebPlugin> plugin);
 
     LOICOLLECTION_A_NDAPI oatpp::Object<WebLedgerEntry> ledgerEntryDto(const WalletLedgerEntry& entry);
 
@@ -187,11 +187,11 @@ namespace LOICollection::server::Plugins::WebDetail {
 
         LOICOLLECTION_A_NDAPI std::shared_ptr<OutgoingResponse> failInternal() const;
 
-        LOICOLLECTION_A_NDAPI std::shared_ptr<OutgoingResponse> failAuth(const ll::Error& error) const;
+        LOICOLLECTION_A_NDAPI std::shared_ptr<OutgoingResponse> failAuth(ll::Error error) const;
 
-        LOICOLLECTION_A_NDAPI std::shared_ptr<OutgoingResponse> failWallet(const ll::Error& error) const;
+        LOICOLLECTION_A_NDAPI std::shared_ptr<OutgoingResponse> failWallet(ll::Error error) const;
 
-        LOICOLLECTION_A_NDAPI std::shared_ptr<OutgoingResponse> failMarket(const ll::Error& error) const;
+        LOICOLLECTION_A_NDAPI std::shared_ptr<OutgoingResponse> failMarket(ll::Error error) const;
 
         LOICOLLECTION_A_NDAPI std::shared_ptr<OutgoingResponse> failDispatch(const WebDispatchOutcome& outcome) const;
 
