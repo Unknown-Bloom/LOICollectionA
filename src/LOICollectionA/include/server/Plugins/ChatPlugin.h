@@ -8,6 +8,7 @@
 #include <ll/api/Expected.h>
 
 #include "LOICollectionA/base/Macro.h"
+#include "LOICollectionA/base/Ownership.h"
 
 #include "LOICollectionA/include/ModuleBase.h"
 #include "LOICollectionA/include/ModManager.h"
@@ -23,7 +24,8 @@ namespace LOICollection::server::Plugins {
     enum class ChatPluginErrorCode : int {
         Invalid = 1,
         TitleNotFound = 2,
-        BlacklistNotFound = 3
+        BlacklistNotFound = 3,
+        Muted = 4
     };
 
     struct ChatPluginErrorCategory : std::error_category {
@@ -36,10 +38,17 @@ namespace LOICollection::server::Plugins {
                 case ChatPluginErrorCode::Invalid: return "Plugin is invalid";
                 case ChatPluginErrorCode::TitleNotFound: return "Chat title data not found";
                 case ChatPluginErrorCode::BlacklistNotFound: return "Chat blacklist data not found";
+                case ChatPluginErrorCode::Muted: return "Player is muted";
                 default:
                     return "Unknown";
             }
         }
+    };
+
+    struct ChatBroadcastResult {
+        std::string content;
+        std::string formatted;
+        long long time = 0;
     };
 
     class ChatPlugin : public std::enable_shared_from_this<ChatPlugin>,
@@ -78,6 +87,8 @@ namespace LOICollection::server::Plugins {
         
         LOICOLLECTION_A_NDAPI ll::Expected<bool> hasTitle(Player& player, const std::string& text);
         LOICOLLECTION_A_NDAPI ll::Expected<bool> hasBlacklist(Player& player, const std::string& id);
+
+        LOICOLLECTION_A_NDAPI ll::Expected<ChatBroadcastResult> broadcastHeadless(const std::string& uuid, const std::string& name, const std::string& content, const std::string& source);
         
         LOICOLLECTION_A_NDAPI bool isValid();
 
@@ -102,6 +113,8 @@ namespace LOICollection::server::Plugins {
         void registeryCommand();
         void listenEvent();
         void unlistenEvent();
+
+        ll::Expected<ChatBroadcastResult> broadcastInternal(const std::string& uuid, const std::string& name, const std::string& content, const std::string& source, observer<Player> sender);
 
         struct operation;
 

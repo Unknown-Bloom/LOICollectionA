@@ -18,6 +18,8 @@
 #include <oatpp/web/protocol/http/incoming/Request.hpp>
 #include <oatpp/web/protocol/http/outgoing/ResponseFactory.hpp>
 #include <oatpp/web/server/api/ApiController.hpp>
+#include <oatpp-websocket/AsyncConnectionHandler.hpp>
+#include <oatpp-websocket/Handshaker.hpp>
 
 #include "LOICollectionA/utils/core/SystemUtils.h"
 
@@ -85,6 +87,26 @@ namespace LOICollection::server::Plugins {
         struct BankPayload {
             long long balance = 0;
         };
+
+        struct ChatPayload {
+            std::string id;
+            std::string uuid;
+            std::string name;
+            std::string content;
+            std::string formatted;
+            long long time = 0;
+        };
+
+        ErrorInfo chatErrorInfo(const ll::Error& error) {
+            if (error.isA<ll::ErrorCodeError>()) {
+                auto ec = error.as<ll::ErrorCodeError>().ec;
+                if (ec == ChatPlugin::makeErrorCode(ChatPluginErrorCode::Muted))
+                    return { 409, "muted", "Player is muted" };
+                if (ec == ChatPlugin::makeErrorCode(ChatPluginErrorCode::Invalid))
+                    return { 403, "module_disabled", "Chat module is disabled" };
+            }
+            return { 500, "internal_error", "Internal error" };
+        }
 
         std::string jsonEscape(const std::string& text) {
             std::string out;
@@ -696,12 +718,6 @@ namespace LOICollection::server::Plugins {
                 if (runtime.store)
                     runtime.store->completeIdempotency(key, responseBody).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
 
-                if (runtime.hub) {
-                    std::string eventJson = WebControllerDetail::transferEventJson(result, uuid, name, now);
-                    runtime.hub->sendToUuid(uuid, "wallet.transfer", eventJson);
-                    runtime.hub->sendToUuid(result.targetUuid, "wallet.transfer", eventJson);
-                }
-
                 if (runtime.plugin && runtime.plugin->getLogger()) {
                     runtime.plugin->getLogger()->info("Web transfer: from={} to={} amount={} fee={} confirmed={} note={}",
                         name, result.targetName, result.amount, result.fee, confirmed, note);
@@ -857,6 +873,180 @@ namespace LOICollection::server::Plugins {
             return this->ok(dto);
         }
 
+        std::shared_ptr<OutgoingResponse> handleChatHistory(const std::shared_ptr<IncomingRequest>& request) const {
+            auto auth = this->authenticate(request);
+            if (!auth.has_value())
+                return this->failAuth(auth.error());
+
+            const auto& options = this->mRuntime.config.ServerConfig.Plugins.Web;
+            if (!ChatPlugin::getShared()->isValid() || !options.AllowChat)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Chat is disabled");
+
+            if (!this->mRuntime.hub)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+
+            std::string before = WebControllerDetail::queryOf(request, "before");
+            int limit = std::clamp(SystemUtils::toInt(WebControllerDetail::queryOf(request, "limit", "50"), 50), 1, 100);
+
+            auto messages = this->mRuntime.hub->history(before, limit + 1);
+            bool hasMore = static_cast<int>(messages.size()) > limit;
+            if (hasMore)
+                messages.erase(messages.begin());
+
+            auto list = oatpp::List<oatpp::Object<WebChatMessageDto>>::createShared();
+            for (const auto& message : messages) {
+                auto item = WebChatMessageDto::createShared();
+                item->id = message.id.c_str();
+                item->uuid = message.uuid.c_str();
+                item->name = message.name.c_str();
+                item->content = message.content.c_str();
+                item->formatted = message.formatted.c_str();
+                item->time = message.time;
+                list->push_back(item);
+            }
+
+            auto data = WebChatHistoryData::createShared();
+            data->messages = list;
+            data->hasMore = hasMore;
+
+            auto dto = WebChatHistoryResponse::createShared();
+            dto->ok = true;
+            dto->data = data;
+            return this->ok(dto);
+        }
+
+        std::shared_ptr<OutgoingResponse> startChatSend(const std::shared_ptr<IncomingRequest>& request, const oatpp::String& body, std::shared_ptr<WebDispatchSlot>& slot) {
+            auto auth = this->authenticate(request);
+            if (!auth.has_value())
+                return this->failAuth(auth.error());
+
+            const auto& options = this->mRuntime.config.ServerConfig.Plugins.Web;
+            if (!ChatPlugin::getShared()->isValid() || !options.AllowChat)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Chat is disabled");
+
+            if (body && body->size() > 64 * 1024)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large");
+
+            oatpp::Object<WebChatRequest> dto;
+            try {
+                dto = this->mMapper->readFromString<oatpp::Object<WebChatRequest>>(body ? body : oatpp::String("{}"));
+            } catch (...) {
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+            }
+
+            if (!dto)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+
+            std::string content = WebAuth::sanitizeText(WebControllerDetail::toStd(dto->content), options.ChatMaxLength);
+            if (content.empty())
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Message content is empty");
+
+            const auto& session = auth.value().session;
+            std::string ip = WebServer::clientIp(request, options);
+            if (this->mRuntime.limiter) {
+                if (!this->mRuntime.limiter->allow("chat_fast", session.tokenHash, 5.0, 1.0)
+                    || !this->mRuntime.limiter->allow("chat_ip", ip, 30.0, 0.5))
+                    return this->fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+            }
+
+            auto runtime = this->mRuntime;
+            std::string uuid = session.uuid;
+            std::string name = session.name;
+            slot = runtime.dispatch->submit([runtime, uuid, name, content]() -> WebDispatchOutcome {
+                auto chat = ChatPlugin::getShared();
+                auto result = chat->broadcastHeadless(uuid, name, content, "web");
+                if (!result.has_value()) {
+                    auto info = WebControllerDetail::chatErrorInfo(result.error());
+                    if (info.status == 500 && runtime.plugin && runtime.plugin->getLogger())
+                        result.error().log(*runtime.plugin->getLogger());
+
+                    WebDispatchOutcome outcome;
+                    outcome.ok = false;
+                    outcome.status = info.status;
+                    outcome.code = info.code;
+                    outcome.message = info.message;
+                    return outcome;
+                }
+
+                WebControllerDetail::ChatPayload payload;
+                payload.id = std::to_string(result->time) + "_" + uuid;
+                payload.uuid = uuid;
+                payload.name = name;
+                payload.content = result->content;
+                payload.formatted = result->formatted;
+                payload.time = result->time;
+
+                WebDispatchOutcome outcome;
+                outcome.ok = true;
+                outcome.status = 200;
+                outcome.payload = std::move(payload);
+                return outcome;
+            });
+            return nullptr;
+        }
+
+        std::shared_ptr<OutgoingResponse> finishChatSend(const std::shared_ptr<WebDispatchSlot>& slot) const {
+            auto outcome = WebDispatch::take(slot);
+            if (!outcome.ok)
+                return this->failDispatch(outcome);
+
+            auto payload = std::any_cast<WebControllerDetail::ChatPayload>(outcome.payload);
+            auto message = WebChatMessageDto::createShared();
+            message->id = payload.id.c_str();
+            message->uuid = payload.uuid.c_str();
+            message->name = payload.name.c_str();
+            message->content = payload.content.c_str();
+            message->formatted = payload.formatted.c_str();
+            message->time = payload.time;
+
+            auto data = WebChatSendData::createShared();
+            data->message = message;
+
+            auto dto = WebChatSendResponse::createShared();
+            dto->ok = true;
+            dto->data = data;
+            return this->ok(dto);
+        }
+
+        std::shared_ptr<OutgoingResponse> handleWsUpgrade(const std::shared_ptr<IncomingRequest>& request) {
+            auto auth = this->authenticate(request);
+            if (!auth.has_value())
+                return this->failAuth(auth.error());
+
+            const auto& options = this->mRuntime.config.ServerConfig.Plugins.Web;
+            std::string host = WebControllerDetail::headerOf(request, "Host");
+            std::string origin = WebControllerDetail::headerOf(request, "Origin");
+            std::string expected = options.PublicUrl.empty()
+                ? WebServer::originHost("http://" + host)
+                : WebServer::originHost(options.PublicUrl);
+            if (origin.empty() || !WebServer::originMatchesHost(origin, expected))
+                return this->fail(oatpp::web::protocol::http::Status::CODE_403, "forbidden", "Origin mismatch");
+
+            std::string ip = WebServer::clientIp(request, options);
+            if (this->mRuntime.limiter && !this->mRuntime.limiter->allow("ws", ip, 6.0, 0.1))
+                return this->fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+
+            if (!this->mRuntime.hub)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+
+            const auto& session = auth.value().session;
+            if (this->mRuntime.hub->sessionConnectionCount(session.tokenHash) >= 2)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many connections");
+
+            std::string connectionId = this->mRuntime.hub->nextConnectionId();
+            auto params = std::make_shared<oatpp::network::ConnectionHandler::ParameterMap>();
+            (*params)["id"] = oatpp::String(connectionId);
+            (*params)["token"] = oatpp::String(session.tokenHash);
+            (*params)["uuid"] = oatpp::String(session.uuid);
+            (*params)["name"] = oatpp::String(session.name);
+
+            auto response = oatpp::websocket::Handshaker::serversideHandshake(
+                request->getHeaders(), this->mRuntime.hub->createHandler()
+            );
+            response->setConnectionUpgradeParameters(params);
+            return response;
+        }
+
     public:
 #include OATPP_CODEGEN_BEGIN(ApiController)
 
@@ -981,6 +1171,44 @@ namespace LOICollection::server::Plugins {
                 if (!WebDispatch::done(mSlot))
                     return WebDispatch::waitAsync(mSlot);
                 return _return(controller->finishBank(mSlot));
+            }
+        };
+
+        ENDPOINT_ASYNC("GET", "/api/chat/history", ChatHistory) {
+            ENDPOINT_ASYNC_INIT(ChatHistory)
+
+            Action act() override {
+                return _return(controller->handleChatHistory(request));
+            }
+        };
+
+        ENDPOINT_ASYNC("POST", "/api/chat/messages", ChatSend) {
+            ENDPOINT_ASYNC_INIT(ChatSend)
+
+            std::shared_ptr<WebDispatchSlot> mSlot;
+
+            Action act() override {
+                return request->readBodyToStringAsync().callbackTo(&ChatSend::onBody);
+            }
+
+            Action onBody(const oatpp::String& body) {
+                if (auto immediate = controller->startChatSend(request, body, mSlot))
+                    return _return(immediate);
+                return yieldTo(&ChatSend::awaitResult);
+            }
+
+            Action awaitResult() {
+                if (!WebDispatch::done(mSlot))
+                    return WebDispatch::waitAsync(mSlot);
+                return _return(controller->finishChatSend(mSlot));
+            }
+        };
+
+        ENDPOINT_ASYNC("GET", "/api/ws", Ws) {
+            ENDPOINT_ASYNC_INIT(Ws)
+
+            Action act() override {
+                return _return(controller->handleWsUpgrade(request));
             }
         };
 

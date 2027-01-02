@@ -648,6 +648,25 @@ namespace LOICollection::server::Plugins {
             });
     }
 
+    ll::Expected<bool> MutePlugin::isMute(const std::string& uuid) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(MutePluginErrorCode::Invalid));
+
+        auto snapshot = this->mImpl->snapshot();
+        if (!snapshot.has_value())
+            return ll::Unexpected(snapshot.error());
+
+        auto it = snapshot.value()->byUuid.find(uuid);
+        if (it == snapshot.value()->byUuid.end())
+            return false;
+
+        auto time = it->second.data.find("time");
+        if (time != it->second.data.end() && SystemUtils::isPastOrPresent(time->second))
+            return false;
+
+        return true;
+    }
+
     bool MutePlugin::isValid() {
         return this->mImpl->mLoaded.load(std::memory_order_acquire);
     }

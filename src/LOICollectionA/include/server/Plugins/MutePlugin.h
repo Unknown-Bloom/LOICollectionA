@@ -72,6 +72,7 @@ namespace LOICollection::server::Plugins {
         
         LOICOLLECTION_A_NDAPI ll::Expected<bool> hasMute(const std::string& id);
         LOICOLLECTION_A_NDAPI ll::Expected<bool> isMute(Player& player);
+        LOICOLLECTION_A_NDAPI ll::Expected<bool> isMute(const std::string& uuid);
 
         LOICOLLECTION_A_NDAPI bool isValid();
 

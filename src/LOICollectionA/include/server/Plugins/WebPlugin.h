@@ -97,6 +97,7 @@ namespace LOICollection::server::Plugins {
         void registeryCommand();
         void listenEvent();
         void unlistenEvent();
+        void broadcastPresence();
 
         struct Impl;
         std::unique_ptr<Impl> mImpl;

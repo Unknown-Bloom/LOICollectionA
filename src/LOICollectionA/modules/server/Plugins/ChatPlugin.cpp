@@ -37,6 +37,7 @@
 #include "LOICollectionA/include/CallbackUtils.h"
 #include "LOICollectionA/include/server/Plugins/LanguagePlugin.h"
 #include "LOICollectionA/include/server/Plugins/MutePlugin.h"
+#include "LOICollectionA/include/server/Events/modules/ChatBroadcastEvent.h"
 
 #include "LOICollectionA/utils/I18nUtils.h"
 #include "LOICollectionA/utils/core/SystemUtils.h"
@@ -579,46 +580,105 @@ namespace LOICollection::server::Plugins {
             if (event.self().isSimulatedPlayer())
                 return;
 
-            MutePlugin::getShared()->isMute(event.self())
-                .or_else([](ll::Error e) -> ll::Expected<bool> {
-                    if (e.isA<ll::ErrorCodeError>() && e.as<ll::ErrorCodeError>().ec == MutePlugin::makeErrorCode(MutePluginErrorCode::Invalid))
-                        return false;
-
-                    return ll::Unexpected(e);
-                })
-                .transform([this, &event](bool exists) -> void {
-                    if (exists)
+            auto result = this->broadcastInternal(
+                event.self().getUuid().asString(),
+                event.self().getRealName(),
+                event.message(),
+                "game",
+                &event.self()
+            );
+            if (!result.has_value()) {
+                if (result.error().isA<ll::ErrorCodeError>()) {
+                    auto ec = result.error().as<ll::ErrorCodeError>().ec;
+                    if (ec == makeErrorCode(ChatPluginErrorCode::Muted) || ec == makeErrorCode(ChatPluginErrorCode::Invalid))
                         return;
+                }
 
-                    event.cancel();
+                modules::defaultErrorHandler<ChatPlugin>(result.error());
+                return;
+            }
 
-                    std::string mChat = LOICollectionAPI::CallbackUtils::getInstance().translate(this->mImpl->options.FormatText, event.self());
-                    
-                    TextPacket packet = TextPacket::createChat({}, 
-                        fmt::format(fmt::runtime(mChat), event.message()), 
-                        {}, event.self().getXuid(), {}
-                    );
-
-                    auto snapshot = this->mImpl->blacklistSnapshot(event.self().getUuid().asString());
-                    if (!snapshot.has_value()) {
-                        modules::defaultErrorHandler<ChatPlugin>(snapshot.error());
-                        return;
-                    }
-
-                    auto const& targets = snapshot.value()->targets;
-                    ll::service::getLevel()->forEachPlayer([&packet, &targets](Player& mTarget) -> bool {
-                        if (mTarget.isSimulatedPlayer())
-                            return true;
-
-                        if (targets.contains(mTarget.getUuid().asString()))
-                            return true;
-
-                        packet.sendTo(mTarget);
-                        return true;
-                    });
-                })
-                .or_else(modules::defaultErrorHandler<ChatPlugin>);
+            event.cancel();
         }, ll::event::EventPriority::Normal);
+    }
+
+    ll::Expected<ChatBroadcastResult> ChatPlugin::broadcastInternal(const std::string& uuid, const std::string& name, const std::string& content, const std::string& source, observer<Player> sender) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(ChatPluginErrorCode::Invalid));
+
+        auto muted = MutePlugin::getShared()->isMute(uuid)
+            .or_else([](ll::Error e) -> ll::Expected<bool> {
+                if (e.isA<ll::ErrorCodeError>() && e.as<ll::ErrorCodeError>().ec == MutePlugin::makeErrorCode(MutePluginErrorCode::Invalid))
+                    return false;
+
+                return ll::Unexpected(e);
+            });
+        if (!muted.has_value())
+            return ll::Unexpected(muted.error());
+        if (muted.value())
+            return ll::makeErrorCodeError(makeErrorCode(ChatPluginErrorCode::Muted));
+
+        std::string format = this->mImpl->options.FormatText;
+        std::string translated = sender
+            ? LOICollectionAPI::CallbackUtils::getInstance().translate(format, *sender)
+            : LOICollectionAPI::CallbackUtils::getInstance().translate(format);
+
+        std::string fallback = name + ": " + content;
+        std::string formatted;
+        if (translated.empty() || translated == format || translated.find("{player") != std::string::npos) {
+            formatted = fallback;
+        } else {
+            try {
+                formatted = fmt::format(fmt::runtime(translated), content);
+            } catch (...) {
+                formatted = fallback;
+            }
+        }
+
+        if (formatted.empty())
+            formatted = fallback;
+
+        std::string xuid = sender ? sender->getXuid() : std::string{};
+        TextPacket packet = TextPacket::createChat({}, formatted, {}, xuid, {});
+
+        auto snapshot = this->mImpl->blacklistSnapshot(uuid);
+        if (!snapshot.has_value()) {
+            modules::defaultErrorHandler<ChatPlugin>(snapshot.error());
+            return ll::Unexpected(snapshot.error());
+        }
+
+        auto const& targets = snapshot.value()->targets;
+        if (auto level = ll::service::getLevel()) {
+            level->forEachPlayer([&packet, &targets](Player& target) -> bool {
+                if (target.isSimulatedPlayer())
+                    return true;
+
+                if (targets.contains(target.getUuid().asString()))
+                    return true;
+
+                packet.sendTo(target);
+                return true;
+            });
+        }
+
+        long long now = SystemUtils::getEpochMilliseconds();
+
+        ll::event::EventBus::getInstance().publish(LOICollection::server::Events::ChatBroadcastEvent(
+            uuid, name, content, now, source
+        ));
+
+        return ChatBroadcastResult{ content, formatted, now };
+    }
+
+    ll::Expected<ChatBroadcastResult> ChatPlugin::broadcastHeadless(const std::string& uuid, const std::string& name, const std::string& content, const std::string& source) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(ChatPluginErrorCode::Invalid));
+
+        observer<Player> sender = nullptr;
+        if (auto level = ll::service::getLevel())
+            sender = level->getPlayer(mce::UUID::fromString(uuid));
+
+        return this->broadcastInternal(uuid, name, content, source, sender);
     }
 
     void ChatPlugin::unlistenEvent() {

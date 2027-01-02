@@ -48,6 +48,8 @@
 #include "LOICollectionA/include/server/Plugins/WebPlugin.h"
 #include "LOICollectionA/include/server/Plugins/wallet/WalletPlugin.h"
 #include "LOICollectionA/include/server/Plugins/market/MarketPlugin.h"
+#include "LOICollectionA/include/server/Events/modules/ChatBroadcastEvent.h"
+#include "LOICollectionA/include/server/Events/modules/WalletTransferEvent.h"
 
 #include "LOICollectionA/modules/server/Plugins/web/WebAuth.h"
 #include "LOICollectionA/modules/server/Plugins/web/WebDispatch.h"
@@ -78,6 +80,8 @@ namespace LOICollection::server::Plugins {
 
         ll::event::ListenerPtr PlayerJoinEventListener;
         ll::event::ListenerPtr PlayerDisconnectEventListener;
+        ll::event::ListenerPtr ChatBroadcastEventListener;
+        ll::event::ListenerPtr WalletTransferEventListener;
 
         mutable std::shared_mutex mSnapshotMutex;
         std::vector<std::string> mOnlineNames;
@@ -224,17 +228,107 @@ namespace LOICollection::server::Plugins {
         });
     }
 
+    namespace WebPluginDetail {
+        std::string jsonEscape(const std::string& text) {
+            std::string out;
+            out.reserve(text.size() + 8);
+            for (unsigned char c : text) {
+                switch (c) {
+                    case '"': out += "\\\""; break;
+                    case '\\': out += "\\\\"; break;
+                    case '\b': out += "\\b"; break;
+                    case '\f': out += "\\f"; break;
+                    case '\n': out += "\\n"; break;
+                    case '\r': out += "\\r"; break;
+                    case '\t': out += "\\t"; break;
+                    default:
+                        if (c < 0x20) {
+                            static const char* digits = "0123456789abcdef";
+                            out += "\\u00";
+                            out.push_back(digits[(c >> 4) & 0x0F]);
+                            out.push_back(digits[c & 0x0F]);
+                        } else {
+                            out.push_back(static_cast<char>(c));
+                        }
+                }
+            }
+            return out;
+        }
+    }
+
+    void WebPlugin::broadcastPresence() {
+        if (!this->mImpl->mHub)
+            return;
+
+        std::string namesJson;
+        int count = 0;
+        {
+            std::shared_lock lock(this->mImpl->mSnapshotMutex);
+            count = static_cast<int>(this->mImpl->mOnlineNames.size());
+            for (const auto& name : this->mImpl->mOnlineNames) {
+                if (!namesJson.empty())
+                    namesJson += ",";
+                namesJson += "\"" + WebPluginDetail::jsonEscape(name) + "\"";
+            }
+        }
+
+        std::string data = "{\"online\":" + std::to_string(count) + ",\"players\":[" + namesJson + "]}";
+        this->mImpl->mHub->broadcast("presence", data);
+    }
+
     void WebPlugin::listenEvent() {
         ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
         this->mImpl->PlayerJoinEventListener = eventBus.emplaceListener<ll::event::PlayerJoinEvent>([this](ll::event::PlayerJoinEvent& event) mutable -> void {
             if (event.self().isSimulatedPlayer())
                 return;
             this->refreshSnapshots();
+            this->broadcastPresence();
         });
         this->mImpl->PlayerDisconnectEventListener = eventBus.emplaceListener<ll::event::PlayerDisconnectEvent>([this](ll::event::PlayerDisconnectEvent& event) mutable -> void {
             if (event.self().isSimulatedPlayer())
                 return;
             this->refreshSnapshots();
+            this->broadcastPresence();
+        });
+        this->mImpl->ChatBroadcastEventListener = eventBus.emplaceListener<LOICollection::server::Events::ChatBroadcastEvent>([this](LOICollection::server::Events::ChatBroadcastEvent& event) mutable -> void {
+            if (!this->mImpl->mHub)
+                return;
+
+            WebChatMessage message;
+            message.id = std::to_string(event.getTime()) + "_" + event.getUuid();
+            message.uuid = event.getUuid();
+            message.name = event.getName();
+            message.content = event.getContent();
+            message.formatted = event.getName() + ": " + event.getContent();
+            message.time = event.getTime();
+            this->mImpl->mHub->appendChat(message);
+
+            std::string data = "{\"id\":\"" + WebPluginDetail::jsonEscape(message.id)
+                + "\",\"uuid\":\"" + WebPluginDetail::jsonEscape(message.uuid)
+                + "\",\"name\":\"" + WebPluginDetail::jsonEscape(message.name)
+                + "\",\"content\":\"" + WebPluginDetail::jsonEscape(message.content)
+                + "\",\"formatted\":\"" + WebPluginDetail::jsonEscape(message.formatted)
+                + "\",\"time\":" + std::to_string(message.time)
+                + "}";
+            this->mImpl->mHub->broadcast("chat.message", data);
+        });
+        this->mImpl->WalletTransferEventListener = eventBus.emplaceListener<LOICollection::server::Events::WalletTransferEvent>([this](LOICollection::server::Events::WalletTransferEvent& event) mutable -> void {
+            if (!this->mImpl->mHub)
+                return;
+
+            long long time = event.getTime() / 1000000000LL;
+            std::string data = "{\"fromUuid\":\"" + WebPluginDetail::jsonEscape(event.getFromUuid())
+                + "\",\"fromName\":\"" + WebPluginDetail::jsonEscape(event.getFromName())
+                + "\",\"toUuid\":\"" + WebPluginDetail::jsonEscape(event.getToUuid())
+                + "\",\"toName\":\"" + WebPluginDetail::jsonEscape(event.getToName())
+                + "\",\"amount\":" + std::to_string(event.getAmount())
+                + ",\"fee\":" + std::to_string(event.getFee())
+                + ",\"type\":\"" + WebPluginDetail::jsonEscape(event.getType())
+                + "\",\"time\":" + std::to_string(time)
+                + "}";
+            this->mImpl->mHub->sendToUuid(event.getFromUuid(), "wallet.transfer", data);
+            if (event.getToUuid() != event.getFromUuid())
+                this->mImpl->mHub->sendToUuid(event.getToUuid(), "wallet.transfer", data);
         });
     }
 
@@ -244,8 +338,14 @@ namespace LOICollection::server::Plugins {
             eventBus.removeListener(this->mImpl->PlayerJoinEventListener);
         if (this->mImpl->PlayerDisconnectEventListener)
             eventBus.removeListener(this->mImpl->PlayerDisconnectEventListener);
+        if (this->mImpl->ChatBroadcastEventListener)
+            eventBus.removeListener(this->mImpl->ChatBroadcastEventListener);
+        if (this->mImpl->WalletTransferEventListener)
+            eventBus.removeListener(this->mImpl->WalletTransferEventListener);
         this->mImpl->PlayerJoinEventListener = nullptr;
         this->mImpl->PlayerDisconnectEventListener = nullptr;
+        this->mImpl->ChatBroadcastEventListener = nullptr;
+        this->mImpl->WalletTransferEventListener = nullptr;
     }
 
     std::string WebPlugin::getName() {
