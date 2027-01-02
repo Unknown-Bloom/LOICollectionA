@@ -17,7 +17,7 @@ Browser ──HTTP/WS──► WebServer (oatpp 1.3.0 + oatpp-websocket 1.3.0)
 - Read paths (listings, store ranking, ledger, chat history, ranking snapshots) run on executor threads and never enter the game thread.
 - Write paths (transfer, bank, market purchase, chat) are dispatched through `WebDispatch` to the game thread; coroutines suspend with `oatpp::async::Lock::waitAsync()` without occupying a thread. Timeouts return `504 request_timeout`, while the game thread still writes the idempotency terminal state when it finishes.
 - Static assets are loaded from `<modDir>/web` into memory at startup and served with ETag. When the module is disabled, no port is opened, no `web.db` is created, and no command or event listener is registered.
-- oatpp headers appear only in `modules/server/Plugins/web/**.cpp` and the internal `WebDto.h`; public headers and `Global.h` do not include oatpp.
+- Module headers live under `include/server/Plugins/web/`; oatpp headers appear only in `modules/server/Plugins/web/**.cpp` and the internal `WebDto.h`, while public module headers (`WebPlugin.h`, `WebSchema.h`) and `Global.h` do not include oatpp.
 
 ## Configuration
 

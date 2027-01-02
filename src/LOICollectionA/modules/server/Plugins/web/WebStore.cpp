@@ -15,7 +15,7 @@
 #include "LOICollectionA/data/sqlite/block/BlockRepository.h"
 #include "LOICollectionA/include/server/Plugins/types/web/WebSchema.h"
 
-#include "LOICollectionA/modules/server/Plugins/web/WebStore.h"
+#include "LOICollectionA/include/server/Plugins/web/WebStore.h"
 
 namespace LOICollection::server::Plugins {
     using LOICollection::data::FindMode;

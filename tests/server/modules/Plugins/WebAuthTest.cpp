@@ -9,9 +9,9 @@
 #include "LOICollectionA/ConfigPlugin.h"
 #include "LOICollectionA/data/sqlite/block/BlockRepository.h"
 
-#include "LOICollectionA/modules/server/Plugins/web/WebAuth.h"
-#include "LOICollectionA/modules/server/Plugins/web/WebServer.h"
-#include "LOICollectionA/modules/server/Plugins/web/WebStore.h"
+#include "LOICollectionA/include/server/Plugins/web/WebAuth.h"
+#include "LOICollectionA/include/server/Plugins/web/WebServer.h"
+#include "LOICollectionA/include/server/Plugins/web/WebStore.h"
 
 #include "common/data/StorageTestSupport.h"
 

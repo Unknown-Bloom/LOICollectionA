@@ -5,7 +5,7 @@
 
 #include <oatpp/parser/json/mapping/ObjectMapper.hpp>
 
-#include "LOICollectionA/modules/server/Plugins/web/WebDto.h"
+#include "LOICollectionA/include/server/Plugins/web/WebDto.h"
 
 namespace WebDtoTestSupport {
     std::shared_ptr<oatpp::parser::json::mapping::ObjectMapper> createStrictMapper() {

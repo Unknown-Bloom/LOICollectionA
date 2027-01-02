@@ -13,7 +13,7 @@
 
 #include <ll/api/thread/ServerThreadExecutor.h>
 
-#include "LOICollectionA/modules/server/Plugins/web/WebDispatch.h"
+#include "LOICollectionA/include/server/Plugins/web/WebDispatch.h"
 
 namespace LOICollection::server::Plugins {
     class WebDispatchSlot {

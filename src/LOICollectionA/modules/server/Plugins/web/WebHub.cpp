@@ -16,7 +16,7 @@
 #include <oatpp-websocket/AsyncConnectionHandler.hpp>
 #include <oatpp-websocket/AsyncWebSocket.hpp>
 
-#include "LOICollectionA/modules/server/Plugins/web/WebHub.h"
+#include "LOICollectionA/include/server/Plugins/web/WebHub.h"
 
 namespace LOICollection::server::Plugins {
     namespace WebHubDetail {

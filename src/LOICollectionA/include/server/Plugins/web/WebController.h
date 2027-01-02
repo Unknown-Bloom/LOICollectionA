@@ -3,7 +3,7 @@
 #include <memory>
 
 #include "LOICollectionA/base/Macro.h"
-#include "LOICollectionA/modules/server/Plugins/web/WebServer.h"
+#include "LOICollectionA/include/server/Plugins/web/WebServer.h"
 
 namespace oatpp::parser::json::mapping {
     class ObjectMapper;

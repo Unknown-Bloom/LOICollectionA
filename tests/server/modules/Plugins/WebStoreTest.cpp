@@ -10,7 +10,7 @@
 
 #include "LOICollectionA/data/sqlite/block/BlockRepository.h"
 
-#include "LOICollectionA/modules/server/Plugins/web/WebStore.h"
+#include "LOICollectionA/include/server/Plugins/web/WebStore.h"
 
 #include "common/TestSupport.h"
 #include "common/data/StorageTestSupport.h"

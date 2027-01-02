@@ -9,7 +9,7 @@
 #include "LOICollectionA/base/Macro.h"
 #include "LOICollectionA/base/Ownership.h"
 
-#include "LOICollectionA/modules/server/Plugins/web/WebStore.h"
+#include "LOICollectionA/include/server/Plugins/web/WebStore.h"
 
 namespace ll::io {
     class Logger;

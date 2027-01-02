@@ -38,13 +38,13 @@
 
 #include "LOICollectionA/include/server/Plugins/WebPlugin.h"
 
-#include "LOICollectionA/modules/server/Plugins/web/WebAuth.h"
-#include "LOICollectionA/modules/server/Plugins/web/WebController.h"
-#include "LOICollectionA/modules/server/Plugins/web/WebDispatch.h"
-#include "LOICollectionA/modules/server/Plugins/web/WebDto.h"
-#include "LOICollectionA/modules/server/Plugins/web/WebHub.h"
-#include "LOICollectionA/modules/server/Plugins/web/WebServer.h"
-#include "LOICollectionA/modules/server/Plugins/web/WebStore.h"
+#include "LOICollectionA/include/server/Plugins/web/WebAuth.h"
+#include "LOICollectionA/include/server/Plugins/web/WebController.h"
+#include "LOICollectionA/include/server/Plugins/web/WebDispatch.h"
+#include "LOICollectionA/include/server/Plugins/web/WebDto.h"
+#include "LOICollectionA/include/server/Plugins/web/WebHub.h"
+#include "LOICollectionA/include/server/Plugins/web/WebServer.h"
+#include "LOICollectionA/include/server/Plugins/web/WebStore.h"
 
 namespace LOICollection::server::Plugins {
     namespace WebServerDetail {

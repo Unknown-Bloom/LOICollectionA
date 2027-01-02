@@ -4,7 +4,7 @@
 #include <memory>
 #include <thread>
 
-#include "LOICollectionA/modules/server/Plugins/web/WebDispatch.h"
+#include "LOICollectionA/include/server/Plugins/web/WebDispatch.h"
 
 using namespace LOICollection::server::Plugins;
 
