@@ -634,8 +634,9 @@ code {
 .market-form .btn {
   justify-self: start;
 }
-.store-count {
+.input.store-count {
   width: 76px;
+  flex: 0 0 76px;
 }
 .input-sm {
   height: 30px;
@@ -1275,7 +1276,7 @@ code {
 .ledger-table-head,
 .ledger-table-row {
   display: grid;
-  grid-template-columns: 106px 86px minmax(0, 1fr) 120px;
+  grid-template-columns: 172px 86px minmax(0, 1fr) 120px;
   align-items: center;
   gap: 12px;
   padding: 0 18px;
@@ -1605,6 +1606,7 @@ code {
   display: flex;
   align-items: center;
   gap: 18px;
+  flex: none;
 }
 .store-stat {
   display: flex;
