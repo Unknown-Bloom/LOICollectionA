@@ -102,9 +102,9 @@ namespace LOICollection::data::sync {
 
     class SyncRuntime {
     public:
-        SyncRuntime();
-        explicit SyncRuntime(SyncNodeDeps deps);
-        ~SyncRuntime();
+        LOICOLLECTION_A_API SyncRuntime();
+        LOICOLLECTION_A_API explicit SyncRuntime(SyncNodeDeps deps);
+        LOICOLLECTION_A_API ~SyncRuntime();
 
         LOICOLLECTION_A_NDAPI static SyncRuntime& getInstance();
 

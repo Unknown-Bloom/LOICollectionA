@@ -4,19 +4,20 @@
 #include <functional>
 #include <memory>
 
+#include "LOICollectionA/base/Macro.h"
 #include "LOICollectionA/data/sync/internal/SyncExecutor.h"
 
 namespace LOICollection::data::sync::service_detail {
     class AsioExecutor final : public ISyncExecutor {
     public:
-        AsioExecutor(int ioThreads, int workerThreads);
-        ~AsioExecutor() override;
+        LOICOLLECTION_A_API AsioExecutor(int ioThreads, int workerThreads);
+        LOICOLLECTION_A_API ~AsioExecutor() override;
 
-        ll::Expected<void> start() override;
-        void stop() override;
-        void postWorker(std::function<void()> fn) override;
-        void postIo(std::function<void()> fn) override;
-        std::shared_ptr<ITimer> schedule(std::int64_t delayMs, std::function<void()> fn) override;
+        LOICOLLECTION_A_API ll::Expected<void> start() override;
+        LOICOLLECTION_A_API void stop() override;
+        LOICOLLECTION_A_API void postWorker(std::function<void()> fn) override;
+        LOICOLLECTION_A_API void postIo(std::function<void()> fn) override;
+        LOICOLLECTION_A_API std::shared_ptr<ITimer> schedule(std::int64_t delayMs, std::function<void()> fn) override;
 
     private:
         struct Impl;
@@ -25,6 +26,6 @@ namespace LOICollection::data::sync::service_detail {
 
     class AsioExecutorFactory final : public ISyncExecutorFactory {
     public:
-        std::shared_ptr<ISyncExecutor> create(int ioThreads, int workerThreads) override;
+        LOICOLLECTION_A_API std::shared_ptr<ISyncExecutor> create(int ioThreads, int workerThreads) override;
     };
 }

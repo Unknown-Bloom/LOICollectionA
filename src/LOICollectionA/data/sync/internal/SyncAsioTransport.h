@@ -2,19 +2,20 @@
 
 #include <memory>
 
+#include "LOICollectionA/base/Macro.h"
 #include "LOICollectionA/data/sync/internal/SyncTransport.h"
 
 namespace LOICollection::data::sync::service_detail {
     class AsioTransport final : public ISyncTransport {
     public:
-        AsioTransport();
-        ~AsioTransport() override;
+        LOICOLLECTION_A_API AsioTransport();
+        LOICOLLECTION_A_API ~AsioTransport() override;
 
-        ll::Expected<void> start(
+        LOICOLLECTION_A_API ll::Expected<void> start(
             std::string const& address, std::uint16_t port, AcceptHandler onAccept
         ) override;
-        void dial(std::string const& address, std::uint16_t port, DialHandler onDone) override;
-        void stop() override;
+        LOICOLLECTION_A_API void dial(std::string const& address, std::uint16_t port, DialHandler onDone) override;
+        LOICOLLECTION_A_API void stop() override;
 
     private:
         struct Impl;
@@ -23,6 +24,6 @@ namespace LOICollection::data::sync::service_detail {
 
     class AsioTransportFactory final : public ISyncTransportFactory {
     public:
-        std::shared_ptr<ISyncTransport> create() override;
+        LOICOLLECTION_A_API std::shared_ptr<ISyncTransport> create() override;
     };
 }

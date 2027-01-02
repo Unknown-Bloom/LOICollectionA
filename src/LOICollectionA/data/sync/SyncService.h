@@ -22,8 +22,8 @@ namespace LOICollection::data::sync {
 
     class SyncService {
     public:
-        SyncService(SyncConfig const& config, SyncRuntime& runtime);
-        ~SyncService();
+        LOICOLLECTION_A_API SyncService(SyncConfig const& config, SyncRuntime& runtime);
+        LOICOLLECTION_A_API ~SyncService();
 
         SyncService(SyncService const&) = delete;
         SyncService& operator=(SyncService const&) = delete;

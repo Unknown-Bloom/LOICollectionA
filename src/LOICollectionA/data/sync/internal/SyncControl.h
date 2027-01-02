@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "LOICollectionA/base/Macro.h"
 #include "LOICollectionA/data/sync/internal/SyncCore.h"
 #include "LOICollectionA/data/sync/internal/SyncFrame.h"
 
@@ -28,59 +29,59 @@ namespace LOICollection::data::sync::service_detail {
             bool ready = false;
         };
 
-        explicit SyncControl(SyncCore& core);
-        ~SyncControl();
+        LOICOLLECTION_A_API explicit SyncControl(SyncCore& core);
+        LOICOLLECTION_A_API ~SyncControl();
 
-        void bind(SyncLink& link);
+        LOICOLLECTION_A_API void bind(SyncLink& link);
 
-        void reset();
-        std::vector<Task> tick(std::int64_t now);
-        std::int64_t nextDeadline(std::int64_t now);
+        LOICOLLECTION_A_API void reset();
+        LOICOLLECTION_A_API std::vector<Task> tick(std::int64_t now);
+        LOICOLLECTION_A_API std::int64_t nextDeadline(std::int64_t now);
 
-        [[nodiscard]] bool leaderKnown();
-        [[nodiscard]] bool isLeader();
-        [[nodiscard]] NodeId leaderId();
-        [[nodiscard]] std::int64_t startedAt() const noexcept;
+        LOICOLLECTION_A_NDAPI bool leaderKnown();
+        LOICOLLECTION_A_NDAPI bool isLeader();
+        LOICOLLECTION_A_NDAPI NodeId leaderId();
+        LOICOLLECTION_A_NDAPI std::int64_t startedAt() const noexcept;
 
-        void stamp(SyncMessage& message);
-        SyncMessage readyMessage();
-        SyncMessage spineAttachMessage();
-        std::vector<Task> connectionReadyTasks();
+        LOICOLLECTION_A_API void stamp(SyncMessage& message);
+        LOICOLLECTION_A_API SyncMessage readyMessage();
+        LOICOLLECTION_A_API SyncMessage spineAttachMessage();
+        LOICOLLECTION_A_API std::vector<Task> connectionReadyTasks();
 
-        void handleReady(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handlePreVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handlePreVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleHeartbeat(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleHeartbeatAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleSpineAttach(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleSpineAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleIdentityAnnounce(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void announceSelf();
-        void handleFencePrepare(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleFencePromise(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
-        void handleFenceGrant(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        LOICOLLECTION_A_API void handleReady(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        LOICOLLECTION_A_API void handlePreVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        LOICOLLECTION_A_API void handlePreVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        LOICOLLECTION_A_API void handleVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        LOICOLLECTION_A_API void handleVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        LOICOLLECTION_A_API void handleHeartbeat(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        LOICOLLECTION_A_API void handleHeartbeatAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        LOICOLLECTION_A_API void handleSpineAttach(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        LOICOLLECTION_A_API void handleSpineAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        LOICOLLECTION_A_API void handleIdentityAnnounce(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        LOICOLLECTION_A_API void announceSelf();
+        LOICOLLECTION_A_API void handleFencePrepare(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        LOICOLLECTION_A_API void handleFencePromise(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        LOICOLLECTION_A_API void handleFenceGrant(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
 
-        void requestFence(std::string const& xuid);
-        FenceState fenceState(std::string const& xuid);
+        LOICOLLECTION_A_API void requestFence(std::string const& xuid);
+        LOICOLLECTION_A_API FenceState fenceState(std::string const& xuid);
 
-        [[nodiscard]] NodeId temporaryParent();
-        [[nodiscard]] std::unordered_map<OriginId, Seq> trimAdvice();
-        [[nodiscard]] bool fenceEnabled() const noexcept;
+        LOICOLLECTION_A_NDAPI NodeId temporaryParent();
+        LOICOLLECTION_A_NDAPI std::unordered_map<OriginId, Seq> trimAdvice();
+        LOICOLLECTION_A_NDAPI bool fenceEnabled() const noexcept;
 
-        void recordOnlineConnections(
+        LOICOLLECTION_A_API void recordOnlineConnections(
             std::vector<std::shared_ptr<Connection>> const& conns, std::int64_t now
         );
-        std::unordered_map<NodeId, std::int64_t> lastOnlineSnapshot();
+        LOICOLLECTION_A_API std::unordered_map<NodeId, std::int64_t> lastOnlineSnapshot();
 
-        [[nodiscard]] Presence clusterPresence();
-        std::string onlineText();
-        void logLeaderChange(NodeId previous, NodeId current, std::uint64_t term, bool self);
-        void logClusterProbe();
+        LOICOLLECTION_A_NDAPI Presence clusterPresence();
+        LOICOLLECTION_A_API std::string onlineText();
+        LOICOLLECTION_A_API void logLeaderChange(NodeId previous, NodeId current, std::uint64_t term, bool self);
+        LOICOLLECTION_A_API void logClusterProbe();
 
-        std::vector<std::pair<NodeId, NodeId>> treeSnapshot();
-        void neighborNodes(NodeId& parent, NodeId& backup, std::unordered_set<NodeId>& children);
+        LOICOLLECTION_A_API std::vector<std::pair<NodeId, NodeId>> treeSnapshot();
+        LOICOLLECTION_A_API void neighborNodes(NodeId& parent, NodeId& backup, std::unordered_set<NodeId>& children);
 
     private:
         struct Impl;
