@@ -446,6 +446,14 @@
     if (!allowed[page]) page = 'overview';
     state.page = page;
     $$('#nav .nav-item').forEach((node) => node.classList.toggle('active', node.dataset.page === page));
+    const nav = $('#nav');
+    const active = $('#nav .nav-item.active');
+    if (nav && active) {
+      const navRect = nav.getBoundingClientRect();
+      const itemRect = active.getBoundingClientRect();
+      if (itemRect.left < navRect.left || itemRect.right > navRect.right)
+        nav.scrollLeft += itemRect.left + itemRect.width / 2 - (navRect.left + navRect.width / 2);
+    }
     if (location.hash !== `#/${page}`) history.replaceState(null, '', `#/${page}`);
     updateTopbar();
     const view = $('#view');
@@ -866,6 +874,7 @@ ${transferFormHtml('ov', { summary: true })}
       )}
 <div class="stack">
 <section class="stat-grid">${statCardsHtml(data)}</section>
+${serverCardHtml(data.server || {})}
 <div class="two-col">
 <section class="card">
 <div class="card-head"><div><h2 class="card-title">${esc(t('overview.recent'))}</h2><p class="card-sub">${esc(t('overview.recentSub'))}</p></div><a class="card-link" href="#/wallet">${esc(t('overview.viewAll'))}${icon('chevron')}</a></div>
@@ -880,7 +889,6 @@ ${quick}
 </section>
 </div>
 </div>
-${serverCardHtml(data.server || {})}
 </div>`;
       updateOnlineCard();
       wireTransferForm($('#ov-form'), 'ov');

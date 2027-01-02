@@ -2391,17 +2391,26 @@ code {
   }
   .nav {
     flex-direction: row;
-    gap: 0;
+    gap: 2px;
     padding: 0;
-    overflow: visible;
+    min-width: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .nav::-webkit-scrollbar {
+    display: none;
   }
   .nav-item {
-    flex: 1;
+    flex: 0 0 auto;
+    min-width: 68px;
     height: 100%;
     flex-direction: column;
     gap: 3px;
     justify-content: center;
-    padding: 0;
+    padding: 0 10px;
     font-size: 10.5px;
     border-radius: 8px;
   }
