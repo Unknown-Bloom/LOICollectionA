@@ -245,6 +245,40 @@ TEST(SandboxSnapshotTest, MultiDatasetMultiOriginSnapshotUnderThrottle) {
     EXPECT_EQ(*second, sandbox_snapshot_support::longValue(14));
 }
 
+TEST(SandboxSnapshotTest, EmptySnapshotAdvancesAppliedAfterTrim) {
+    loic::test::SandboxOptions options;
+    options.nodeCount = 2;
+    options.seed = 56;
+    options.strict = true;
+    loic::test::Sandbox sandbox(options);
+    sandbox.read(1, "emptysnap", "probe", "name");
+    sandbox.startNode(1);
+    sandbox.runFor(2500);
+    sandbox.upsert(1, "emptysnap", "row-1", "name", "deleted-later");
+    bool deleted = false;
+    sandbox.scheduler().runInline(1, [&]() -> void {
+        auto core = sandbox.runtime(1).findTableCore("data:test", "emptysnap");
+        if (core.has_value())
+            deleted = core->delRow("row-1").has_value();
+    });
+    ASSERT_TRUE(deleted);
+    auto trimmed = sandbox.trimJournal(1, "data:test", 1, 2);
+    ASSERT_TRUE(trimmed);
+
+    sandbox.startNode(2);
+    ASSERT_TRUE(sandbox.waitConverged(120000));
+    auto applied = sandbox.runtime(2).metrics().datasets;
+    ASSERT_EQ(applied.size(), 1u);
+    bool found = false;
+    for (auto const& [origin, seq] : applied[0].appliedVector) {
+        if (origin == 1 && seq == 2) {
+            found = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(found);
+}
+
 TEST(SandboxSnapshotTest, ManifestAndPageProofsRejectTamperingAndForgery) {
     using namespace LOICollection::data::sync;
     loic::test::SandboxOptions options;

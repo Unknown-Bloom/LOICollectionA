@@ -69,15 +69,23 @@ namespace LOICollection::data::sync::service_detail {
         struct SnapshotInbound {
             SnapshotManifestData manifest;
             std::map<std::uint32_t, std::string> pages;
+            std::map<std::uint32_t, std::int64_t> inflight;
             NodeId provider = 0;
             std::int64_t updatedAt = 0;
-            std::size_t outstanding = 0;
             std::size_t requested = 0;
             std::size_t bytes = 0;
         };
 
         std::mutex& stripeFor(std::string_view dataset);
-        void processPack(NodeId fromNode, std::string const& payload);
+        bool blockedFor(std::shared_ptr<Connection> const& conn, std::string_view dataset);
+        void installSnapshotState(SnapshotManifestData const& manifest, std::vector<RowChange> rows);
+        void sendPackEnvelopes(
+            std::shared_ptr<Connection> const& conn, std::vector<BatchEnvelope> const& envelopes
+        );
+        void processPack(
+            NodeId fromNode, std::string const& payload,
+            std::shared_ptr<Connection> const& source = {}
+        );
         void retryDeferredPacks(std::int64_t now);
         void tickWorker(std::int64_t now);
         void sealLocalBatches(std::int64_t now);

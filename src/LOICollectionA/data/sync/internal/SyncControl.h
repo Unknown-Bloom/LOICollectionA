@@ -86,6 +86,7 @@ namespace LOICollection::data::sync::service_detail {
     private:
         struct HeartbeatAgg {
             NodeId upstream = 0;
+            std::uint64_t term = 0;
             std::int64_t deadline = 0;
             std::map<OriginId, Seq> merged;
             bool replied = false;
@@ -139,6 +140,7 @@ namespace LOICollection::data::sync::service_detail {
         std::int64_t mLastHeartbeat = 0;
         std::int64_t mLastLeaderContact = 0;
         std::int64_t mStartedAt = 0;
+        std::int64_t mLeaderSince = 0;
         std::uint64_t mHeartbeatSeq = 0;
         std::map<OriginId, Seq> mTrimAdvice;
         std::map<OriginId, Seq> mNextTrimAdvice;

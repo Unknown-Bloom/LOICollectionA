@@ -300,7 +300,7 @@
                 "HeartbeatMs": 500, // 主服心跳间隔（单位为毫秒）
                 "ElectionTimeoutMinMs": 1200, // 选举超时下限（单位为毫秒）
                 "ElectionTimeoutMaxMs": 2400, // 选举超时上限（单位为毫秒）
-                "LeaseTtlMs": 3000 // 主服租约与树广播周期（单位为毫秒）
+                "LeaseTtlMs": 3000 // 保留字段（主服租约由心跳与选举超时维持）
             },
             "Journal": { // 变更日志配置
                 "RetentionHours": 72, // 日志保留时长（单位为小时）
@@ -318,7 +318,7 @@
                 "QueueBytes": 4194304, // 单连接发送队列上限
                 "FrameDeadlineMs": 5000, // 单帧绝对读取截止时间（毫秒）
                 "WriteStallMs": 5000, // 写停滞断开阈值（毫秒）
-                "DurableWrites": true // 是否要求持久化写入
+                "DurableWrites": true // 保留字段（SQLite 持久化策略由连接池统一配置）
             },
             "Spine": { // 静态脊树配置
                 "Fanout": 5, // 静态树扇出
@@ -336,7 +336,7 @@
             "PlayerFence": { // 玩家写栅栏配置
                 "Mode": "Off", // Off / BestEffort / Quorum
                 "TimeoutMs": 1500, // 获取与追平总超时（毫秒）
-                "BatchWindowMs": 10 // leader 合并窗口（毫秒）
+                "BatchWindowMs": 10 // 保留字段（当前栅栏请求立即发送）
             },
             "Diagnostics": { // 诊断日志配置
                 "IntervalSeconds": 60, // 周期输出诊断日志的间隔（单位为秒）

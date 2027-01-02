@@ -115,6 +115,7 @@ namespace LOICollection::data::sync::service_detail {
             this->mIdentityAnnounces.emplace(this->mCore.config.nodeId, this->mSelfAnnounce);
         }
         this->mStartedAt = this->mCore.nowMs();
+        this->mLeaderSince = 0;
         this->mElectionDeadline = this->nextElectionDeadline();
     }
 
@@ -189,6 +190,8 @@ namespace LOICollection::data::sync::service_detail {
                 this->mLeaderProofs.push_back(VoteProof{ voter, signature });
         this->mLastHeartbeat = this->mCore.nowMs();
         this->mLastLeaderContact = this->mLastHeartbeat;
+        this->mLeaderSince = this->mLastHeartbeat;
+        this->mLastOnlineAt.clear();
         this->mCore.runtime.logInfo(
             "DatabaseSync node " + std::to_string(this->mCore.config.nodeId)
             + " became leader at term " + std::to_string(this->mTerm)
@@ -308,14 +311,36 @@ namespace LOICollection::data::sync::service_detail {
         if (this->mIsLeader) {
             if (now - this->mLastHeartbeat >= this->mCore.config.election.heartbeatMs) {
                 auto previous = this->mHeartbeatAcks.find(this->mHeartbeatSeq);
-                if (previous != this->mHeartbeatAcks.end() && !previous->second.empty()) {
-                    auto merged = this->localAppliedMinLocked();
+                auto merged = this->localAppliedMinLocked();
+                if (previous != this->mHeartbeatAcks.end()) {
                     for (auto const& [node, applied] : previous->second) {
                         (void)node;
                         merged = minApplied(merged, applied);
                     }
-                    this->mTrimAdvice = std::move(merged);
                 }
+                auto graceMinutes = this->mCore.config.journal.offlineGraceMinutes;
+                auto graceMs = static_cast<std::int64_t>(graceMinutes) * 60000;
+                for (auto const& node : this->mCore.config.nodes) {
+                    if (node.id == this->mCore.config.nodeId)
+                        continue;
+                    if (previous != this->mHeartbeatAcks.end()
+                        && previous->second.contains(node.id))
+                        continue;
+                    bool participating = true;
+                    if (graceMs > 0) {
+                        auto online = this->mLastOnlineAt.find(node.id);
+                        auto defaultSeen = std::max(this->mStartedAt, this->mLeaderSince);
+                        auto lastSeen = online != this->mLastOnlineAt.end()
+                            ? online->second : defaultSeen;
+                        participating = now - lastSeen <= graceMs;
+                    }
+                    if (participating)
+                        for (auto& [origin, seq] : merged) {
+                            (void)origin;
+                            seq = 0;
+                        }
+                }
+                this->mTrimAdvice = std::move(merged);
                 this->mHeartbeatSeq += 1;
                 this->mLastHeartbeat = now;
                 this->mLastLeaderContact = now;
@@ -656,6 +681,20 @@ namespace LOICollection::data::sync::service_detail {
         std::vector<Task> tasks;
         {
             std::lock_guard lock(this->mControlMutex);
+            if (message.term > this->mTerm) {
+                if (this->mIsLeader)
+                    return;
+                if (message.term - this->mTerm > kMaxTermJump) {
+                    this->mCore.warnThrottled(
+                        "vote-resp-term:" + std::to_string(message.sourceNode),
+                        "DatabaseSync ignored vote response with excessive term jump from node "
+                        + std::to_string(message.sourceNode)
+                    );
+                    return;
+                }
+                this->stepDownLocked(message.term);
+                return;
+            }
             if (message.term != this->mTerm) {
                 this->mCore.warnThrottled(
                     "vote-resp-term:" + std::to_string(message.sourceNode),
@@ -695,14 +734,6 @@ namespace LOICollection::data::sync::service_detail {
             std::lock_guard lock(this->mControlMutex);
             if (message.term < this->mTerm)
                 return;
-            if (message.term > this->mTerm && message.term - this->mTerm > kMaxTermJump) {
-                this->mCore.warnThrottled(
-                    "heartbeat-term:" + std::to_string(conn->nodeId),
-                    "DatabaseSync rejected heartbeat with excessive term jump from node "
-                    + std::to_string(conn->nodeId)
-                );
-                return;
-            }
             if (!this->validLeaderProofsLocked(message)) {
                 this->mCore.warnThrottled(
                     "heartbeat-proof:" + std::to_string(conn->nodeId),
@@ -730,9 +761,14 @@ namespace LOICollection::data::sync::service_detail {
             seenTerm = this->mTerm;
             self = false;
             auto seq = message.valueA;
+            if (auto existing = this->mHeartbeatAggs.find(seq);
+                existing != this->mHeartbeatAggs.end() && existing->second.term != message.term) {
+                this->mHeartbeatAggs.erase(existing);
+            }
             if (!this->mHeartbeatAggs.contains(seq)) {
                 HeartbeatAgg agg;
                 agg.upstream = conn->nodeId;
+                agg.term = message.term;
                 agg.deadline = this->mCore.nowMs() + std::max(1, std::min(100, this->mCore.config.election.heartbeatMs / 4));
                 agg.merged = this->localAppliedMinLocked();
                 this->mHeartbeatAggs.emplace(seq, std::move(agg));
@@ -743,27 +779,46 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncControl::handleHeartbeatAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-        if (message.sourceNode == 0 || message.nodeId != message.sourceNode
-            || !this->mCore.isAllowedNode(message.sourceNode)) {
+        if (message.sourceNode == 0 || message.nodeId == 0
+            || !this->mCore.isAllowedNode(message.sourceNode)
+            || !this->mCore.isAllowedNode(message.nodeId)) {
             this->mCore.warnThrottled(
                 "heartbeat-ack-ident:" + std::to_string(conn->nodeId),
-                "DatabaseSync rejected heartbeat ack with mismatched identity from node "
+                "DatabaseSync rejected heartbeat ack with invalid identity from node "
                 + std::to_string(conn->nodeId)
             );
             return;
         }
-        std::lock_guard lock(this->mControlMutex);
-        if (!this->mIsLeader || message.term != this->mTerm)
-            return;
-        this->mLastOnlineAt[message.sourceNode] = this->mCore.nowMs();
-        auto seq = message.valueA;
-        if (seq == 0 || seq > this->mHeartbeatSeq)
-            return;
         std::map<OriginId, Seq> applied;
         for (auto const& [origin, value] : message.applied)
             if (this->mCore.isAllowedNode(origin))
                 applied[origin] = value;
-        this->mHeartbeatAcks[seq][message.sourceNode] = std::move(applied);
+        SyncMessage forwarded;
+        NodeId upstream = 0;
+        {
+            std::lock_guard lock(this->mControlMutex);
+            if (message.term != this->mTerm)
+                return;
+            auto seq = message.valueA;
+            if (this->mIsLeader) {
+                if (seq == 0 || seq > this->mHeartbeatSeq)
+                    return;
+                this->mLastOnlineAt[message.nodeId] = this->mCore.nowMs();
+                this->mHeartbeatAcks[seq][message.nodeId] = std::move(applied);
+                return;
+            }
+            auto agg = this->mHeartbeatAggs.find(seq);
+            if (agg == this->mHeartbeatAggs.end())
+                return;
+            upstream = agg->second.upstream;
+            if (upstream == 0 || upstream == message.sourceNode
+                || upstream == this->mCore.config.nodeId)
+                return;
+            forwarded = message;
+            forwarded.applied = mapToPairs(applied);
+        }
+        if (this->mLink)
+            this->mLink->sendRouted(upstream, MessageType::HeartbeatAck, forwarded);
     }
 
     void SyncControl::handleSpineAttach(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {

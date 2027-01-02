@@ -137,6 +137,7 @@ namespace LOICollection::data::sync::service_detail {
         std::int64_t mParentMissingSince = 0;
 
         std::shared_ptr<ITimer> mMaintenanceTimer;
+        std::mutex mMaintenanceTimerMutex;
 
         std::mutex mHandshakeMutex;
         int mActiveHandshakes = 0;

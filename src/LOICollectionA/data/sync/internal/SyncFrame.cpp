@@ -152,10 +152,17 @@ namespace LOICollection::data::sync::service_detail {
             this->snapshotBytes = 0;
             this->writing = false;
         }
-        if (this->readTimer)
-            this->readTimer->cancel();
-        if (this->writeTimer)
-            this->writeTimer->cancel();
+        std::shared_ptr<ITimer> readTimer;
+        std::shared_ptr<ITimer> writeTimer;
+        {
+            std::lock_guard lock(this->timerMutex);
+            readTimer = std::move(this->readTimer);
+            writeTimer = std::move(this->writeTimer);
+        }
+        if (readTimer)
+            readTimer->cancel();
+        if (writeTimer)
+            writeTimer->cancel();
         if (this->socket)
             this->socket->close();
         return true;

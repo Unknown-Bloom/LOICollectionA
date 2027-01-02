@@ -14,7 +14,7 @@
 namespace LOICollection::data::sync::service_detail {
     class AsioExecutor final : public ISyncExecutor {
     public:
-        AsioExecutor() = default;
+        AsioExecutor(int ioThreads, int workerThreads);
         ~AsioExecutor() override;
 
         ll::Expected<void> start() override;
@@ -29,11 +29,13 @@ namespace LOICollection::data::sync::service_detail {
         std::shared_ptr<asio::thread_pool> mWorkers;
         std::vector<std::thread> mIoThreads;
         std::mutex mMutex;
+        int mIoThreadCount = 2;
+        int mWorkerThreadCount = 4;
         bool mStarted = false;
     };
 
     class AsioExecutorFactory final : public ISyncExecutorFactory {
     public:
-        std::shared_ptr<ISyncExecutor> create() override;
+        std::shared_ptr<ISyncExecutor> create(int ioThreads, int workerThreads) override;
     };
 }

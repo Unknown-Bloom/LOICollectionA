@@ -131,7 +131,7 @@ namespace loic::test {
         : mContext(std::move(context)) {}
 
     std::shared_ptr<LOICollection::data::sync::service_detail::ISyncExecutor>
-    SandboxExecutorFactory::create() {
+    SandboxExecutorFactory::create(int, int) {
         auto state = std::make_shared<SandboxExecutorState>();
         this->mContext->state = state;
         return std::make_shared<SandboxExecutor>(this->mContext, state);

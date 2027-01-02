@@ -142,6 +142,10 @@ TEST(SyncConfigTest, RejectsOutOfRangeTransportLimits) {
     auto frame = sync_config_test::validConfig();
     frame.transport.maxFrameBytes = 1024;
     EXPECT_FALSE(frame.validate().has_value());
+
+    auto batch = sync_config_test::validConfig();
+    batch.transport.batchBytes = static_cast<std::int64_t>(batch.transport.packBytes) + 1;
+    EXPECT_FALSE(batch.validate().has_value());
 }
 
 TEST(SyncConfigTest, RejectsInvalidRepairAndDiagnosticsLimits) {

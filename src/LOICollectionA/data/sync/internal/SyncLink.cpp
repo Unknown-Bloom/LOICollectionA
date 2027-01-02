@@ -75,9 +75,14 @@ namespace LOICollection::data::sync::service_detail {
         this->mCore.running.store(false);
         this->mCore.notify();
 
-        if (this->mMaintenanceTimer) {
-            this->mMaintenanceTimer->cancel();
-            this->mMaintenanceTimer.reset();
+        {
+            std::shared_ptr<ITimer> timer;
+            {
+                std::lock_guard lock(this->mMaintenanceTimerMutex);
+                timer = std::move(this->mMaintenanceTimer);
+            }
+            if (timer)
+                timer->cancel();
         }
 
         std::vector<std::shared_ptr<Connection>> conns;
@@ -158,6 +163,7 @@ namespace LOICollection::data::sync::service_detail {
             return;
         }
         auto conn = makeShared<Connection>(socket);
+        conn->queueLimit = std::max<std::size_t>(4096, this->mCore.config.transport.queueBytes);
         this->mCore.postWorker([this, conn, remoteIp]() -> void {
             this->handshakeResponder(conn, remoteIp);
         });
@@ -219,11 +225,17 @@ namespace LOICollection::data::sync::service_detail {
     void SyncLink::startMaintenance() {
         if (!this->mCore.running.load() || this->mCore.stopping.load() || !this->mCore.executor)
             return;
-        this->mMaintenanceTimer = this->mCore.executor->schedule(10, [this]() -> void {
+        auto timer = this->mCore.executor->schedule(10, [this]() -> void {
             if (this->mCore.stopping.load() || !this->mCore.running.load())
                 return;
             this->maintenance();
         });
+        std::lock_guard lock(this->mMaintenanceTimerMutex);
+        if (this->mCore.stopping.load()) {
+            timer->cancel();
+            return;
+        }
+        this->mMaintenanceTimer = std::move(timer);
     }
 
     void SyncLink::maintenance() {
@@ -263,6 +275,7 @@ namespace LOICollection::data::sync::service_detail {
                 this->pruneBackupConnections();
         }
         if (this->mControl) {
+            this->mControl->recordOnlineConnections(this->connectionSnapshot(), now);
             auto tasks = this->mControl->tick(now);
             for (auto const& task : tasks) {
                 if (task.target)
@@ -326,6 +339,9 @@ namespace LOICollection::data::sync::service_detail {
                         auto conn = makeShared<Connection>(socket);
                         conn->nodeId = target;
                         conn->initiator = true;
+                        conn->queueLimit = std::max<std::size_t>(
+                            4096, this->mCore.config.transport.queueBytes
+                        );
                         this->mCore.postWorker([this, conn]() -> void {
                             this->handshakeInitiator(conn);
                         });
@@ -460,6 +476,13 @@ namespace LOICollection::data::sync::service_detail {
     ) {
         if (!conn || !conn->alive.load() || !conn->ready.load())
             return;
+        if (payload.size() + 64 > this->mCore.config.transport.maxFrameBytes) {
+            this->mCore.warnThrottled(
+                "frame-oversized:" + std::to_string(conn->nodeId),
+                "DatabaseSync dropped oversized frame to node " + std::to_string(conn->nodeId)
+            );
+            return;
+        }
         bool start = false;
         auto priority = priorityOf(type);
         auto result = conn->enqueueFrame(type, payload, priority, start);
@@ -586,6 +609,13 @@ namespace LOICollection::data::sync::service_detail {
     void SyncLink::sendPackTo(std::shared_ptr<Connection> const& conn, std::string_view pack) {
         if (!conn || !conn->alive.load() || !conn->ready.load())
             return;
+        if (pack.size() + 64 > this->mCore.config.transport.maxFrameBytes) {
+            this->mCore.warnThrottled(
+                "pack-oversized:" + std::to_string(conn->nodeId),
+                "DatabaseSync dropped oversized pack to node " + std::to_string(conn->nodeId)
+            );
+            return;
+        }
         bool start = false;
         auto result = conn->enqueueFrame(MessageType::Pack, pack, FramePriority::Data, start);
         if (result == Connection::QueueResult::Failed) {
@@ -641,14 +671,29 @@ namespace LOICollection::data::sync::service_detail {
     void SyncLink::armReadTimer(std::shared_ptr<Connection> conn, int timeoutMs) {
         if (!conn || !this->mCore.executor)
             return;
-        if (conn->readTimer)
-            conn->readTimer->cancel();
-        conn->readTimer = this->mCore.executor->schedule(timeoutMs, [this, conn]() -> void {
+        auto timer = this->mCore.executor->schedule(timeoutMs, [this, conn]() -> void {
             if (!conn || !conn->alive.load())
                 return;
             conn->close();
             this->onConnectionClosed(conn);
         });
+        std::shared_ptr<ITimer> previous;
+        bool discard = false;
+        {
+            std::lock_guard lock(conn->timerMutex);
+            if (!conn->alive.load()) {
+                discard = true;
+            } else {
+                previous = std::move(conn->readTimer);
+                conn->readTimer = timer;
+            }
+        }
+        if (discard) {
+            timer->cancel();
+            return;
+        }
+        if (previous)
+            previous->cancel();
     }
 
     void SyncLink::continueReadHeader(std::shared_ptr<Connection> conn) {
@@ -656,7 +701,12 @@ namespace LOICollection::data::sync::service_detail {
             return;
         if (!this->mCore.executor || !conn->socket)
             return;
-        if (!conn->readTimer)
+        bool hasTimer = false;
+        {
+            std::lock_guard lock(conn->timerMutex);
+            hasTimer = static_cast<bool>(conn->readTimer);
+        }
+        if (!hasTimer)
             this->armReadTimer(conn, this->mCore.config.transport.frameDeadlineMs);
         while (conn->readHeaderGot < 4) {
             auto count = conn->socket->readSome(
@@ -676,9 +726,14 @@ namespace LOICollection::data::sync::service_detail {
             });
             return;
         }
-        if (conn->readTimer) {
-            conn->readTimer->cancel();
-            conn->readTimer.reset();
+        {
+            std::shared_ptr<ITimer> timer;
+            {
+                std::lock_guard lock(conn->timerMutex);
+                timer = std::move(conn->readTimer);
+            }
+            if (timer)
+                timer->cancel();
         }
         auto length = readU32(conn->readHeader.data());
         if (length == 0 || length > this->mCore.config.transport.maxFrameBytes) {
@@ -697,7 +752,12 @@ namespace LOICollection::data::sync::service_detail {
             return;
         if (!this->mCore.executor || !conn->socket)
             return;
-        if (!conn->readTimer)
+        bool hasTimer = false;
+        {
+            std::lock_guard lock(conn->timerMutex);
+            hasTimer = static_cast<bool>(conn->readTimer);
+        }
+        if (!hasTimer)
             this->armReadTimer(conn, this->mCore.config.transport.frameDeadlineMs);
         while (conn->readBodyGot < conn->readBody.size()) {
             auto count = conn->socket->readSome(
@@ -717,9 +777,14 @@ namespace LOICollection::data::sync::service_detail {
             });
             return;
         }
-        if (conn->readTimer) {
-            conn->readTimer->cancel();
-            conn->readTimer.reset();
+        {
+            std::shared_ptr<ITimer> timer;
+            {
+                std::lock_guard lock(conn->timerMutex);
+                timer = std::move(conn->readTimer);
+            }
+            if (timer)
+                timer->cancel();
         }
         conn->lastSeen.store(this->mCore.nowMs());
         std::string body = std::move(conn->readBody);
@@ -770,6 +835,15 @@ namespace LOICollection::data::sync::service_detail {
         if (message.nodeId == 0)
             message.nodeId = message.sourceNode;
         if (!this->mCore.isAllowedNode(message.sourceNode)) {
+            this->startRead(conn);
+            return;
+        }
+        if (message.msgId == 0 && message.sourceNode != conn->nodeId) {
+            this->mCore.warnThrottled(
+                "direct-source:" + std::to_string(conn->nodeId),
+                "DatabaseSync rejected direct message with mismatched source from node "
+                + std::to_string(conn->nodeId)
+            );
             this->startRead(conn);
             return;
         }
@@ -908,14 +982,29 @@ namespace LOICollection::data::sync::service_detail {
     void SyncLink::armWriteTimer(std::shared_ptr<Connection> conn, int timeoutMs) {
         if (!conn || !this->mCore.executor)
             return;
-        if (conn->writeTimer)
-            conn->writeTimer->cancel();
-        conn->writeTimer = this->mCore.executor->schedule(timeoutMs, [this, conn]() -> void {
+        auto timer = this->mCore.executor->schedule(timeoutMs, [this, conn]() -> void {
             if (!conn || !conn->alive.load())
                 return;
             conn->close();
             this->onConnectionClosed(conn);
         });
+        std::shared_ptr<ITimer> previous;
+        bool discard = false;
+        {
+            std::lock_guard lock(conn->timerMutex);
+            if (!conn->alive.load()) {
+                discard = true;
+            } else {
+                previous = std::move(conn->writeTimer);
+                conn->writeTimer = timer;
+            }
+        }
+        if (discard) {
+            timer->cancel();
+            return;
+        }
+        if (previous)
+            previous->cancel();
     }
 
     void SyncLink::pumpWrite(std::shared_ptr<Connection> conn) {
@@ -940,9 +1029,14 @@ namespace LOICollection::data::sync::service_detail {
                 conn->writeOffset += static_cast<std::size_t>(count);
                 if (conn->writeOffset < conn->writeBuffer.size())
                     continue;
-                if (conn->writeTimer) {
-                    conn->writeTimer->cancel();
-                    conn->writeTimer.reset();
+                {
+                    std::shared_ptr<ITimer> timer;
+                    {
+                        std::lock_guard lock(conn->timerMutex);
+                        timer = std::move(conn->writeTimer);
+                    }
+                    if (timer)
+                        timer->cancel();
                 }
                 conn->writeBuffer.clear();
                 conn->writeOffset = 0;

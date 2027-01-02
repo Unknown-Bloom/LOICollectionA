@@ -263,7 +263,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | 保留字段，仅做正数校验；数据面分发拓扑由 `Spine.Fanout` 决定 |
 | `Election.HeartbeatMs` | `500` | 主服心跳间隔（毫秒） |
 | `Election.ElectionTimeoutMinMs` / `MaxMs` | `1200` / `2400` | 选举超时下限与上限（毫秒） |
-| `Election.LeaseTtlMs` | `3000` | 主服租约与树广播周期（毫秒） |
+| `Election.LeaseTtlMs` | `3000` | 保留字段，仅做正数校验；当前主服租约由心跳与选举超时维持 |
 | `Journal.RetentionHours` / `MaxEntries` / `OfflineGraceMinutes` | `72` / `200000` / `30` | 变更日志保留小时数、单数据集最大条数（超出时强制裁剪保留最新条数），以及离线节点不阻塞裁剪的宽限分钟数（0 表示离线节点始终阻塞裁剪） |
 | `Transport.BatchBytes` | `262144` | 单个变更批次的字节预算 |
 | `Transport.MaxFrameBytes` | `8388608` | 单个加密帧的最大字节数，超过即拒收 |
@@ -273,14 +273,14 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | `Transport.IoThreads` / `WorkerThreads` | `2` / `4` | asio I/O 线程数与验签/应用 worker 数 |
 | `Transport.QueueBytes` | `4194304` | 单连接发送队列上限（数据档与快照档共享，控制档保留 256 KiB） |
 | `Transport.FrameDeadlineMs` / `WriteStallMs` | `5000` / `5000` | 单帧绝对读取截止时间与写停滞断开阈值（毫秒） |
-| `Transport.DurableWrites` | `true` | 是否要求持久化写入 |
+| `Transport.DurableWrites` | `true` | 保留字段，仅做配置映射；SQLite 持久化策略由 `ConnectionPool` 统一配置 |
 | `Spine.Fanout` / `MaxHops` / `FloodDedupEntries` | `5` / `12` / `4096` | 静态脊树扇出、逐跳/泛洪 TTL 上限与泛洪去重 LRU 容量 |
 | `Repair.DigestIntervalSeconds` | `300` | 摘要交换周期（秒），0 关闭 |
 | `Repair.SnapshotPageBytes` / `SnapshotStageBytes` | `262144` / `67108864` | 快照分页目标大小与单个快照暂存上限 |
 | `Repair.SnapshotResumeWindowMs` / `MaxInboundSnapshots` | `600000` / `2` | 断点后暂存保留时间（毫秒）与并发接收快照上限 |
 | `Repair.MaxInboundSnapshotBytesPerSecond` | `0` | 接收快照的每节点入站速率上限（字节/秒，0 不限）；按页字节令牌桶限速，桶容量 1 秒预算，单页超过预算时需攒满一桶才放行，触发时累计 `repairThrottled` |
 | `Repair.InstallSnapshot` | `true` | 是否允许按 origin 原子安装签名快照 |
-| `PlayerFence.Mode` / `TimeoutMs` / `BatchWindowMs` | `"Off"` / `1500` / `10` | 玩家写栅栏模式（`Off` / `BestEffort` / `Quorum`）、超时与 leader 合批窗口；启用后需业务写入通过捕获层校验 |
+| `PlayerFence.Mode` / `TimeoutMs` / `BatchWindowMs` | `"Off"` / `1500` / `10` | 玩家写栅栏模式（`Off` / `BestEffort` / `Quorum`）与超时；`BatchWindowMs` 为保留字段，当前栅栏请求立即发送；启用后需业务写入通过捕获层校验 |
 | `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | 周期诊断日志间隔（秒）、失败/滞后告警最小节流间隔（秒，0 表示不节流）、应用滞后告警阈值（毫秒） |
 | `Diagnostics.Format` | `"Text"` | 周期诊断日志格式：`Text` 为单行键值对，`Json` 为单行 JSON（字段与 `metrics()` 对齐，含每数据集 `appliedVector` / `floorVector`） |
 | `Policies` | `[]` | 表同步策略声明，每项 `{ "Dataset": "...", "Table": "...", "Policy": "Lww" | "SingleWriter" | "KeyOwner" | "LocalOnly" }`；与代码 `setTablePolicy` 等价，见 3.7 节 |
@@ -370,9 +370,9 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 
 ### 7.5 控制面身份绑定
 
-- `VoteRequest` / `VoteResponse` 的 `nodeId` 必须等于该连接的认证身份 `conn->nodeId`，`Heartbeat` 的 `nodeId` 与 `leaderId` 必须同时等于连接身份；任一不符直接丢弃并限频告警，杜绝持有合法身份的对端伪造他人竞选或冒充 Leader。
-- `TreeUpdate` 只接受 Leader 自身发出（`leaderId == nodeId == conn->nodeId`），且边集必须全部落在 `Nodes` 白名单内、无自环、无重复节点、能回溯到 Leader（无环）；非法树不会改写本机的父节点与子节点。
-- 单条控制消息的 term 相对本机跃迁上限为 4（`kMaxTermJump`），超过即拒收，避免恶意节点用超大 term 反复打断合法主服。
+- 直连单播消息（`msgId == 0`）的 `sourceNode` 必须等于该连接认证身份 `conn->nodeId`；`VoteRequest` / `VoteResponse` 的 `nodeId` 必须等于 `sourceNode`，`Heartbeat` 的 `nodeId` 与 `leaderId` 必须同时等于 `sourceNode` 且都在 `Nodes` 白名单内；多跳转发按树形转发保留原始 `sourceNode`，并依赖法定人数投票证明与可信节点边界。
+- `TreeUpdate` 只接受 Leader 自身发出（`leaderId == nodeId == sourceNode`），且边集必须全部落在 `Nodes` 白名单内、无自环、无重复节点、能回溯到 Leader（无环）；非法树不会改写本机的父节点与子节点。
+- 未携带合法法定人数投票证明的 `VoteRequest` / `Heartbeat` / `VoteResponse` term 相对本机跃迁上限为 4（`kMaxTermJump`），超过即拒收，避免恶意节点用超大 term 反复打断合法主服；携带合法法定人数投票证明的 `Heartbeat` 与认证连接的 `Ready` 可以把长期分区或重启后的节点直接提升到更高 term 完成追赶。
 - `LeaseRequest` 的 `origin` 必须等于连接身份；快照与增量处理中任何依赖 `origin` 的判断都只认 `Nodes` 白名单内的节点。
 - **选举凭证**：`VoteResponse` 的赞成票附带投票者对 `(term, candidate)` 的 Ed25519 签名；候选人集齐法定人数签名后，在 `Heartbeat` / `TreeUpdate` 中附带这些 `VoteProof`。接收方逐票校验投票者在 `Nodes` 白名单内、公钥已钉住、签名绑定当前 `term` 与 `leaderId`，并确认去重后的票数达到法定人数，否则拒收该控制消息并限频告警；仅持单个合法身份的节点无法跳过投票自封 Leader，也无法伪造合法树更新。
 - **健康主服保护**：节点记录最近一次合法 Leader 心跳或树更新的时间（`lastLeaderContact`，自身为主服同样视为活跃）。主服活跃期间收到的 `VoteRequest` 直接拒绝且不提升本地 term；`VoteResponse` 仅在与当前 term 相等时参与计票，较高 term 的响应不再触发退位。伪造高 term 的投票消息无法再把健康主服拉下台。

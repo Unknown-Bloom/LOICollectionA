@@ -300,7 +300,7 @@ When you upgrade the plugin version, newly added configuration items are automat
                 "HeartbeatMs": 500, // Leader heartbeat interval (in milliseconds)
                 "ElectionTimeoutMinMs": 1200, // Minimum election timeout (in milliseconds)
                 "ElectionTimeoutMaxMs": 2400, // Maximum election timeout (in milliseconds)
-                "LeaseTtlMs": 3000 // Leader lease and tree broadcast period (in milliseconds)
+                "LeaseTtlMs": 3000 // Retained field (leases maintained by heartbeats and election timeouts)
             },
             "Journal": { // Change journal configuration
                 "RetentionHours": 72, // Journal retention (in hours)
@@ -318,7 +318,7 @@ When you upgrade the plugin version, newly added configuration items are automat
                 "QueueBytes": 4194304, // Per-connection send queue limit
                 "FrameDeadlineMs": 5000, // Absolute per-frame read deadline (ms)
                 "WriteStallMs": 5000, // Write-stall disconnect threshold (ms)
-                "DurableWrites": true // Whether durable writes are required
+                "DurableWrites": true // Retained field (SQLite durability configured by the connection pool)
             },
             "Spine": { // Static spine configuration
                 "Fanout": 5, // Static tree fan-out
@@ -336,7 +336,7 @@ When you upgrade the plugin version, newly added configuration items are automat
             "PlayerFence": { // Player write fence configuration
                 "Mode": "Off", // Off / BestEffort / Quorum
                 "TimeoutMs": 1500, // Acquire and catch-up timeout (ms)
-                "BatchWindowMs": 10 // Leader batching window (ms)
+                "BatchWindowMs": 10 // Retained field (fence requests are currently sent immediately)
             },
             "Diagnostics": { // Diagnostics logging configuration
                 "IntervalSeconds": 60, // Periodic diagnostics log interval (in seconds)

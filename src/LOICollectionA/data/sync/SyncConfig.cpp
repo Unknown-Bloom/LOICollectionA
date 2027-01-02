@@ -106,6 +106,7 @@ namespace LOICollection::data::sync {
             || this->transport.batchWindowMs < 0
             || this->transport.maxBatchLeaves == 0 || this->transport.maxBatchLeaves > 128
             || this->transport.packBytes < 4096
+            || static_cast<std::uint64_t>(this->transport.batchBytes) > this->transport.packBytes
             || this->transport.packBytes + 256 > this->transport.maxFrameBytes
             || this->transport.ioThreads < 1 || this->transport.workerThreads < 1
             || this->transport.queueBytes < 4096

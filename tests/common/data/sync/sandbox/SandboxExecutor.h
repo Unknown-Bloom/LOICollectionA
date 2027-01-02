@@ -51,7 +51,9 @@ namespace loic::test {
     public:
         explicit SandboxExecutorFactory(std::shared_ptr<SandboxNodeContext> context);
 
-        std::shared_ptr<LOICollection::data::sync::service_detail::ISyncExecutor> create() override;
+        std::shared_ptr<LOICollection::data::sync::service_detail::ISyncExecutor> create(
+            int ioThreads, int workerThreads
+        ) override;
 
     private:
         std::shared_ptr<SandboxNodeContext> mContext;

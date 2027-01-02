@@ -29,6 +29,6 @@ namespace LOICollection::data::sync::service_detail {
     public:
         virtual ~ISyncExecutorFactory() = default;
 
-        virtual std::shared_ptr<ISyncExecutor> create() = 0;
+        virtual std::shared_ptr<ISyncExecutor> create(int ioThreads, int workerThreads) = 0;
     };
 }

@@ -97,6 +97,7 @@ namespace LOICollection::data::sync::service_detail {
         std::string readBody;
         std::size_t readBodyGot = 0;
 
+        std::mutex timerMutex;
         std::shared_ptr<ITimer> readTimer;
         std::shared_ptr<ITimer> writeTimer;
         std::string writeBuffer;

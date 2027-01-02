@@ -82,7 +82,10 @@ namespace LOICollection::data::sync {
             return ll::makeStringError("database sync executor or transport factory is missing");
         }
 
-        auto executor = deps.executorFactory->create();
+        auto executor = deps.executorFactory->create(
+            this->mImpl->mCore.config.transport.ioThreads,
+            this->mImpl->mCore.config.transport.workerThreads
+        );
         auto transport = deps.transportFactory->create();
         if (!executor || !transport) {
             this->mImpl->mCore.running.store(false);

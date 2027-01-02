@@ -1557,6 +1557,11 @@ namespace LOICollection::data {
             if (rows.empty())
                 return std::vector<BlockId>{};
 
+            if (this->mImpl->store->syncEnabled())
+                return ll::makeStringError(
+                    "appendRows is not supported for synchronized typed tables"
+                );
+
             for (auto const& row : rows)
                 if (row.size() != this->mImpl->columns.size())
                     return ll::makeStringError("typed row column count mismatch");
@@ -1794,6 +1799,10 @@ namespace LOICollection::data {
             std::span<const BlockId> ids, std::span<const RowView> rows) {
             if (ids.size() != rows.size())
                 return ll::makeStringError("adoptRecords id and row counts differ");
+            if (this->mImpl->store->syncEnabled())
+                return ll::makeStringError(
+                    "adoptRecords is not supported for synchronized typed tables"
+                );
             if (ids.empty())
                 return {};
 

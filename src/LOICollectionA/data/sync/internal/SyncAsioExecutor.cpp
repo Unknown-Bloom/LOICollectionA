@@ -7,38 +7,51 @@
 
 namespace LOICollection::data::sync::service_detail {
     namespace {
-        constexpr int kIoThreads = 2;
-        constexpr int kWorkerThreads = 4;
-
         class AsioTimer final : public ITimer, public std::enable_shared_from_this<AsioTimer> {
         public:
             AsioTimer(asio::io_context& io, std::function<void()> fn)
                 : mTimer(io), mFn(std::move(fn)) {}
 
             void arm(std::int64_t delayMs) {
+                std::lock_guard lock(this->mMutex);
                 this->mTimer.expires_after(std::chrono::milliseconds(delayMs > 0 ? delayMs : 0));
                 auto self = this->shared_from_this();
                 this->mTimer.async_wait([self](asio::error_code ec) -> void {
-                    if (ec || self->mCancelled.load())
-                        return;
-                    auto fn = std::move(self->mFn);
-                    self->mFn = {};
-                    if (fn)
-                        fn();
+                    self->handleWait(ec);
                 });
             }
 
             void cancel() override {
-                this->mCancelled.store(true);
-                this->mTimer.cancel();
+                std::lock_guard lock(this->mMutex);
+                this->mCancelled = true;
+                asio::error_code ec;
+                this->mTimer.cancel(ec);
             }
 
         private:
+            void handleWait(asio::error_code ec) {
+                std::function<void()> fn;
+                {
+                    std::lock_guard lock(this->mMutex);
+                    if (ec || this->mCancelled)
+                        return;
+                    fn = std::move(this->mFn);
+                    this->mFn = {};
+                }
+                if (fn)
+                    fn();
+            }
+
+            std::mutex mMutex;
             asio::steady_timer mTimer;
             std::function<void()> mFn;
-            std::atomic<bool> mCancelled{ false };
+            bool mCancelled = false;
         };
     }
+
+    AsioExecutor::AsioExecutor(int ioThreads, int workerThreads)
+        : mIoThreadCount(ioThreads > 0 ? ioThreads : 2),
+          mWorkerThreadCount(workerThreads > 0 ? workerThreads : 4) {}
 
     AsioExecutor::~AsioExecutor() {
         this->stop();
@@ -53,8 +66,10 @@ namespace LOICollection::data::sync::service_detail {
             this->mWork = std::make_unique<asio::executor_work_guard<asio::io_context::executor_type>>(
                 asio::make_work_guard(this->mIo)
             );
-            this->mWorkers = std::make_shared<asio::thread_pool>(kWorkerThreads);
-            for (int i = 0; i < kIoThreads; ++i)
+            this->mWorkers = std::make_shared<asio::thread_pool>(
+                static_cast<std::size_t>(this->mWorkerThreadCount)
+            );
+            for (int i = 0; i < this->mIoThreadCount; ++i)
                 this->mIoThreads.emplace_back([this]() -> void { this->mIo.run(); });
             this->mStarted = true;
         } catch (std::exception const& e) {
@@ -104,14 +119,10 @@ namespace LOICollection::data::sync::service_detail {
     void AsioExecutor::postWorker(std::function<void()> fn) {
         if (!fn)
             return;
-        std::shared_ptr<asio::thread_pool> workers;
-        {
-            std::lock_guard lock(this->mMutex);
-            workers = this->mWorkers;
-        }
-        if (!workers)
+        std::lock_guard lock(this->mMutex);
+        if (!this->mStarted || !this->mWorkers)
             return;
-        asio::post(*workers, std::move(fn));
+        asio::post(*this->mWorkers, std::move(fn));
     }
 
     void AsioExecutor::postIo(std::function<void()> fn) {
@@ -126,7 +137,7 @@ namespace LOICollection::data::sync::service_detail {
         return timer;
     }
 
-    std::shared_ptr<ISyncExecutor> AsioExecutorFactory::create() {
-        return std::make_shared<AsioExecutor>();
+    std::shared_ptr<ISyncExecutor> AsioExecutorFactory::create(int ioThreads, int workerThreads) {
+        return std::make_shared<AsioExecutor>(ioThreads, workerThreads);
     }
 }

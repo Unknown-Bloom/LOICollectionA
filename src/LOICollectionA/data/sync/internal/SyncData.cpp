@@ -74,6 +74,13 @@ namespace LOICollection::data::sync::service_detail {
         return this->mStripes[std::hash<std::string_view>{}(dataset) % this->mStripes.size()];
     }
 
+    bool SyncData::blockedFor(std::shared_ptr<Connection> const& conn, std::string_view dataset) {
+        if (!conn)
+            return false;
+        std::lock_guard lock(conn->dataMutex);
+        return conn->blockedDatasets.contains(std::string(dataset));
+    }
+
     void SyncData::markDirtyDataset(std::string_view name) {
         std::lock_guard lock(this->mDirtyMutex);
         this->mDirtyDatasets.emplace(name);
@@ -109,6 +116,8 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncData::sendVectors(std::shared_ptr<Connection> const& conn, DatasetState& dataset) {
+        if (this->blockedFor(conn, dataset.name))
+            return;
         SyncMessage message;
         message.dataset = dataset.name;
         message.nodeId = this->mCore.config.nodeId;
@@ -149,6 +158,8 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncData::sendAck(std::shared_ptr<Connection> const& conn, DatasetState& dataset) {
+        if (this->blockedFor(conn, dataset.name))
+            return;
         SyncMessage message;
         message.dataset = dataset.name;
         message.nodeId = this->mCore.config.nodeId;
@@ -201,6 +212,8 @@ namespace LOICollection::data::sync::service_detail {
 
     void SyncData::handleVectors(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.dataset.empty() || !this->mCore.config.hasDataset(message.dataset))
+            return;
+        if (this->blockedFor(conn, message.dataset))
             return;
         auto dataset = this->mCore.runtime.dataset(message.dataset);
         if (!dataset)
@@ -279,6 +292,8 @@ namespace LOICollection::data::sync::service_detail {
     void SyncData::handleAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.dataset.empty() || !this->mCore.config.hasDataset(message.dataset))
             return;
+        if (this->blockedFor(conn, message.dataset))
+            return;
         {
             std::lock_guard lock(conn->dataMutex);
             auto& applied = conn->peerApplied[message.dataset];
@@ -295,7 +310,8 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncData::handleChangeBatch(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-        (void)conn;
+        if (this->blockedFor(conn, message.dataset))
+            return;
         auto dataset = this->mCore.runtime.dataset(message.dataset);
         if (!dataset)
             return;
@@ -441,11 +457,65 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
+    void SyncData::sendPackEnvelopes(
+        std::shared_ptr<Connection> const& conn, std::vector<BatchEnvelope> const& envelopes
+    ) {
+        if (!conn || envelopes.empty())
+            return;
+        auto budget = std::max<std::size_t>(4096, this->mCore.config.transport.packBytes);
+        std::vector<BatchEnvelope> chunk;
+        auto flush = [&]() -> void {
+            if (chunk.empty())
+                return;
+            auto encoded = encodePack(chunk);
+            if (!encoded.has_value()) {
+                this->mCore.warnThrottled(
+                    "range-pack:encode",
+                    "DatabaseSync range pack encode failed: " + encoded.error().message()
+                );
+            } else {
+                this->mLink->sendPackTo(conn, *encoded);
+            }
+            chunk.clear();
+        };
+        for (auto const& envelope : envelopes) {
+            if (chunk.size() >= kMaxPackEnvelopes)
+                flush();
+            chunk.push_back(envelope);
+            auto encoded = encodePack(chunk);
+            if (encoded.has_value() && encoded->size() <= budget)
+                continue;
+            chunk.pop_back();
+            if (!chunk.empty()) {
+                flush();
+                chunk.push_back(envelope);
+                auto single = encodePack(chunk);
+                if (!single.has_value() || single->size() > budget) {
+                    this->mCore.warnThrottled(
+                        "range-pack:oversized",
+                        "DatabaseSync dropped oversized range envelope for node "
+                        + std::to_string(conn->nodeId)
+                    );
+                    chunk.clear();
+                }
+                continue;
+            }
+            this->mCore.warnThrottled(
+                "range-pack:oversized",
+                "DatabaseSync dropped oversized range envelope for node " + std::to_string(conn->nodeId)
+            );
+            chunk.clear();
+        }
+        flush();
+    }
+
     void SyncData::handleRequestRange(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.dataset.empty() || message.origin == 0)
             return;
         auto dataset = this->mCore.runtime.dataset(message.dataset);
         if (!dataset)
+            return;
+        if (this->blockedFor(conn, message.dataset))
             return;
         if (!this->mCore.config.findNode(message.origin)
             && message.origin != this->mCore.config.nodeId)
@@ -506,24 +576,23 @@ namespace LOICollection::data::sync::service_detail {
                 return;
             }
         }
-        auto pack = encodePack(envelopes);
-        if (!pack.has_value()) {
-            this->mCore.warnThrottled(
-                "range-pack:" + dataset->name,
-                "DatabaseSync range pack encode failed: " + pack.error().message()
-            );
-            return;
-        }
-        this->mLink->sendPackTo(conn, *pack);
+        this->sendPackEnvelopes(conn, envelopes);
     }
 
     void SyncData::handlePack(std::shared_ptr<Connection> const& conn, std::string const& payload) {
         if (!conn)
             return;
-        this->processPack(conn->nodeId, payload);
+        this->processPack(conn->nodeId, payload, conn);
     }
 
-    void SyncData::processPack(NodeId fromNode, std::string const& payload) {
+    void SyncData::processPack(
+        NodeId fromNode, std::string const& payload, std::shared_ptr<Connection> const& source
+    ) {
+        std::unordered_set<std::string> blocked;
+        if (source) {
+            std::lock_guard lock(source->dataMutex);
+            blocked = source->blockedDatasets;
+        }
         auto decoded = decodePack(payload);
         if (!decoded.has_value()) {
             this->mCore.warnThrottled(
@@ -560,6 +629,8 @@ namespace LOICollection::data::sync::service_detail {
         std::vector<BatchEnvelope> forwardable;
         for (auto const& envelope : *decoded) {
             auto const& header = envelope.header;
+            if (blocked.contains(header.dataset))
+                continue;
             auto key = packKey(header);
             {
                 std::lock_guard lock(this->mCacheMutex);
@@ -691,6 +762,8 @@ namespace LOICollection::data::sync::service_detail {
     void SyncData::handleDigestSummary(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.dataset.empty() || message.digests.empty() || !conn)
             return;
+        if (this->blockedFor(conn, message.dataset))
+            return;
         auto dataset = this->mCore.runtime.dataset(message.dataset);
         if (!dataset)
             return;
@@ -699,7 +772,7 @@ namespace LOICollection::data::sync::service_detail {
             return;
         auto now = this->mCore.nowMs();
         for (auto const& remote : message.digests) {
-            if (remote.origin == 0)
+            if (remote.origin == 0 || !this->mCore.isAllowedNode(remote.origin))
                 continue;
             auto local = src->originDigest(*dataset, remote.origin);
             if (!local.has_value())
@@ -822,16 +895,16 @@ namespace LOICollection::data::sync::service_detail {
             }
         }
 
+        std::vector<SnapshotManifestData> emptySnapshots;
         {
+            constexpr std::int64_t kPageRetryMs = 5000;
             std::lock_guard lock(this->mSnapshotMutex);
             auto resumeWindow = static_cast<std::int64_t>(this->mCore.config.repair.snapshotResumeWindowMs);
             for (auto it = this->mSnapshotIn.begin(); it != this->mSnapshotIn.end();) {
                 auto& inbound = it->second;
                 if (inbound.manifest.pageCount == 0) {
-                    if (now - inbound.updatedAt > 5000)
-                        it = this->mSnapshotIn.erase(it);
-                    else
-                        ++it;
+                    emptySnapshots.push_back(inbound.manifest);
+                    it = this->mSnapshotIn.erase(it);
                     continue;
                 }
                 if (now - inbound.updatedAt > resumeWindow) {
@@ -846,13 +919,33 @@ namespace LOICollection::data::sync::service_detail {
                     ++it;
                     continue;
                 }
-                if (inbound.outstanding < 2 && inbound.requested < inbound.manifest.pageCount && this->mLink) {
+                for (auto inflight = inbound.inflight.begin(); inflight != inbound.inflight.end();) {
+                    if (now - inflight->second >= kPageRetryMs)
+                        inflight = inbound.inflight.erase(inflight);
+                    else
+                        ++inflight;
+                }
+                if (inbound.inflight.size() < 2 && this->mLink) {
                     auto pageCount = inbound.manifest.pageCount;
                     std::uint64_t pageBytes = (inbound.manifest.totalBytes + pageCount - 1) / pageCount;
                     if (pageBytes == 0)
                         pageBytes = 1;
                     bool throttled = false;
-                    while (inbound.outstanding < 2 && inbound.requested < pageCount) {
+                    while (inbound.inflight.size() < 2) {
+                        std::uint32_t nextPage = 0;
+                        bool retry = false;
+                        for (std::uint32_t page = 0; page < inbound.requested; ++page) {
+                            if (inbound.pages.contains(page) || inbound.inflight.contains(page))
+                                continue;
+                            nextPage = page;
+                            retry = true;
+                            break;
+                        }
+                        if (!retry) {
+                            if (inbound.requested >= pageCount)
+                                break;
+                            nextPage = static_cast<std::uint32_t>(inbound.requested);
+                        }
                         if (!this->mSnapshotLimiter.tryAcquire(pageBytes, now)) {
                             throttled = true;
                             break;
@@ -862,15 +955,15 @@ namespace LOICollection::data::sync::service_detail {
                         request.origin = inbound.manifest.origin;
                         request.nodeId = this->mCore.config.nodeId;
                         request.valueA = inbound.manifest.generation;
-                        request.valueB = inbound.requested;
+                        request.valueB = nextPage;
                         if (this->mControl)
                             this->mControl->stamp(request);
                         this->mLink->sendRouted(
                             inbound.provider, MessageType::SnapshotPageRequest, request
                         );
-                        inbound.requested += 1;
-                        inbound.outstanding += 1;
-                        inbound.updatedAt = now;
+                        inbound.inflight[nextPage] = now;
+                        if (!retry)
+                            inbound.requested += 1;
                     }
                     if (throttled)
                         this->mCore.runtime.recordRepairThrottled();
@@ -878,6 +971,9 @@ namespace LOICollection::data::sync::service_detail {
                 ++it;
             }
         }
+        for (auto const& manifest : emptySnapshots)
+            if (this->mCore.config.repair.installSnapshot)
+                this->installSnapshotState(manifest, {});
 
         if (now - this->mLastTrim >= kTrimIntervalMs) {
             this->mLastTrim = now;
@@ -1034,7 +1130,6 @@ namespace LOICollection::data::sync::service_detail {
         }
         auto packBytes = std::max<std::size_t>(4096, this->mCore.config.transport.packBytes);
         std::vector<BatchEnvelope> chunk;
-        std::size_t chunkBytes = 0;
         auto flushChunk = [&]() -> void {
             if (chunk.empty() || !this->mLink)
                 return;
@@ -1048,14 +1143,34 @@ namespace LOICollection::data::sync::service_detail {
                 this->mLink->broadcastPack(*encoded);
             }
             chunk.clear();
-            chunkBytes = 0;
         };
         for (auto& envelope : envelopes) {
-            auto size = envelopeApproxBytes(envelope);
-            if (!chunk.empty() && (chunk.size() >= kMaxPackEnvelopes || chunkBytes + size > packBytes))
+            if (chunk.size() >= kMaxPackEnvelopes)
                 flushChunk();
             chunk.push_back(std::move(envelope));
-            chunkBytes += size;
+            auto encoded = encodePack(chunk);
+            if (encoded.has_value() && encoded->size() <= packBytes)
+                continue;
+            auto last = std::move(chunk.back());
+            chunk.pop_back();
+            if (!chunk.empty()) {
+                flushChunk();
+                chunk.push_back(std::move(last));
+                auto single = encodePack(chunk);
+                if (!single.has_value() || single->size() > packBytes) {
+                    this->mCore.warnThrottled(
+                        "pack-oversized:local",
+                        "DatabaseSync dropped oversized local batch pack"
+                    );
+                    chunk.clear();
+                }
+                continue;
+            }
+            this->mCore.warnThrottled(
+                "pack-oversized:local",
+                "DatabaseSync dropped oversized local batch pack"
+            );
+            chunk.clear();
         }
         flushChunk();
     }
@@ -1068,7 +1183,7 @@ namespace LOICollection::data::sync::service_detail {
             std::lock_guard lock(this->mSnapshotMutex);
             auto it = this->mSnapshotIn.find(key);
             if (it != this->mSnapshotIn.end()) {
-                if (it->second.outstanding > 0 || !it->second.pages.empty())
+                if (!it->second.inflight.empty() || !it->second.pages.empty())
                     return;
                 if (now - it->second.updatedAt < 5000)
                     return;
@@ -1122,6 +1237,8 @@ namespace LOICollection::data::sync::service_detail {
         std::shared_ptr<Connection> const& conn, SyncMessage const& message
     ) {
         if (message.dataset.empty() || message.origin != this->mCore.config.nodeId)
+            return;
+        if (this->blockedFor(conn, message.dataset))
             return;
         if (message.sourceNode == 0 || !this->mCore.isAllowedNode(message.sourceNode))
             return;
@@ -1233,10 +1350,12 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncData::handleSnapshotManifest(
-        std::shared_ptr<Connection> const&, SyncMessage const& message
+        std::shared_ptr<Connection> const& conn, SyncMessage const& message
     ) {
         auto manifest = manifestFromMessage(message);
         if (manifest.dataset.empty() || manifest.origin == 0)
+            return;
+        if (this->blockedFor(conn, manifest.dataset))
             return;
         if (message.sourceNode != manifest.origin) {
             this->mCore.warnThrottled(
@@ -1282,6 +1401,12 @@ namespace LOICollection::data::sync::service_detail {
         }
         std::string key = cacheKey(manifest.dataset, manifest.origin);
         std::lock_guard lock(this->mSnapshotMutex);
+        if (auto existing = this->mSnapshotIn.find(key);
+            existing != this->mSnapshotIn.end()
+            && existing->second.manifest.generation == manifest.generation
+            && existing->second.manifest.root == manifest.root) {
+            return;
+        }
         int active = 0;
         for (auto const& [otherKey, other] : this->mSnapshotIn) {
             if (otherKey == key)
@@ -1307,6 +1432,8 @@ namespace LOICollection::data::sync::service_detail {
         std::shared_ptr<Connection> const& conn, SyncMessage const& message
     ) {
         if (message.dataset.empty() || message.origin != this->mCore.config.nodeId)
+            return;
+        if (this->blockedFor(conn, message.dataset))
             return;
         if (message.sourceNode == 0 || !this->mCore.isAllowedNode(message.sourceNode))
             return;
@@ -1342,6 +1469,8 @@ namespace LOICollection::data::sync::service_detail {
     void SyncData::handleSnapshotPage(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.dataset.empty() || message.origin == 0)
             return;
+        if (this->blockedFor(conn, message.dataset))
+            return;
         if (message.changeSets.size() != 1)
             return;
         auto encoded = encodeChangeSet(message.changeSets[0]);
@@ -1375,14 +1504,15 @@ namespace LOICollection::data::sync::service_detail {
                 || index >= inbound.manifest.pageCount)
                 return;
             if (!inbound.pages.contains(index)) {
-                if (inbound.bytes + encoded->size() > this->mCore.config.repair.snapshotStageBytes)
+                if (inbound.bytes + encoded->size() > this->mCore.config.repair.snapshotStageBytes) {
+                    inbound.inflight.erase(index);
                     return;
+                }
                 inbound.pages.emplace(index, *encoded);
                 inbound.bytes += encoded->size();
                 this->mCore.runtime.recordSnapshotBytesReceived(encoded->size());
-                if (inbound.outstanding > 0)
-                    inbound.outstanding -= 1;
             }
+            inbound.inflight.erase(index);
             inbound.updatedAt = this->mCore.nowMs();
             if (inbound.pages.size() == inbound.manifest.pageCount) {
                 complete = true;
@@ -1412,22 +1542,9 @@ namespace LOICollection::data::sync::service_detail {
             this->mSnapshotIn.erase(key);
             return;
         }
-        if (!this->mCore.config.repair.installSnapshot) {
+        {
             std::lock_guard lock(this->mSnapshotMutex);
             this->mSnapshotIn.erase(key);
-            return;
-        }
-        auto dataset = this->mCore.runtime.dataset(manifest.dataset);
-        if (!dataset) {
-            std::lock_guard lock(this->mSnapshotMutex);
-            this->mSnapshotIn.erase(key);
-            return;
-        }
-        auto src = this->mCore.sourceFor(*dataset);
-        if (!src) {
-            std::lock_guard lock(this->mSnapshotMutex);
-            this->mSnapshotIn.erase(key);
-            return;
         }
         std::vector<RowChange> rows;
         for (auto const& payload : orderedPages) {
@@ -1437,10 +1554,18 @@ namespace LOICollection::data::sync::service_detail {
             for (auto& row : changeSet->rows)
                 rows.push_back(std::move(row));
         }
-        {
-            std::lock_guard lock(this->mSnapshotMutex);
-            this->mSnapshotIn.erase(key);
-        }
+        this->installSnapshotState(manifest, std::move(rows));
+    }
+
+    void SyncData::installSnapshotState(SnapshotManifestData const& manifest, std::vector<RowChange> rows) {
+        if (!this->mCore.config.repair.installSnapshot)
+            return;
+        auto dataset = this->mCore.runtime.dataset(manifest.dataset);
+        if (!dataset)
+            return;
+        auto src = this->mCore.sourceFor(*dataset);
+        if (!src)
+            return;
         auto& stripe = this->stripeFor(dataset->name);
         std::lock_guard lock(stripe);
         auto installed = src->installSnapshot(*dataset, manifest.origin, rows, manifest.watermarkSeq);

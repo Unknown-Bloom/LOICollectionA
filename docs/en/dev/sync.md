@@ -264,7 +264,7 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | Retained fields, only validated as positive; the data-plane topology is driven by `Spine.Fanout` |
 | `Election.HeartbeatMs` | `500` | Leader heartbeat interval (milliseconds) |
 | `Election.ElectionTimeoutMinMs` / `MaxMs` | `1200` / `2400` | Lower and upper bounds of the election timeout (milliseconds) |
-| `Election.LeaseTtlMs` | `3000` | Leader lease and tree broadcast period (milliseconds) |
+| `Election.LeaseTtlMs` | `3000` | Retained field, only validated as positive; leader leases are currently maintained by heartbeats and election timeouts |
 | `Journal.RetentionHours` / `MaxEntries` / `OfflineGraceMinutes` | `72` / `200000` / `30` | Journal retention in hours, maximum entries per dataset (forced trim keeps the newest entries), and the grace window in minutes before offline nodes stop blocking trimming (0 means offline nodes always block trimming) |
 | `Transport.BatchBytes` | `262144` | Byte budget of one change batch |
 | `Transport.MaxFrameBytes` | `8388608` | Maximum size of one encrypted frame in bytes; larger frames are rejected |
@@ -274,14 +274,14 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 | `Transport.IoThreads` / `WorkerThreads` | `2` / `4` | asio I/O thread count and verification/apply worker count |
 | `Transport.QueueBytes` | `4194304` | Per-connection send queue limit shared by data and snapshot priorities (control keeps a 256 KiB reserve) |
 | `Transport.FrameDeadlineMs` / `WriteStallMs` | `5000` / `5000` | Absolute per-frame read deadline and write-stall disconnect threshold (ms) |
-| `Transport.DurableWrites` | `true` | Whether durable writes are requested |
+| `Transport.DurableWrites` | `true` | Retained field, only mapped from configuration; SQLite durability is configured centrally by `ConnectionPool` |
 | `Spine.Fanout` / `MaxHops` / `FloodDedupEntries` | `5` / `12` / `4096` | Static spine fan-out, hop/flood TTL limit and flood dedup LRU capacity |
 | `Repair.DigestIntervalSeconds` | `300` | Digest exchange period (seconds); 0 disables |
 | `Repair.SnapshotPageBytes` / `SnapshotStageBytes` | `262144` / `67108864` | Snapshot page target size and per-snapshot staging limit |
 | `Repair.SnapshotResumeWindowMs` / `MaxInboundSnapshots` | `600000` / `2` | Staging retention after interruption (ms) and concurrent inbound snapshot limit |
 | `Repair.MaxInboundSnapshotBytesPerSecond` | `0` | Per-node inbound snapshot rate limit (bytes/second, 0 unlimited); a page-sized token bucket with a one-second burst, a single page larger than the budget must wait for a full bucket, deferrals increment `repairThrottled` |
 | `Repair.InstallSnapshot` | `true` | Whether per-origin atomic snapshot installation is allowed |
-| `PlayerFence.Mode` / `TimeoutMs` / `BatchWindowMs` | `"Off"` / `1500` / `10` | Player write fence mode (`Off` / `BestEffort` / `Quorum`), timeout and leader batching window; when enabled, business writes go through the capture-layer check |
+| `PlayerFence.Mode` / `TimeoutMs` / `BatchWindowMs` | `"Off"` / `1500` / `10` | Player write fence mode (`Off` / `BestEffort` / `Quorum`) and timeout; `BatchWindowMs` is reserved and fence requests are currently sent immediately; when enabled, business writes go through the capture-layer check |
 | `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | Periodic diagnostics interval (seconds), minimum throttle between failure/lag alerts (seconds, 0 disables throttling), and apply-lag alert threshold (milliseconds) |
 | `Diagnostics.Format` | `"Text"` | Periodic diagnostics format: `Text` for single-line key-value output, `Json` for single-line JSON (fields aligned with `metrics()`, including per-dataset `appliedVector` / `floorVector`) |
 | `Policies` | `[]` | Table policy declarations, each `{ "Dataset": "...", "Table": "...", "Policy": "Lww" | "SingleWriter" | "KeyOwner" | "LocalOnly" }`; equivalent to code `setTablePolicy`, see section 3.7 |
@@ -371,9 +371,9 @@ Every connection generates a fresh ephemeral **X25519 ECDHE** keypair and wipes 
 
 ### 7.5 Control-plane identity binding
 
-- `VoteRequest` / `VoteResponse` must carry `nodeId` equal to the authenticated connection identity `conn->nodeId`, and `Heartbeat` must have both `nodeId` and `leaderId` equal to it; any mismatch is dropped with a throttled warning, so an authenticated peer cannot forge another node's candidacy or impersonate the leader.
-- `TreeUpdate` is accepted only from the leader itself (`leaderId == nodeId == conn->nodeId`), and every edge must stay inside the `Nodes` whitelist, be loop-free, duplicate-free, and trace back to the leader; invalid trees never rewrite the local parent or children.
-- A single control message may raise the local term by at most 4 (`kMaxTermJump`); larger jumps are rejected so a malicious node cannot disrupt a healthy leader by repeatedly forcing huge terms.
+- Direct unicast messages (`msgId == 0`) must have `sourceNode` equal to the authenticated connection identity `conn->nodeId`; `VoteRequest` / `VoteResponse` must carry `nodeId` equal to `sourceNode`, and `Heartbeat` must have both `nodeId` and `leaderId` equal to `sourceNode`, all inside the `Nodes` whitelist; multi-hop forwarded messages keep the original `sourceNode` along the tree path and rely on quorum vote proofs plus the trusted-node boundary.
+- `TreeUpdate` is accepted only from the leader itself (`leaderId == nodeId == sourceNode`), and every edge must stay inside the `Nodes` whitelist, be loop-free, duplicate-free, and trace back to the leader; invalid trees never rewrite the local parent or children.
+- `VoteRequest`, `Heartbeat` and `VoteResponse` without valid quorum vote proofs may raise the local term by at most 4 (`kMaxTermJump`); larger jumps are rejected so a malicious node cannot disrupt a healthy leader by repeatedly forcing huge terms; a `Heartbeat` carrying valid quorum vote proofs or a `Ready` from an authenticated connection may fast-forward a long-partitioned or restarted node directly to a higher term.
 - `LeaseRequest` must carry `origin` equal to the connection identity; every origin-based decision in snapshot and delta handling only recognises nodes inside the `Nodes` whitelist.
 - **Election proofs**: an affirmative `VoteResponse` carries the voter's Ed25519 signature over `(term, candidate)`; once a candidate collects quorum signatures it attaches them as `VoteProof` entries to `Heartbeat` / `TreeUpdate`. Receivers verify every proof (voter in `Nodes`, pinned public key, signature bound to the message `term` and `leaderId`) and require the deduplicated count to reach quorum, otherwise the control message is dropped with a throttled warning; a node holding only its own identity can no longer skip voting to proclaim itself leader or forge a tree update.
 - **Healthy-leader protection**: each node tracks the time of the last valid leader heartbeat or tree update (`lastLeaderContact`; being leader counts as active as well). While a leader is active, incoming `VoteRequest` frames are rejected without raising the local term, and `VoteResponse` frames only count when their term equals the current term; higher-term responses no longer trigger a step-down. Forged high-term vote messages can no longer bring down a healthy leader.

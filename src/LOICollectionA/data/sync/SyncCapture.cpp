@@ -199,6 +199,14 @@ namespace LOICollection::data::sync {
                 auto encoded = encodeChangeSet(changeSet);
                 if (!encoded.has_value())
                     return ll::forwardError(encoded.error());
+                auto packBudget = runtime.config().transport.packBytes;
+                auto maxChangeSetBytes = packBudget > 1024 ? packBudget - 512 : packBudget;
+                if (encoded->size() > maxChangeSetBytes) {
+                    runtime.recordPolicyRejected();
+                    return ll::makeStringError(
+                        "local change set exceeds database sync pack budget"
+                    );
+                }
 
                 auto written = journal::writeChangeSet(conn, changeSet, *encoded);
                 if (!written.has_value())

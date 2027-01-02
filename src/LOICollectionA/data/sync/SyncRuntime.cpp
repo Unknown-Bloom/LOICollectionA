@@ -803,7 +803,14 @@ namespace LOICollection::data::sync {
 
     NodeId SyncRuntime::tableOwner(std::string_view) const {
         std::lock_guard lock(this->mMutex);
-        return this->mConfig.nodes.empty() ? this->mConfig.nodeId : this->mConfig.nodes.front().id;
+        NodeId owner = 0;
+        for (auto const& node : this->mConfig.nodes) {
+            if (node.id == 0)
+                continue;
+            if (owner == 0 || node.id < owner)
+                owner = node.id;
+        }
+        return owner == 0 ? this->mConfig.nodeId : owner;
     }
 
     NodeId SyncRuntime::rowOwner(
