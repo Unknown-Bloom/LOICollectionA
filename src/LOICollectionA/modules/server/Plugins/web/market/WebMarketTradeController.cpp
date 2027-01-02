@@ -27,8 +27,7 @@ namespace LOICollection::server::Plugins::WebDetail {
             typedef WebMarketTradeController __ControllerType;
 
         public:
-            WebMarketTradeController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper)
-                : ApiController(mapper), mImpl(std::make_unique<Impl>(std::move(runtime), std::move(mapper))) {}
+            WebMarketTradeController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper);
 
             ~WebMarketTradeController() override;
 
@@ -391,6 +390,9 @@ namespace LOICollection::server::Plugins::WebDetail {
                     });
             }
         };
+
+        WebMarketTradeController::WebMarketTradeController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper)
+            : ApiController(mapper), mImpl(std::make_unique<Impl>(std::move(runtime), std::move(mapper))) {}
 
         WebMarketTradeController::~WebMarketTradeController() = default;
 

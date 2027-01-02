@@ -29,8 +29,7 @@ namespace LOICollection::server::Plugins::WebDetail {
             typedef WebStaticController __ControllerType;
 
         public:
-            WebStaticController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper)
-                : ApiController(mapper), mImpl(std::make_unique<Impl>(std::move(runtime), std::move(mapper))) {}
+            WebStaticController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper);
 
             ~WebStaticController() override;
 
@@ -95,6 +94,9 @@ namespace LOICollection::server::Plugins::WebDetail {
                 return response;
             }
         };
+
+        WebStaticController::WebStaticController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper)
+            : ApiController(mapper), mImpl(std::make_unique<Impl>(std::move(runtime), std::move(mapper))) {}
 
         WebStaticController::~WebStaticController() = default;
 

@@ -37,8 +37,7 @@ namespace LOICollection::server::Plugins::WebDetail {
             typedef WebWalletController __ControllerType;
 
         public:
-            WebWalletController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper)
-                : ApiController(mapper), mImpl(std::make_unique<Impl>(std::move(runtime), std::move(mapper))) {}
+            WebWalletController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper);
 
             ~WebWalletController() override;
 
@@ -524,6 +523,9 @@ namespace LOICollection::server::Plugins::WebDetail {
                 return this->context.ok(dto);
             }
         };
+
+        WebWalletController::WebWalletController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper)
+            : ApiController(mapper), mImpl(std::make_unique<Impl>(std::move(runtime), std::move(mapper))) {}
 
         WebWalletController::~WebWalletController() = default;
 

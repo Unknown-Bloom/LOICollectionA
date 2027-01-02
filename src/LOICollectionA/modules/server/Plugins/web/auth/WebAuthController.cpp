@@ -32,8 +32,7 @@ namespace LOICollection::server::Plugins::WebDetail {
             typedef WebAuthController __ControllerType;
 
         public:
-            WebAuthController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper)
-                : ApiController(mapper), mImpl(std::make_unique<Impl>(std::move(runtime), std::move(mapper))) {}
+            WebAuthController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper);
 
             ~WebAuthController() override;
 
@@ -305,6 +304,9 @@ namespace LOICollection::server::Plugins::WebDetail {
                 return response;
             }
         };
+
+        WebAuthController::WebAuthController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper)
+            : ApiController(mapper), mImpl(std::make_unique<Impl>(std::move(runtime), std::move(mapper))) {}
 
         WebAuthController::~WebAuthController() = default;
 

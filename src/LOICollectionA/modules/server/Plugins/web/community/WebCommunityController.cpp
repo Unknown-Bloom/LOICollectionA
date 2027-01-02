@@ -36,8 +36,7 @@ namespace LOICollection::server::Plugins::WebDetail {
             typedef WebCommunityController __ControllerType;
 
         public:
-            WebCommunityController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper)
-                : ApiController(mapper), mImpl(std::make_unique<Impl>(std::move(runtime), std::move(mapper))) {}
+            WebCommunityController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper);
 
             ~WebCommunityController() override;
 
@@ -398,6 +397,9 @@ namespace LOICollection::server::Plugins::WebDetail {
                 return this->context.ok(dto);
             }
         };
+
+        WebCommunityController::WebCommunityController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper)
+            : ApiController(mapper), mImpl(std::make_unique<Impl>(std::move(runtime), std::move(mapper))) {}
 
         WebCommunityController::~WebCommunityController() = default;
 
