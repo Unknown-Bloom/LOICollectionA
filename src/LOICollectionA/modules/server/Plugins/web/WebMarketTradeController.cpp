@@ -22,7 +22,7 @@
 #include "LOICollectionA/modules/server/Plugins/web/detail/WebSupport.h"
 
 namespace LOICollection::server::Plugins::WebDetail {
-    namespace {
+    namespace WebMarketTradeControllerDetail {
         class WebMarketTradeController final : public oatpp::web::server::api::ApiController {
             typedef WebMarketTradeController __ControllerType;
 
@@ -222,15 +222,13 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!auth.has_value())
                     return this->context.failAuth(auth.error());
 
-                const auto& runtime = this->context.runtime();
-                const auto& options = runtime.config.ServerConfig.Plugins.Web;
                 auto market = MarketPlugin::getShared();
-                if (!market->isValid() || !options.AllowMarket)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Market is disabled");
+                if (!this->context.marketEnabled())
+                    return this->context.failDisabled("Market is disabled");
 
                 auto ids = market->getWantedList();
                 if (!ids.has_value())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+                    return this->context.failInternal();
 
                 auto list = oatpp::List<oatpp::Object<WebWantedOrder>>::createShared();
                 for (const auto& id : ids.value()) {
@@ -256,7 +254,7 @@ namespace LOICollection::server::Plugins::WebDetail {
             ) {
                 auto parsed = parseJson<WebWantedCreateRequest>(this->context.mapper(), body);
                 if (!parsed.has_value())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+                    return this->context.failInvalid("Invalid request body");
 
                 auto dto = parsed.value();
                 int slotIndex = dto->slot ? static_cast<int>(*dto->slot) : -1;
@@ -264,7 +262,7 @@ namespace LOICollection::server::Plugins::WebDetail {
                 int amount = dto->amount ? static_cast<int>(*dto->amount) : 0;
                 std::string name = WebAuth::sanitizeText(toStd(dto->name), 64);
                 if (slotIndex < 0 || !WebAuth::isValidAmount(unitPrice) || amount < 1 || amount > 9999 || name.empty())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid wanted arguments");
+                    return this->context.failInvalid("Invalid wanted arguments");
 
                 return this->context.startMarketPlayerAction(request, slot, "market_wanted_create", "market_wanted_create",
                     [slotIndex, name, unitPrice, amount](Player& player, const WebRuntime& runtime) -> WebDispatchOutcome {
@@ -283,15 +281,15 @@ namespace LOICollection::server::Plugins::WebDetail {
             ) {
                 std::string id = toStd(request->getPathVariable("id"));
                 if (!WebAuth::isValidListingId(id))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid wanted id");
+                    return this->context.failInvalid("Invalid wanted id");
 
                 auto parsed = parseJson<WebWantedFillRequest>(this->context.mapper(), body);
                 if (!parsed.has_value())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+                    return this->context.failInvalid("Invalid request body");
 
                 int amount = parsed.value()->amount ? static_cast<int>(*parsed.value()->amount) : 0;
                 if (amount < 1 || amount > 9999)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid amount");
+                    return this->context.failInvalid("Invalid amount");
 
                 return this->context.startMarketPlayerAction(request, slot, "market_wanted_fill", "market_wanted_fill",
                     [id, amount](Player& player, const WebRuntime& runtime) -> WebDispatchOutcome {
@@ -303,7 +301,7 @@ namespace LOICollection::server::Plugins::WebDetail {
             std::shared_ptr<OutgoingResponse> startCancelWanted(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
                 std::string id = toStd(request->getPathVariable("id"));
                 if (!WebAuth::isValidListingId(id))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid wanted id");
+                    return this->context.failInvalid("Invalid wanted id");
 
                 return this->context.startMarketPlayerAction(request, slot, "market_wanted_cancel", "market_wanted_cancel",
                     [id](Player& player, const WebRuntime& runtime) -> WebDispatchOutcome {
@@ -317,15 +315,13 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!auth.has_value())
                     return this->context.failAuth(auth.error());
 
-                const auto& runtime = this->context.runtime();
-                const auto& options = runtime.config.ServerConfig.Plugins.Web;
                 auto market = MarketPlugin::getShared();
-                if (!market->isValid() || !options.AllowMarket)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Market is disabled");
+                if (!this->context.marketEnabled())
+                    return this->context.failDisabled("Market is disabled");
 
                 auto ids = market->getAuctionList();
                 if (!ids.has_value())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+                    return this->context.failInternal();
 
                 auto list = oatpp::List<oatpp::Object<WebAuctionOrder>>::createShared();
                 for (const auto& id : ids.value()) {
@@ -351,7 +347,7 @@ namespace LOICollection::server::Plugins::WebDetail {
             ) {
                 auto parsed = parseJson<WebAuctionCreateRequest>(this->context.mapper(), body);
                 if (!parsed.has_value())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+                    return this->context.failInvalid("Invalid request body");
 
                 auto dto = parsed.value();
                 int slotIndex = dto->slot ? static_cast<int>(*dto->slot) : -1;
@@ -359,7 +355,7 @@ namespace LOICollection::server::Plugins::WebDetail {
                 int duration = dto->durationSeconds ? static_cast<int>(*dto->durationSeconds) : 0;
                 std::string name = WebAuth::sanitizeText(toStd(dto->name), 64);
                 if (slotIndex < 0 || !WebAuth::isValidAmount(startPrice) || duration < 60 || duration > 7 * 24 * 3600 || name.empty())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid auction arguments");
+                    return this->context.failInvalid("Invalid auction arguments");
 
                 return this->context.startMarketPlayerAction(request, slot, "market_auction_create", "market_auction_create",
                     [slotIndex, name, startPrice, duration](Player& player, const WebRuntime& runtime) -> WebDispatchOutcome {
@@ -378,15 +374,15 @@ namespace LOICollection::server::Plugins::WebDetail {
             ) {
                 std::string id = toStd(request->getPathVariable("id"));
                 if (!WebAuth::isValidListingId(id))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid auction id");
+                    return this->context.failInvalid("Invalid auction id");
 
                 auto parsed = parseJson<WebAuctionBidRequest>(this->context.mapper(), body);
                 if (!parsed.has_value())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+                    return this->context.failInvalid("Invalid request body");
 
                 long long price = parsed.value()->price ? static_cast<long long>(*parsed.value()->price) : 0;
                 if (!WebAuth::isValidAmount(price))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid bid price");
+                    return this->context.failInvalid("Invalid bid price");
 
                 return this->context.startMarketPlayerAction(request, slot, "market_auction_bid", "market_auction_bid",
                     [id, price](Player& player, const WebRuntime& runtime) -> WebDispatchOutcome {
@@ -451,6 +447,6 @@ namespace LOICollection::server::Plugins::WebDetail {
         WebRuntime runtime,
         std::shared_ptr<ObjectMapper> mapper
     ) {
-        return std::make_shared<WebMarketTradeController>(std::move(runtime), std::move(mapper));
+        return std::make_shared<WebMarketTradeControllerDetail::WebMarketTradeController>(std::move(runtime), std::move(mapper));
     }
 }

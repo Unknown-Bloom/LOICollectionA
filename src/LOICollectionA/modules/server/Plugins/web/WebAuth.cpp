@@ -19,65 +19,58 @@
 #include "LOICollectionA/include/server/Plugins/web/WebStore.h"
 #include "LOICollectionA/include/server/Plugins/web/WebAuth.h"
 
+#include "LOICollectionA/modules/server/Plugins/web/detail/WebText.h"
+
 namespace LOICollection::server::Plugins {
     namespace WebAuthDetail {
         constexpr const char* kBindAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
         void ensureSodium() {
-            static bool initialized = []() -> bool {
-                return sodium_init() >= 0;
-            }();
-            static_cast<void>(initialized);
+            static const bool ready = sodium_init() >= 0;
+            static_cast<void>(ready);
         }
 
-        std::optional<std::vector<std::uint32_t>> decodeUtf8(const std::string& text) {
-            std::vector<std::uint32_t> codepoints;
-            codepoints.reserve(text.size());
+        bool nextCodepoint(std::string_view text, std::size_t& index, std::uint32_t& codepoint) {
+            auto lead = static_cast<unsigned char>(text[index]);
+            std::size_t length = 0;
+            std::uint32_t value = 0;
 
-            size_t index = 0;
-            while (index < text.size()) {
-                unsigned char lead = static_cast<unsigned char>(text[index]);
-                std::uint32_t codepoint = 0;
-                size_t length = 0;
-
-                if (lead < 0x80) {
-                    codepoint = lead;
-                    length = 1;
-                } else if ((lead & 0xE0) == 0xC0) {
-                    codepoint = lead & 0x1F;
-                    length = 2;
-                } else if ((lead & 0xF0) == 0xE0) {
-                    codepoint = lead & 0x0F;
-                    length = 3;
-                } else if ((lead & 0xF8) == 0xF0) {
-                    codepoint = lead & 0x07;
-                    length = 4;
-                } else {
-                    return std::nullopt;
-                }
-
-                if (index + length > text.size())
-                    return std::nullopt;
-
-                for (size_t offset = 1; offset < length; ++offset) {
-                    unsigned char next = static_cast<unsigned char>(text[index + offset]);
-                    if ((next & 0xC0) != 0x80)
-                        return std::nullopt;
-                    codepoint = (codepoint << 6) | (next & 0x3F);
-                }
-
-                if ((length == 2 && codepoint < 0x80)
-                    || (length == 3 && codepoint < 0x800)
-                    || (length == 4 && codepoint < 0x10000)
-                    || codepoint > 0x10FFFF
-                    || (codepoint >= 0xD800 && codepoint <= 0xDFFF))
-                    return std::nullopt;
-
-                codepoints.push_back(codepoint);
-                index += length;
+            if (lead < 0x80) {
+                value = lead;
+                length = 1;
+            } else if ((lead & 0xE0) == 0xC0) {
+                value = lead & 0x1F;
+                length = 2;
+            } else if ((lead & 0xF0) == 0xE0) {
+                value = lead & 0x0F;
+                length = 3;
+            } else if ((lead & 0xF8) == 0xF0) {
+                value = lead & 0x07;
+                length = 4;
+            } else {
+                return false;
             }
 
-            return codepoints;
+            if (index + length > text.size())
+                return false;
+
+            for (std::size_t offset = 1; offset < length; ++offset) {
+                auto next = static_cast<unsigned char>(text[index + offset]);
+                if ((next & 0xC0) != 0x80)
+                    return false;
+                value = (value << 6) | (next & 0x3F);
+            }
+
+            if ((length == 2 && value < 0x80)
+                || (length == 3 && value < 0x800)
+                || (length == 4 && value < 0x10000)
+                || value > 0x10FFFF
+                || (value >= 0xD800 && value <= 0xDFFF))
+                return false;
+
+            codepoint = value;
+            index += length;
+            return true;
         }
 
         bool isControl(std::uint32_t codepoint) {
@@ -88,38 +81,10 @@ namespace LOICollection::server::Plugins {
             return codepoint == 0x20 || codepoint == 0x09 || codepoint == 0x0A || codepoint == 0x0D || codepoint == 0x0B || codepoint == 0x0C;
         }
 
-        void appendUtf8(std::string& out, std::uint32_t codepoint) {
-            if (codepoint < 0x80) {
-                out.push_back(static_cast<char>(codepoint));
-            } else if (codepoint < 0x800) {
-                out.push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
-                out.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
-            } else if (codepoint < 0x10000) {
-                out.push_back(static_cast<char>(0xE0 | (codepoint >> 12)));
-                out.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
-                out.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
-            } else {
-                out.push_back(static_cast<char>(0xF0 | (codepoint >> 18)));
-                out.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F)));
-                out.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
-                out.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
-            }
-        }
-
         bool isUrlTokenChar(char c, bool allowDashUnderscore) {
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
                 return true;
             return allowDashUnderscore && (c == '-' || c == '_');
-        }
-
-        std::string trim(const std::string& text) {
-            size_t start = 0;
-            size_t end = text.size();
-            while (start < end && (text[start] == ' ' || text[start] == '\t' || text[start] == '\r' || text[start] == '\n'))
-                ++start;
-            while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r' || text[end - 1] == '\n'))
-                --end;
-            return text.substr(start, end - start);
         }
     }
 
@@ -172,7 +137,7 @@ namespace LOICollection::server::Plugins {
     }
 
     std::string WebAuth::normalizeCode(const std::string& code) {
-        std::string result = WebAuthDetail::trim(code);
+        std::string result = WebDetail::trim(code);
         for (char& c : result) {
             if (c >= 'a' && c <= 'z')
                 c = static_cast<char>(c - 'a' + 'A');
@@ -192,23 +157,23 @@ namespace LOICollection::server::Plugins {
     }
 
     bool WebAuth::isValidPlayerName(const std::string& name) {
-        auto codepoints = WebAuthDetail::decodeUtf8(name);
-        if (!codepoints.has_value())
-            return false;
+        std::size_t index = 0;
+        std::size_t count = 0;
+        std::uint32_t first = 0;
+        std::uint32_t last = 0;
 
-        const auto& points = codepoints.value();
-        if (points.empty() || points.size() > 32)
-            return false;
-
-        if (WebAuthDetail::isSpace(points.front()) || WebAuthDetail::isSpace(points.back()))
-            return false;
-
-        for (std::uint32_t codepoint : points) {
-            if (WebAuthDetail::isControl(codepoint))
+        while (index < name.size()) {
+            std::uint32_t codepoint = 0;
+            if (!WebAuthDetail::nextCodepoint(name, index, codepoint))
                 return false;
+            if (WebAuthDetail::isControl(codepoint) || ++count > 32)
+                return false;
+            if (count == 1)
+                first = codepoint;
+            last = codepoint;
         }
 
-        return true;
+        return count > 0 && !WebAuthDetail::isSpace(first) && !WebAuthDetail::isSpace(last);
     }
 
     bool WebAuth::isValidListingId(const std::string& id) {
@@ -237,21 +202,20 @@ namespace LOICollection::server::Plugins {
         if (maxCodepoints <= 0)
             return {};
 
-        auto codepoints = WebAuthDetail::decodeUtf8(text);
-        if (!codepoints.has_value())
-            return {};
-
         std::string result;
         result.reserve(text.size());
 
+        std::size_t index = 0;
         int count = 0;
-        for (std::uint32_t codepoint : codepoints.value()) {
-            if (count >= maxCodepoints)
-                break;
-            if (WebAuthDetail::isControl(codepoint))
+        while (index < text.size()) {
+            std::size_t start = index;
+            std::uint32_t codepoint = 0;
+            if (!WebAuthDetail::nextCodepoint(text, index, codepoint))
+                return {};
+            if (count >= maxCodepoints || WebAuthDetail::isControl(codepoint))
                 continue;
 
-            WebAuthDetail::appendUtf8(result, codepoint);
+            result.append(text, start, index - start);
             ++count;
         }
 
@@ -259,16 +223,17 @@ namespace LOICollection::server::Plugins {
     }
 
     std::string WebAuth::cookieValue(const std::string& cookieHeader, const std::string& name) {
-        size_t position = 0;
-        while (position < cookieHeader.size()) {
-            size_t end = cookieHeader.find(';', position);
-            if (end == std::string::npos)
-                end = cookieHeader.size();
+        std::string_view header(cookieHeader);
+        std::size_t position = 0;
+        while (position < header.size()) {
+            std::size_t end = header.find(';', position);
+            if (end == std::string_view::npos)
+                end = header.size();
 
-            std::string part = WebAuthDetail::trim(cookieHeader.substr(position, end - position));
-            size_t equals = part.find('=');
-            if (equals != std::string::npos && part.substr(0, equals) == name)
-                return part.substr(equals + 1);
+            std::string_view part = WebDetail::trimView(header.substr(position, end - position));
+            std::size_t equals = part.find('=');
+            if (equals != std::string_view::npos && part.substr(0, equals) == name)
+                return std::string(part.substr(equals + 1));
 
             position = end + 1;
         }

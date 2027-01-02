@@ -38,7 +38,7 @@
 #include "LOICollectionA/modules/server/Plugins/web/detail/WebSupport.h"
 
 namespace LOICollection::server::Plugins::WebDetail {
-    namespace {
+    namespace WebMarketListingControllerDetail {
         class WebMarketListingController final : public oatpp::web::server::api::ApiController {
             typedef WebMarketListingController __ControllerType;
 
@@ -218,11 +218,9 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!auth.has_value())
                     return this->context.failAuth(auth.error());
 
-                const auto& runtime = this->context.runtime();
-                const auto& options = runtime.config.ServerConfig.Plugins.Web;
                 auto market = MarketPlugin::getShared();
-                if (!market->isValid() || !options.AllowMarket)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Market is disabled");
+                if (!this->context.marketEnabled())
+                    return this->context.failDisabled("Market is disabled");
 
                 std::string query = WebAuth::sanitizeText(queryOf(request, "q"), 64);
                 std::string sort = queryOf(request, "sort", "new");
@@ -230,12 +228,8 @@ namespace LOICollection::server::Plugins::WebDetail {
                 int limit = std::clamp(SystemUtils::toInt(queryOf(request, "limit", "20"), 20), 1, 50);
 
                 auto page = market->getListingsPage(query, sort, before, limit);
-                if (!page.has_value()) {
-                    auto info = marketErrorInfo(page.error());
-                    if (info.status == 500 && runtime.plugin && runtime.plugin->getLogger())
-                        page.error().log(*runtime.plugin->getLogger());
-                    return this->context.failStatus(info.status, info.code, info.message);
-                }
+                if (!page.has_value())
+                    return this->context.failMarket(page.error());
 
                 auto items = oatpp::List<oatpp::Object<WebMarketItem>>::createShared();
                 for (const auto& entry : page.value().items)
@@ -258,25 +252,23 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!auth.has_value())
                     return this->context.failAuth(auth.error());
 
-                const auto& options = runtime.config.ServerConfig.Plugins.Web;
-                auto market = MarketPlugin::getShared();
-                if (!market->isValid() || !options.AllowMarket)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Market is disabled");
+                if (!this->context.marketEnabled())
+                    return this->context.failDisabled("Market is disabled");
 
                 std::string id = toStd(request->getPathVariable("id"));
                 if (!WebAuth::isValidListingId(id))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid listing id");
+                    return this->context.failInvalid("Invalid listing id");
 
                 std::string clientKey = headerOf(request, "Idempotency-Key");
                 if (!WebAuth::isValidIdempotencyKey(clientKey))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid Idempotency-Key");
+                    return this->context.failInvalid("Invalid Idempotency-Key");
 
                 const auto& session = auth.value().session;
                 if (runtime.limiter && !runtime.limiter->allow("buy", session.tokenHash, 2.0, 2.0))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+                    return this->context.failRateLimited();
 
                 if (!runtime.store || !runtime.dispatch)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+                    return this->context.failInternal();
 
                 long long now = SystemUtils::getEpochSeconds();
                 std::string key = session.uuid + ":market_buy:" + clientKey;
@@ -367,8 +359,7 @@ namespace LOICollection::server::Plugins::WebDetail {
             }
 
             std::shared_ptr<OutgoingResponse> finishMarketBuy(const std::shared_ptr<WebDispatchSlot>& slot) const {
-                auto outcome = WebDispatch::take(slot);
-                return this->context.failDispatch(outcome);
+                return this->context.failDispatch(WebDispatch::take(slot));
             }
 
             std::shared_ptr<OutgoingResponse> handleMyMarketItems(const std::shared_ptr<IncomingRequest>& request) const {
@@ -376,19 +367,13 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!auth.has_value())
                     return this->context.failAuth(auth.error());
 
-                const auto& runtime = this->context.runtime();
-                const auto& options = runtime.config.ServerConfig.Plugins.Web;
                 auto market = MarketPlugin::getShared();
-                if (!market->isValid() || !options.AllowMarket)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Market is disabled");
+                if (!this->context.marketEnabled())
+                    return this->context.failDisabled("Market is disabled");
 
                 auto listings = market->getListingsBySeller(auth.value().session.uuid);
-                if (!listings.has_value()) {
-                    auto info = marketErrorInfo(listings.error());
-                    if (info.status == 500 && runtime.plugin && runtime.plugin->getLogger())
-                        listings.error().log(*runtime.plugin->getLogger());
-                    return this->context.failStatus(info.status, info.code, info.message);
-                }
+                if (!listings.has_value())
+                    return this->context.failMarket(listings.error());
 
                 auto items = oatpp::List<oatpp::Object<WebMarketItem>>::createShared();
                 for (const auto& entry : listings.value())
@@ -412,19 +397,19 @@ namespace LOICollection::server::Plugins::WebDetail {
             ) {
                 auto parsed = parseJson<WebSellItemRequest>(this->context.mapper(), body);
                 if (!parsed.has_value())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+                    return this->context.failInvalid("Invalid request body");
 
                 auto dto = parsed.value();
                 int slotIndex = dto->slot ? static_cast<int>(*dto->slot) : -1;
                 long long price = dto->price ? static_cast<long long>(*dto->price) : 0;
                 if (slotIndex < 0 || !WebAuth::isValidAmount(price))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid listing arguments");
+                    return this->context.failInvalid("Invalid listing arguments");
 
                 std::string name = WebAuth::sanitizeText(toStd(dto->name), 64);
                 std::string icon = WebAuth::sanitizeText(toStd(dto->icon), 64);
                 std::string introduce = WebAuth::sanitizeText(toStd(dto->introduce), 256);
                 if (name.empty())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Item name is empty");
+                    return this->context.failInvalid("Item name is empty");
 
                 return this->context.startMarketPlayerAction(request, slot, "market_sell", "market_sell",
                     [slotIndex, name, icon, introduce, price](Player& player, const WebRuntime& runtime) -> WebDispatchOutcome {
@@ -439,7 +424,7 @@ namespace LOICollection::server::Plugins::WebDetail {
             std::shared_ptr<OutgoingResponse> startOffshelfItem(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
                 std::string id = toStd(request->getPathVariable("id"));
                 if (!WebAuth::isValidListingId(id))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid listing id");
+                    return this->context.failInvalid("Invalid listing id");
 
                 return this->context.startMarketPlayerAction(request, slot, "market_offshelf", "market_offshelf",
                     [id](Player& player, const WebRuntime& runtime) -> WebDispatchOutcome {
@@ -454,12 +439,10 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!auth.has_value())
                     return this->context.failAuth(auth.error());
 
-                const auto& options = runtime.config.ServerConfig.Plugins.Web;
-                auto market = MarketPlugin::getShared();
-                if (!market->isValid() || !options.AllowMarket)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Market is disabled");
+                if (!this->context.marketEnabled())
+                    return this->context.failDisabled("Market is disabled");
                 if (!runtime.dispatch)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+                    return this->context.failInternal();
 
                 std::string uuid = auth.value().session.uuid;
                 slot = runtime.dispatch->submit([runtime, uuid]() -> WebDispatchOutcome {
@@ -501,7 +484,7 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!outcome.ok)
                     return this->context.failDispatch(outcome);
 
-                auto payload = std::any_cast<InventoryPayload>(outcome.payload);
+                auto payload = std::any_cast<InventoryPayload>(std::move(outcome.payload));
                 auto items = oatpp::List<oatpp::Object<WebInventoryItem>>::createShared();
                 for (const auto& entry : payload.items) {
                     auto item = WebInventoryItem::createShared();
@@ -526,19 +509,17 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!auth.has_value())
                     return this->context.failAuth(auth.error());
 
-                const auto& runtime = this->context.runtime();
-                const auto& options = runtime.config.ServerConfig.Plugins.Web;
                 auto market = MarketPlugin::getShared();
-                if (!market->isValid() || !options.AllowMarket)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Market is disabled");
+                if (!this->context.marketEnabled())
+                    return this->context.failDisabled("Market is disabled");
 
                 std::string item = WebAuth::sanitizeText(queryOf(request, "item"), 64);
                 if (item.empty())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Item name is empty");
+                    return this->context.failInvalid("Item name is empty");
 
                 auto quote = market->getQuote(item);
                 if (!quote.has_value())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+                    return this->context.failInternal();
 
                 auto data = WebQuoteData::createShared();
                 data->found = quote.value().has_value();
@@ -564,16 +545,14 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!auth.has_value())
                     return this->context.failAuth(auth.error());
 
-                const auto& runtime = this->context.runtime();
-                const auto& options = runtime.config.ServerConfig.Plugins.Web;
                 auto market = MarketPlugin::getShared();
-                if (!market->isValid() || !options.AllowMarket)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Market is disabled");
+                if (!this->context.marketEnabled())
+                    return this->context.failDisabled("Market is disabled");
 
                 int days = std::clamp(SystemUtils::toInt(queryOf(request, "days", "7"), 7), 1, 365);
                 auto report = market->getReport(days);
                 if (!report.has_value())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+                    return this->context.failInternal();
 
                 auto volume = market->getTopVolume(10, days);
                 auto turnover = market->getTopTurnover(10, days);
@@ -661,6 +640,6 @@ namespace LOICollection::server::Plugins::WebDetail {
         WebRuntime runtime,
         std::shared_ptr<ObjectMapper> mapper
     ) {
-        return std::make_shared<WebMarketListingController>(std::move(runtime), std::move(mapper));
+        return std::make_shared<WebMarketListingControllerDetail::WebMarketListingController>(std::move(runtime), std::move(mapper));
     }
 }

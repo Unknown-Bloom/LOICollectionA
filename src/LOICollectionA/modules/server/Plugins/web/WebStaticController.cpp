@@ -1,5 +1,6 @@
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <oatpp/macro/codegen.hpp>
@@ -13,7 +14,17 @@
 #include "LOICollectionA/modules/server/Plugins/web/detail/WebSupport.h"
 
 namespace LOICollection::server::Plugins::WebDetail {
-    namespace {
+    namespace WebStaticControllerDetail {
+        bool validStaticPath(std::string_view path) {
+            if (path.empty() || path.front() != '/')
+                return false;
+            for (unsigned char c : path) {
+                if (c < 0x20 || c == 0x7F || c == '\\')
+                    return false;
+            }
+            return path.find("..") == std::string_view::npos;
+        }
+
         class WebStaticController final : public oatpp::web::server::api::ApiController {
             typedef WebStaticController __ControllerType;
 
@@ -53,18 +64,17 @@ namespace LOICollection::server::Plugins::WebDetail {
             std::shared_ptr<OutgoingResponse> handleStatic(const std::shared_ptr<IncomingRequest>& request) const {
                 std::string path = pathOf(request);
                 if (path == "/api" || path.starts_with("/api/"))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_404, "not_found", "Route not found");
+                    return this->context.failNotFound("Route not found");
 
                 if (path == "/")
                     path = "/index.html";
-
-                if (path.find("..") != std::string::npos)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_404, "not_found", "Not found");
+                if (!validStaticPath(path))
+                    return this->context.failNotFound("Not found");
 
                 const auto& runtime = this->context.runtime();
                 observer<const WebAsset> asset = runtime.assets ? runtime.assets->find(path) : nullptr;
                 if (!asset)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_404, "not_found", "Not found");
+                    return this->context.failNotFound("Not found");
 
                 std::string ifNoneMatch = headerOf(request, "If-None-Match");
                 if (!ifNoneMatch.empty() && ifNoneMatch == asset->etag) {
@@ -72,6 +82,7 @@ namespace LOICollection::server::Plugins::WebDetail {
                         oatpp::web::protocol::http::Status::CODE_304, oatpp::String("")
                     );
                     response->putHeader("ETag", asset->etag.c_str());
+                    response->putHeader("Cache-Control", "public, max-age=0, must-revalidate");
                     return response;
                 }
 
@@ -96,6 +107,6 @@ namespace LOICollection::server::Plugins::WebDetail {
         WebRuntime runtime,
         std::shared_ptr<ObjectMapper> mapper
     ) {
-        return std::make_shared<WebStaticController>(std::move(runtime), std::move(mapper));
+        return std::make_shared<WebStaticControllerDetail::WebStaticController>(std::move(runtime), std::move(mapper));
     }
 }

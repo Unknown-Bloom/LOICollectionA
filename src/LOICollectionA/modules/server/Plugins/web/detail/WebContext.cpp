@@ -17,7 +17,10 @@
 #include "LOICollectionA/utils/core/SystemUtils.h"
 
 #include "LOICollectionA/include/server/Plugins/WebPlugin.h"
+#include "LOICollectionA/include/server/Plugins/ChatPlugin.h"
+#include "LOICollectionA/include/server/Plugins/NoticePlugin.h"
 #include "LOICollectionA/include/server/Plugins/market/MarketPlugin.h"
+#include "LOICollectionA/include/server/Plugins/wallet/WalletPlugin.h"
 
 #include "LOICollectionA/include/server/Plugins/web/WebAuth.h"
 #include "LOICollectionA/include/server/Plugins/web/WebDto.h"
@@ -64,25 +67,52 @@ namespace LOICollection::server::Plugins::WebDetail {
         return this->fail(oatpp::web::protocol::http::Status(status, "Error"), code, message);
     }
 
+    std::shared_ptr<OutgoingResponse> WebApiContext::failInvalid(const std::string& message) const {
+        return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", message);
+    }
+
+    std::shared_ptr<OutgoingResponse> WebApiContext::failNotFound(const std::string& message) const {
+        return this->fail(oatpp::web::protocol::http::Status::CODE_404, "not_found", message);
+    }
+
+    std::shared_ptr<OutgoingResponse> WebApiContext::failDisabled(const std::string& message) const {
+        return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", message);
+    }
+
+    std::shared_ptr<OutgoingResponse> WebApiContext::failRateLimited() const {
+        return this->fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+    }
+
+    std::shared_ptr<OutgoingResponse> WebApiContext::failInternal() const {
+        return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+    }
+
     std::shared_ptr<OutgoingResponse> WebApiContext::failAuth(const ll::Error& error) const {
         if (error.isA<ll::ErrorCodeError>()) {
             auto ec = error.as<ll::ErrorCodeError>().ec;
             if (ec == WebAuth::makeErrorCode(WebAuthErrorCode::Unauthorized))
                 return this->fail(oatpp::web::protocol::http::Status::CODE_401, "unauthorized", "Unauthorized");
             if (ec == WebAuth::makeErrorCode(WebAuthErrorCode::Invalid))
-                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid argument");
+                return this->failInvalid();
             if (ec == WebAuth::makeErrorCode(WebAuthErrorCode::NotFound))
-                return this->fail(oatpp::web::protocol::http::Status::CODE_404, "not_found", "Not found");
+                return this->failNotFound();
         }
 
         if (this->mRuntime.plugin && this->mRuntime.plugin->getLogger())
             error.log(*this->mRuntime.plugin->getLogger());
 
-        return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+        return this->failInternal();
     }
 
     std::shared_ptr<OutgoingResponse> WebApiContext::failWallet(const ll::Error& error) const {
         auto info = walletErrorInfo(error);
+        if (info.status == 500 && this->mRuntime.plugin && this->mRuntime.plugin->getLogger())
+            error.log(*this->mRuntime.plugin->getLogger());
+        return this->failStatus(info.status, info.code, info.message);
+    }
+
+    std::shared_ptr<OutgoingResponse> WebApiContext::failMarket(const ll::Error& error) const {
+        auto info = marketErrorInfo(error);
         if (info.status == 500 && this->mRuntime.plugin && this->mRuntime.plugin->getLogger())
             error.log(*this->mRuntime.plugin->getLogger());
         return this->failStatus(info.status, info.code, info.message);
@@ -121,8 +151,29 @@ namespace LOICollection::server::Plugins::WebDetail {
         return response;
     }
 
-    std::string WebApiContext::serialize(const oatpp::Void& dto) const {
-        return toStd(this->mMapper->writeToString(dto));
+    bool WebApiContext::walletEnabled() const {
+        return WalletPlugin::getShared()->isValid();
+    }
+
+    bool WebApiContext::transferEnabled() const {
+        return this->walletEnabled() && this->mRuntime.config.ServerConfig.Plugins.Web.AllowTransfer;
+    }
+
+    bool WebApiContext::bankEnabled() const {
+        return this->walletEnabled() && this->mRuntime.config.ServerConfig.Plugins.Web.AllowBank;
+    }
+
+    bool WebApiContext::marketEnabled() const {
+        return MarketPlugin::getShared()->isValid() && this->mRuntime.config.ServerConfig.Plugins.Web.AllowMarket;
+    }
+
+    bool WebApiContext::chatEnabled() const {
+        return ChatPlugin::getShared()->isValid() && this->mRuntime.config.ServerConfig.Plugins.Web.AllowChat;
+    }
+
+    bool WebApiContext::noticeEnabled() const {
+        auto notice = NoticePlugin::getShared();
+        return notice->isValid() && notice->getDatabase();
     }
 
     ll::Expected<AuthContext> WebApiContext::authenticate(const std::shared_ptr<IncomingRequest>& request) const {
@@ -143,7 +194,7 @@ namespace LOICollection::server::Plugins::WebDetail {
 
     std::shared_ptr<OutgoingResponse> WebApiContext::handleIdempotencyResult(const ll::Expected<WebIdempotencyResult>& begun) const {
         if (!begun.has_value())
-            return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+            return this->failInternal();
 
         if (begun->state == WebIdempotencyState::Completed)
             return this->rawJson(200, begun->response);
@@ -172,21 +223,19 @@ namespace LOICollection::server::Plugins::WebDetail {
         if (!auth.has_value())
             return this->failAuth(auth.error());
 
-        const auto& options = this->mRuntime.config.ServerConfig.Plugins.Web;
-        auto market = MarketPlugin::getShared();
-        if (!market->isValid() || !options.AllowMarket)
-            return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Market is disabled");
+        if (!this->marketEnabled())
+            return this->failDisabled("Market is disabled");
 
         const auto& session = auth.value().session;
         if (this->mRuntime.limiter && !this->mRuntime.limiter->allow(action, session.tokenHash, 10.0, 10.0 / 60.0))
-            return this->fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+            return this->failRateLimited();
 
         std::string clientKey = headerOf(request, "Idempotency-Key");
         if (!WebAuth::isValidIdempotencyKey(clientKey))
-            return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid Idempotency-Key");
+            return this->failInvalid("Invalid Idempotency-Key");
 
         if (!this->mRuntime.store || !this->mRuntime.dispatch)
-            return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+            return this->failInternal();
 
         long long now = SystemUtils::getEpochSeconds();
         std::string key = session.uuid + ":" + idempotencyAction + ":" + clientKey;

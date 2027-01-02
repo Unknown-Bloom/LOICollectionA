@@ -3,6 +3,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -63,22 +64,27 @@ namespace LOICollection::server::Plugins {
             return record;
         }
 
-        bool containsLine(const std::string& text, const std::string& needle) {
+        bool containsLine(std::string_view text, std::string_view needle) {
             if (text.empty() || needle.empty())
                 return false;
 
-            size_t start = 0;
+            std::size_t start = 0;
             while (start <= text.size()) {
-                size_t end = text.find('\n', start);
-                if (end == std::string::npos)
+                std::size_t end = text.find('\n', start);
+                if (end == std::string_view::npos)
                     end = text.size();
-                if (text.compare(start, end - start, needle) == 0)
+                if (text.substr(start, end - start) == needle)
                     return true;
                 if (end == text.size())
                     break;
                 start = end + 1;
             }
             return false;
+        }
+
+        template <class Batch>
+        ll::Expected<void> commit(Batch& batch) {
+            return batch.commit().transform([](bool) -> void {});
         }
     }
 
@@ -168,7 +174,7 @@ namespace LOICollection::server::Plugins {
             .and_then([&batch, &codeHash, expireAt]() -> ll::Expected<void> { return batch.set(codeHash, WebBindCol::expire_at, expireAt); })
             .and_then([&batch, &codeHash]() -> ll::Expected<void> { return batch.set(codeHash, WebBindCol::attempts, 0LL); })
             .and_then([&batch, &codeHash, now]() -> ll::Expected<void> { return batch.set(codeHash, WebBindCol::created_at, now); })
-            .and_then([&batch]() -> ll::Expected<void> { return batch.commit().transform([](bool) -> void {}); });
+            .and_then([&batch]() -> ll::Expected<void> { return WebStoreDetail::commit(batch); });
     }
 
     ll::Expected<std::optional<WebBindCode>> WebStore::getBindCode(const std::string& codeHash) {
@@ -209,8 +215,12 @@ namespace LOICollection::server::Plugins {
 
         std::vector<std::pair<long long, std::string>> existing;
         existing.reserve(rows->size());
-        for (const auto& [key, row] : rows.value())
+        bool replacing = false;
+        for (const auto& [key, row] : rows.value()) {
+            if (key == record.tokenHash)
+                replacing = true;
             existing.emplace_back(WebStoreDetail::longOf(row, "created_at"), key);
+        }
 
         std::sort(existing.begin(), existing.end(), [](const auto& left, const auto& right) {
             if (left.first != right.first)
@@ -219,7 +229,7 @@ namespace LOICollection::server::Plugins {
         });
 
         int limit = maxSessions > 0 ? maxSessions : 1;
-        int excess = static_cast<int>(existing.size()) + 1 - limit;
+        int remaining = std::max(0, static_cast<int>(existing.size()) + (replacing ? 0 : 1) - limit);
 
         auto tx = this->mImpl->session->tx();
         if (!tx.has_value())
@@ -227,14 +237,17 @@ namespace LOICollection::server::Plugins {
 
         auto& batch = tx.value();
         std::vector<std::string> evicted;
-        for (int i = 0; i < excess && i < static_cast<int>(existing.size()); ++i) {
-            const auto& key = existing[static_cast<size_t>(i)].second;
+        for (const auto& entry : existing) {
+            if (remaining <= 0)
+                break;
+            const auto& key = entry.second;
             if (key == record.tokenHash)
                 continue;
             auto removed = batch.del(key);
             if (!removed.has_value())
                 return ll::Unexpected(removed.error());
             evicted.push_back(key);
+            --remaining;
         }
 
         auto written = batch.set(record.tokenHash, WebSessionCol::token_hash, record.tokenHash)
@@ -242,8 +255,8 @@ namespace LOICollection::server::Plugins {
             .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.tokenHash, WebSessionCol::name, record.name); })
             .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.tokenHash, WebSessionCol::created_at, record.createdAt); })
             .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.tokenHash, WebSessionCol::expire_at, record.expireAt); })
-            .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.tokenHash, WebSessionCol::last_seen_at, record.createdAt); })
-            .and_then([&batch]() -> ll::Expected<void> { return batch.commit().transform([](bool) -> void {}); });
+            .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.tokenHash, WebSessionCol::last_seen_at, record.lastSeenAt); })
+            .and_then([&batch]() -> ll::Expected<void> { return WebStoreDetail::commit(batch); });
         if (!written.has_value())
             return ll::Unexpected(written.error());
 
@@ -360,7 +373,7 @@ namespace LOICollection::server::Plugins {
             .and_then([&batch, &key]() -> ll::Expected<void> { return batch.set(key, WebIdempotencyCol::response, std::string{}); })
             .and_then([&batch, &key, now]() -> ll::Expected<void> { return batch.set(key, WebIdempotencyCol::created_at, now); })
             .and_then([&batch, &key, expireAt]() -> ll::Expected<void> { return batch.set(key, WebIdempotencyCol::expire_at, expireAt); })
-            .and_then([&batch]() -> ll::Expected<void> { return batch.commit().transform([](bool) -> void {}); });
+            .and_then([&batch]() -> ll::Expected<void> { return WebStoreDetail::commit(batch); });
         if (!written.has_value())
             return ll::Unexpected(written.error());
 
@@ -380,7 +393,7 @@ namespace LOICollection::server::Plugins {
         auto& batch = tx.value();
         return batch.set(key, WebIdempotencyCol::state, std::string("completed"))
             .and_then([&batch, &key, &response]() -> ll::Expected<void> { return batch.set(key, WebIdempotencyCol::response, response); })
-            .and_then([&batch]() -> ll::Expected<void> { return batch.commit().transform([](bool) -> void {}); });
+            .and_then([&batch]() -> ll::Expected<void> { return WebStoreDetail::commit(batch); });
     }
 
     ll::Expected<void> WebStore::failIdempotency(const std::string& key) {
@@ -410,7 +423,7 @@ namespace LOICollection::server::Plugins {
             .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.id, WebDeliveryCol::source, record.source); })
             .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.id, WebDeliveryCol::created_at, record.createdAt); })
             .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.id, WebDeliveryCol::node_id, record.nodeId); })
-            .and_then([&batch]() -> ll::Expected<void> { return batch.commit().transform([](bool) -> void {}); });
+            .and_then([&batch]() -> ll::Expected<void> { return WebStoreDetail::commit(batch); });
     }
 
     ll::Expected<std::vector<WebDelivery>> WebStore::listDeliveries(const std::string& uuid, long long nodeId) {
@@ -459,6 +472,7 @@ namespace LOICollection::server::Plugins {
         std::lock_guard lock(this->mImpl->mutex);
 
         std::string players;
+        players.reserve(playerUuids.size() * 37);
         for (const auto& uuid : playerUuids) {
             if (uuid.empty())
                 continue;
@@ -477,7 +491,7 @@ namespace LOICollection::server::Plugins {
             .and_then([&batch, &key, online]() -> ll::Expected<void> { return batch.set(key, WebNodePresenceCol::online, static_cast<long long>(online)); })
             .and_then([&batch, &key, &players]() -> ll::Expected<void> { return batch.set(key, WebNodePresenceCol::players, players); })
             .and_then([&batch, &key, now]() -> ll::Expected<void> { return batch.set(key, WebNodePresenceCol::updated_at, now); })
-            .and_then([&batch]() -> ll::Expected<void> { return batch.commit().transform([](bool) -> void {}); });
+            .and_then([&batch]() -> ll::Expected<void> { return WebStoreDetail::commit(batch); });
     }
 
     ll::Expected<void> WebStore::deleteNodePresence(long long nodeId) {

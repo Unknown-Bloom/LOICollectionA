@@ -4,6 +4,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstddef>
+#include <limits>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -41,32 +42,10 @@
 #include "LOICollectionA/include/server/Plugins/web/WebStatus.h"
 #include "LOICollectionA/include/server/Plugins/web/WebStore.h"
 
+#include "LOICollectionA/modules/server/Plugins/web/detail/WebText.h"
+
 namespace LOICollection::server::Plugins {
     namespace WebServerDetail {
-        std::string toLower(std::string text) {
-            for (char& c : text) {
-                if (c >= 'A' && c <= 'Z')
-                    c = static_cast<char>(c - 'A' + 'a');
-            }
-            return text;
-        }
-
-        std::string trim(std::string text) {
-            size_t start = 0;
-            size_t end = text.size();
-            while (start < end && (text[start] == ' ' || text[start] == '\t' || text[start] == '\r' || text[start] == '\n'))
-                ++start;
-            while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r' || text[end - 1] == '\n'))
-                --end;
-            return text.substr(start, end - start);
-        }
-
-        std::string toStd(const oatpp::String& value) {
-            if (!value)
-                return {};
-            return std::string(value->data(), value->size());
-        }
-
         bool parseContentLength(const std::string& value, long long& length) {
             if (value.empty())
                 return false;
@@ -125,19 +104,16 @@ namespace LOICollection::server::Plugins {
                 const std::shared_ptr<oatpp::web::server::HttpRouter>& router,
                 const std::shared_ptr<oatpp::async::Executor>& executor,
                 std::size_t maxConnections
-            ) : AsyncHttpConnectionHandler(router, executor), mMaxConnections(maxConnections) {}
+            ) : AsyncHttpConnectionHandler(router, executor),
+                mMaxConnections(maxConnections > 0 ? maxConnections : std::numeric_limits<std::size_t>::max()) {}
 
             void handleConnection(const oatpp::provider::ResourceHandle<IOStream>& connection, const std::shared_ptr<const ParameterMap>& params) override {
-                if (this->mMaxConnections > 0) {
-                    auto active = this->mActive.fetch_add(1, std::memory_order_acq_rel);
-                    if (active >= this->mMaxConnections) {
-                        this->mActive.fetch_sub(1, std::memory_order_acq_rel);
-                        if (connection.invalidator)
-                            connection.invalidator->invalidate(connection.object);
-                        return;
-                    }
-                } else {
-                    this->mActive.fetch_add(1, std::memory_order_acq_rel);
+                auto active = this->mActive.fetch_add(1, std::memory_order_acq_rel);
+                if (active >= this->mMaxConnections) {
+                    this->mActive.fetch_sub(1, std::memory_order_acq_rel);
+                    if (connection.invalidator)
+                        connection.invalidator->invalidate(connection.object);
+                    return;
                 }
 
                 AsyncHttpConnectionHandler::handleConnection(connection, params);
@@ -165,42 +141,44 @@ namespace LOICollection::server::Plugins {
                     return nullptr;
 
                 const Config::C_Web& options = this->mRuntime.config.ServerConfig.Plugins.Web;
+                auto fail = [this](int status, const char* code, const char* message) {
+                    return WebServerDetail::makeErrorResponse(
+                        this->mMapper, oatpp::web::protocol::http::Status(status, "Error"), code, message
+                    );
+                };
 
-                std::string host = WebServerDetail::toStd(request->getHeader("Host"));
+                std::string host = WebDetail::toStd(request->getHeader("Host"));
                 if (!WebServer::validHost(host))
-                    return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid Host header");
+                    return fail(400, "invalid_argument", "Invalid Host header");
 
                 std::string ip = WebServer::clientIp(request, options);
                 if (this->mRuntime.limiter && !this->mRuntime.limiter->allow("api", ip, 120.0, 2.0))
-                    return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+                    return fail(429, "rate_limited", "Too many requests");
 
                 std::string method = request->getStartingLine().method.std_str();
                 bool write = method == "POST" || method == "DELETE" || method == "PUT" || method == "PATCH";
                 if (write) {
                     if (request->getHeader("Transfer-Encoding"))
-                        return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Chunked request bodies are not supported");
+                        return fail(400, "invalid_argument", "Chunked request bodies are not supported");
                     if (request->getHeader("Content-Encoding"))
-                        return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Content encoding is not supported");
+                        return fail(400, "invalid_argument", "Content encoding is not supported");
 
-                    std::string contentLength = WebServerDetail::toStd(request->getHeader("Content-Length"));
+                    std::string contentLength = WebDetail::toStd(request->getHeader("Content-Length"));
                     if (!contentLength.empty()) {
                         long long length = 0;
-                        if (!WebServerDetail::parseContentLength(WebServerDetail::trim(contentLength), length))
-                            return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid Content-Length");
+                        if (!WebServerDetail::parseContentLength(WebDetail::trim(contentLength), length))
+                            return fail(400, "invalid_argument", "Invalid Content-Length");
                         if (length > static_cast<long long>(WebServer::maxBodyBytes))
-                            return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large");
+                            return fail(413, "payload_too_large", "Request body too large");
                     }
 
-                    std::string client = WebServerDetail::toStd(request->getHeader("X-LOI-Client"));
-                    if (WebServerDetail::toLower(client) != "web")
-                        return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_403, "forbidden", "Missing client header");
+                    std::string client = WebDetail::toStd(request->getHeader("X-LOI-Client"));
+                    if (WebDetail::toLower(client) != "web")
+                        return fail(403, "forbidden", "Missing client header");
 
-                    std::string origin = WebServerDetail::toStd(request->getHeader("Origin"));
-                    std::string expected = options.PublicUrl.empty()
-                        ? WebServer::originHost("http://" + host)
-                        : WebServer::originHost(options.PublicUrl);
-                    if (origin.empty() || !WebServer::originMatchesHost(origin, expected))
-                        return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_403, "forbidden", "Origin mismatch");
+                    std::string origin = WebDetail::toStd(request->getHeader("Origin"));
+                    if (!WebServer::originAllowed(origin, host, options.PublicUrl))
+                        return fail(403, "forbidden", "Origin mismatch");
                 }
 
                 return nullptr;
@@ -217,7 +195,7 @@ namespace LOICollection::server::Plugins {
 
             std::shared_ptr<OutgoingResponse> intercept(const std::shared_ptr<IncomingRequest>& request, const std::shared_ptr<OutgoingResponse>& response) override {
                 const Config::C_Web& options = this->mRuntime.config.ServerConfig.Plugins.Web;
-                std::string host = WebServer::cspHost(options.PublicUrl, WebServerDetail::toStd(request->getHeader("Host")));
+                std::string host = WebServer::cspHost(options.PublicUrl, WebDetail::toStd(request->getHeader("Host")));
                 if (host.empty())
                     host = "localhost";
 
@@ -283,6 +261,16 @@ namespace LOICollection::server::Plugins {
         std::atomic<bool> running{ false };
 
         explicit Impl(WebRuntime runtime_) : runtime(std::move(runtime_)) {}
+
+        void resetRuntime() {
+            this->server.reset();
+            this->provider.reset();
+            this->wsHandler.reset();
+            this->httpHandler.reset();
+            this->controllers.clear();
+            this->router.reset();
+            this->executor.reset();
+        }
     };
 
     WebServer::WebServer(WebRuntime runtime) : mImpl(std::make_unique<Impl>(std::move(runtime))) {}
@@ -359,13 +347,7 @@ namespace LOICollection::server::Plugins {
         } catch (...) {
             if (logger)
                 logger->error("Failed to start web console on {}:{}", options.ListenAddress, options.ListenPort);
-            this->mImpl->server.reset();
-            this->mImpl->provider.reset();
-            this->mImpl->wsHandler.reset();
-            this->mImpl->httpHandler.reset();
-            this->mImpl->controllers.clear();
-            this->mImpl->router.reset();
-            this->mImpl->executor.reset();
+            this->mImpl->resetRuntime();
             return false;
         }
     }
@@ -394,13 +376,7 @@ namespace LOICollection::server::Plugins {
             this->mImpl->executor->join();
         }
 
-        this->mImpl->server.reset();
-        this->mImpl->provider.reset();
-        this->mImpl->wsHandler.reset();
-        this->mImpl->httpHandler.reset();
-        this->mImpl->controllers.clear();
-        this->mImpl->router.reset();
-        this->mImpl->executor.reset();
+        this->mImpl->resetRuntime();
     }
 
     bool WebServer::isRunning() const {
@@ -415,7 +391,7 @@ namespace LOICollection::server::Plugins {
         std::string peer;
         if (request && request->getConnection()) {
             auto& properties = request->getConnection()->getInputStreamContext().getProperties();
-            peer = WebServerDetail::toStd(properties.get("peer_address"));
+            peer = WebDetail::toStd(properties.get("peer_address"));
         }
 
         auto isTrusted = [&options](const std::string& ip) -> bool {
@@ -423,7 +399,7 @@ namespace LOICollection::server::Plugins {
         };
 
         if (!peer.empty() && isTrusted(peer) && request) {
-            std::string forwarded = WebServerDetail::toStd(request->getHeader("X-Forwarded-For"));
+            std::string forwarded = WebDetail::toStd(request->getHeader("X-Forwarded-For"));
             if (!forwarded.empty()) {
                 std::vector<std::string> parts;
                 size_t start = 0;
@@ -431,7 +407,7 @@ namespace LOICollection::server::Plugins {
                     size_t comma = forwarded.find(',', start);
                     if (comma == std::string::npos)
                         comma = forwarded.size();
-                    std::string part = WebServerDetail::trim(forwarded.substr(start, comma - start));
+                    std::string part = WebDetail::trim(forwarded.substr(start, comma - start));
                     if (!part.empty())
                         parts.push_back(part);
                     if (comma == forwarded.size())
@@ -455,31 +431,72 @@ namespace LOICollection::server::Plugins {
         if (host.empty() || host.size() > 255)
             return false;
 
-        for (char c : host) {
-            bool allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-                || c == '.' || c == '-' || c == ':' || c == '[' || c == ']';
-            if (!allowed)
+        auto isAlpha = [](char c) -> bool {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        };
+        auto isDigit = [](char c) -> bool {
+            return c >= '0' && c <= '9';
+        };
+        auto isHex = [&isDigit](char c) -> bool {
+            return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        };
+
+        std::size_t position = 0;
+        if (host.front() == '[') {
+            std::size_t close = host.find(']');
+            if (close == std::string::npos || close == 1)
                 return false;
+            for (std::size_t i = 1; i < close; ++i) {
+                char c = host[i];
+                if (!isHex(c) && c != ':' && c != '.')
+                    return false;
+            }
+            position = close + 1;
+        } else {
+            std::size_t colon = host.find(':');
+            std::size_t end = colon == std::string::npos ? host.size() : colon;
+            if (end == 0)
+                return false;
+            for (std::size_t i = 0; i < end; ++i) {
+                char c = host[i];
+                if (!isAlpha(c) && !isDigit(c) && c != '.' && c != '-')
+                    return false;
+            }
+            if (colon == std::string::npos)
+                return true;
+            position = colon;
         }
 
-        return true;
+        if (position == host.size())
+            return true;
+        if (host[position] != ':' || position + 1 == host.size() || host.size() - position - 1 > 5)
+            return false;
+
+        int port = 0;
+        for (std::size_t i = position + 1; i < host.size(); ++i) {
+            if (!isDigit(host[i]))
+                return false;
+            port = port * 10 + (host[i] - '0');
+        }
+        return port >= 1 && port <= 65535;
     }
 
     std::string WebServer::originHost(const std::string& origin) {
-        size_t schemeEnd = origin.find("://");
-        if (schemeEnd == std::string::npos)
+        std::string_view value(origin);
+        std::size_t schemeEnd = value.find("://");
+        if (schemeEnd == std::string_view::npos)
             return {};
 
-        std::string scheme = WebServerDetail::toLower(origin.substr(0, schemeEnd));
+        std::string scheme = WebDetail::toLower(value.substr(0, schemeEnd));
         if (scheme != "http" && scheme != "https")
             return {};
 
-        std::string rest = origin.substr(schemeEnd + 3);
-        size_t slash = rest.find('/');
-        if (slash != std::string::npos)
-            rest = rest.substr(0, slash);
+        value.remove_prefix(schemeEnd + 3);
+        std::size_t slash = value.find('/');
+        if (slash != std::string_view::npos)
+            value = value.substr(0, slash);
 
-        std::string host = WebServerDetail::toLower(rest);
+        std::string host = WebDetail::toLower(value);
         if (host.empty() || !validHost(host))
             return {};
 
@@ -500,7 +517,7 @@ namespace LOICollection::server::Plugins {
         if (expected.find("://") != std::string::npos) {
             expected = originHost(expected);
         } else {
-            expected = WebServerDetail::toLower(WebServerDetail::trim(expected));
+            expected = WebDetail::toLower(WebDetail::trim(expected));
             if (origin.starts_with("http://") && expected.ends_with(":80"))
                 expected.resize(expected.size() - 3);
             else if (origin.starts_with("https://") && expected.ends_with(":443"))
@@ -510,8 +527,15 @@ namespace LOICollection::server::Plugins {
         return originValue == expected;
     }
 
+    bool WebServer::originAllowed(const std::string& origin, const std::string& hostHeader, const std::string& publicUrl) {
+        if (origin.empty())
+            return false;
+        std::string expected = publicUrl.empty() ? originHost("http://" + hostHeader) : originHost(publicUrl);
+        return originMatchesHost(origin, expected);
+    }
+
     std::string WebServer::cspHost(const std::string& publicUrl, const std::string& hostHeader) {
-        std::string host = publicUrl.empty() ? WebServerDetail::toLower(hostHeader) : originHost(publicUrl);
+        std::string host = publicUrl.empty() ? WebDetail::toLower(hostHeader) : originHost(publicUrl);
         if (host.empty() || !validHost(host))
             return {};
         return host;

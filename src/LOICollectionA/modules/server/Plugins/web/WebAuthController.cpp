@@ -15,10 +15,6 @@
 #include "LOICollectionA/utils/core/SystemUtils.h"
 
 #include "LOICollectionA/include/server/Plugins/WebPlugin.h"
-#include "LOICollectionA/include/server/Plugins/ChatPlugin.h"
-#include "LOICollectionA/include/server/Plugins/NoticePlugin.h"
-#include "LOICollectionA/include/server/Plugins/market/MarketPlugin.h"
-#include "LOICollectionA/include/server/Plugins/wallet/WalletPlugin.h"
 
 #include "LOICollectionA/include/server/Plugins/web/WebAuth.h"
 #include "LOICollectionA/include/server/Plugins/web/WebDispatch.h"
@@ -31,7 +27,7 @@
 #include "LOICollectionA/modules/server/Plugins/web/detail/WebSupport.h"
 
 namespace LOICollection::server::Plugins::WebDetail {
-    namespace {
+    namespace WebAuthControllerDetail {
         class WebAuthController final : public oatpp::web::server::api::ApiController {
             typedef WebAuthController __ControllerType;
 
@@ -117,19 +113,19 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (runtime.limiter) {
                     int capacity = std::clamp(options.BindCodeMaxAttempts, 1, 100);
                     if (!runtime.limiter->allow("bind", ip, static_cast<double>(capacity), static_cast<double>(capacity) / 60.0))
-                        return this->context.fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+                        return this->context.failRateLimited();
                 }
 
                 auto parsed = parseJson<WebBindRequest>(this->context.mapper(), body);
                 if (!parsed.has_value())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+                    return this->context.failInvalid("Invalid request body");
 
                 auto dto = parsed.value();
                 if (!dto->code || options.BindCodeTtlSeconds <= 0)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Missing bind code");
+                    return this->context.failInvalid("Missing bind code");
 
                 if (!runtime.auth)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+                    return this->context.failInternal();
 
                 std::string code = toStd(dto->code);
                 long long now = SystemUtils::getEpochSeconds();
@@ -204,22 +200,18 @@ namespace LOICollection::server::Plugins::WebDetail {
 
                 const auto& session = auth.value().session;
                 const auto& config = runtime.config.ServerConfig.Plugins;
-                bool walletValid = WalletPlugin::getShared()->isValid();
-                bool marketValid = MarketPlugin::getShared()->isValid();
-                bool chatValid = ChatPlugin::getShared()->isValid();
-                bool noticeValid = NoticePlugin::getShared()->isValid();
 
                 auto player = WebPlayer::createShared();
                 player->uuid = session.uuid.c_str();
                 player->name = session.name.c_str();
 
                 auto modules = WebModules::createShared();
-                modules->wallet = walletValid;
-                modules->transfer = walletValid && config.Web.AllowTransfer;
-                modules->bank = walletValid && config.Web.AllowBank;
-                modules->market = marketValid && config.Web.AllowMarket;
-                modules->chat = chatValid && config.Web.AllowChat;
-                modules->notice = noticeValid;
+                modules->wallet = this->context.walletEnabled();
+                modules->transfer = this->context.transferEnabled();
+                modules->bank = this->context.bankEnabled();
+                modules->market = this->context.marketEnabled();
+                modules->chat = this->context.chatEnabled();
+                modules->notice = this->context.noticeEnabled();
 
                 auto webConfig = WebConfigData::createShared();
                 webConfig->transferMinAmount = config.Wallet.TransferMinAmount;
@@ -252,24 +244,20 @@ namespace LOICollection::server::Plugins::WebDetail {
 
                 const Config::C_Web& options = runtime.config.ServerConfig.Plugins.Web;
                 std::string host = headerOf(request, "Host");
-                std::string origin = headerOf(request, "Origin");
-                std::string expected = options.PublicUrl.empty()
-                    ? WebServer::originHost("http://" + host)
-                    : WebServer::originHost(options.PublicUrl);
-                if (origin.empty() || !WebServer::originMatchesHost(origin, expected))
+                if (!WebServer::originAllowed(headerOf(request, "Origin"), host, options.PublicUrl))
                     return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "forbidden", "Origin mismatch");
 
                 std::string ip = WebServer::clientIp(request, options);
                 if (runtime.limiter && !runtime.limiter->allow("ws", ip, 6.0, 0.1))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+                    return this->context.failRateLimited();
 
                 if (!runtime.hub)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+                    return this->context.failInternal();
 
                 const auto& session = auth.value().session;
                 if (runtime.hub->sessionConnectionCount(session.tokenHash) >= 2
                     || runtime.hub->connectionCount() >= static_cast<std::size_t>(std::max(1, options.MaxConnections)))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many connections");
+                    return this->context.failStatus(429, "rate_limited", "Too many connections");
 
                 std::string connectionId = runtime.hub->nextConnectionId();
                 auto params = std::make_shared<oatpp::network::ConnectionHandler::ParameterMap>();
@@ -309,6 +297,6 @@ namespace LOICollection::server::Plugins::WebDetail {
         WebRuntime runtime,
         std::shared_ptr<ObjectMapper> mapper
     ) {
-        return std::make_shared<WebAuthController>(std::move(runtime), std::move(mapper));
+        return std::make_shared<WebAuthControllerDetail::WebAuthController>(std::move(runtime), std::move(mapper));
     }
 }

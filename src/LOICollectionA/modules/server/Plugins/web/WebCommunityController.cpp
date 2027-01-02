@@ -18,7 +18,6 @@
 #include "LOICollectionA/include/server/Plugins/WebPlugin.h"
 #include "LOICollectionA/include/server/Plugins/ChatPlugin.h"
 #include "LOICollectionA/include/server/Plugins/NoticePlugin.h"
-#include "LOICollectionA/include/server/Plugins/market/MarketPlugin.h"
 
 #include "LOICollectionA/data/json/JsonStorage.h"
 
@@ -32,7 +31,7 @@
 #include "LOICollectionA/modules/server/Plugins/web/detail/WebSupport.h"
 
 namespace LOICollection::server::Plugins::WebDetail {
-    namespace {
+    namespace WebCommunityControllerDetail {
         class WebCommunityController final : public oatpp::web::server::api::ApiController {
             typedef WebCommunityController __ControllerType;
 
@@ -147,12 +146,11 @@ namespace LOICollection::server::Plugins::WebDetail {
                     return this->context.failAuth(auth.error());
 
                 const auto& runtime = this->context.runtime();
-                const auto& options = runtime.config.ServerConfig.Plugins.Web;
-                if (!ChatPlugin::getShared()->isValid() || !options.AllowChat)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Chat is disabled");
+                if (!this->context.chatEnabled())
+                    return this->context.failDisabled("Chat is disabled");
 
                 if (!runtime.hub)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+                    return this->context.failInternal();
 
                 std::string before = queryOf(request, "before");
                 int limit = std::clamp(SystemUtils::toInt(queryOf(request, "limit", "50"), 50), 1, 100);
@@ -195,28 +193,28 @@ namespace LOICollection::server::Plugins::WebDetail {
                     return this->context.failAuth(auth.error());
 
                 const auto& options = runtime.config.ServerConfig.Plugins.Web;
-                if (!ChatPlugin::getShared()->isValid() || !options.AllowChat)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Chat is disabled");
+                if (!this->context.chatEnabled())
+                    return this->context.failDisabled("Chat is disabled");
 
                 auto parsed = parseJson<WebChatRequest>(this->context.mapper(), body);
                 if (!parsed.has_value())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+                    return this->context.failInvalid("Invalid request body");
 
                 int maxLength = std::clamp(options.ChatMaxLength, 1, 1024);
                 std::string content = WebAuth::sanitizeText(toStd(parsed.value()->content), maxLength);
                 if (content.empty())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Message content is empty");
+                    return this->context.failInvalid("Message content is empty");
 
                 const auto& session = auth.value().session;
                 std::string ip = WebServer::clientIp(request, options);
                 if (runtime.limiter) {
                     if (!runtime.limiter->allow("chat_fast", session.tokenHash, 5.0, 1.0)
                         || !runtime.limiter->allow("chat_ip", ip, 30.0, 0.5))
-                        return this->context.fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+                        return this->context.failRateLimited();
                 }
 
                 if (!runtime.dispatch)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+                    return this->context.failInternal();
 
                 std::string uuid = session.uuid;
                 std::string name = session.name;
@@ -243,7 +241,7 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!outcome.ok)
                     return this->context.failDispatch(outcome);
 
-                auto payload = std::any_cast<ChatPayload>(outcome.payload);
+                auto payload = std::any_cast<ChatPayload>(std::move(outcome.payload));
                 auto message = WebChatMessageDto::createShared();
                 message->id = payload.id.c_str();
                 message->uuid = payload.uuid.c_str();
@@ -266,11 +264,10 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!auth.has_value())
                     return this->context.failAuth(auth.error());
 
-                auto notice = NoticePlugin::getShared();
-                if (!notice->isValid() || !notice->getDatabase())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Notice module is disabled");
+                if (!this->context.noticeEnabled())
+                    return this->context.failDisabled("Notice module is disabled");
 
-                auto storage = notice->getDatabase();
+                auto storage = NoticePlugin::getShared()->getDatabase();
                 nlohmann::ordered_json data = storage->get();
                 std::vector<std::pair<int, std::string>> order;
                 order.reserve(data.size());
@@ -322,9 +319,8 @@ namespace LOICollection::server::Plugins::WebDetail {
                     return this->context.failAuth(auth.error());
 
                 const auto& runtime = this->context.runtime();
-                const auto& options = runtime.config.ServerConfig.Plugins.Web;
-                if (!MarketPlugin::getShared()->isValid() || !options.AllowMarket)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Market is disabled");
+                if (!this->context.marketEnabled())
+                    return this->context.failDisabled("Market is disabled");
 
                 auto stores = runtime.plugin ? runtime.plugin->getStoreRankingSnapshot() : std::vector<WebStoreSnapshot>{};
                 auto list = oatpp::List<oatpp::Object<WebStoreInfo>>::createShared();
@@ -442,6 +438,6 @@ namespace LOICollection::server::Plugins::WebDetail {
         WebRuntime runtime,
         std::shared_ptr<ObjectMapper> mapper
     ) {
-        return std::make_shared<WebCommunityController>(std::move(runtime), std::move(mapper));
+        return std::make_shared<WebCommunityControllerDetail::WebCommunityController>(std::move(runtime), std::move(mapper));
     }
 }

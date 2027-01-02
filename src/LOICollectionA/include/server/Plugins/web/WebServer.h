@@ -119,6 +119,8 @@ namespace LOICollection::server::Plugins {
 
         LOICOLLECTION_A_NDAPI static bool originMatchesHost(const std::string& origin, const std::string& expectedHost);
 
+        LOICOLLECTION_A_NDAPI static bool originAllowed(const std::string& origin, const std::string& hostHeader, const std::string& publicUrl);
+
         LOICOLLECTION_A_NDAPI static std::string cspHost(const std::string& publicUrl, const std::string& hostHeader);
 
     private:

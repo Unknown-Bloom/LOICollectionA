@@ -22,9 +22,6 @@ namespace LOICollection::server::Plugins {
             bool valid = false;
         };
 
-        std::mutex gCpuMutex;
-        CpuSnapshot gLastCpu;
-
         bool readCpu(CpuSnapshot& out) {
 #ifdef _WIN32
             FILETIME idleTime{};
@@ -75,17 +72,19 @@ namespace LOICollection::server::Plugins {
             if (!readCpu(current))
                 return 0.0;
 
-            std::lock_guard lock(gCpuMutex);
-            if (!gLastCpu.valid) {
-                gLastCpu = current;
-                gLastCpu.valid = true;
+            static std::mutex mutex;
+            static CpuSnapshot last;
+            std::lock_guard lock(mutex);
+            if (!last.valid) {
+                last = current;
+                last.valid = true;
                 return 0.0;
             }
 
-            auto idleDelta = current.idle >= gLastCpu.idle ? current.idle - gLastCpu.idle : 0;
-            auto totalDelta = current.total >= gLastCpu.total ? current.total - gLastCpu.total : 0;
-            gLastCpu = current;
-            gLastCpu.valid = true;
+            auto idleDelta = current.idle >= last.idle ? current.idle - last.idle : 0;
+            auto totalDelta = current.total >= last.total ? current.total - last.total : 0;
+            last = current;
+            last.valid = true;
 
             if (totalDelta == 0)
                 return 0.0;

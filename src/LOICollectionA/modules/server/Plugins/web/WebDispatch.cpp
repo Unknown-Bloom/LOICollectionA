@@ -23,18 +23,14 @@ namespace LOICollection::server::Plugins {
         }
 
         void complete(WebDispatchOutcome value) {
-            bool notify = false;
             {
                 std::lock_guard lock(this->mMutex);
                 if (this->mCompleted)
                     return;
                 this->mCompleted = true;
                 this->mOutcome = std::move(value);
-                notify = true;
             }
-
-            if (notify)
-                this->lock.unlock();
+            this->lock.unlock();
         }
 
         bool done() const {
@@ -61,6 +57,15 @@ namespace LOICollection::server::Plugins {
             std::shared_ptr<WebDispatchSlot> slot;
         };
 
+        static WebDispatchOutcome timeoutOutcome() {
+            return WebDispatchOutcome{
+                .ok = false,
+                .status = 504,
+                .code = "request_timeout",
+                .message = "Game thread did not respond in time"
+            };
+        }
+
         int timeoutMs = 3000;
         mutable std::mutex mutex;
         std::condition_variable cv;
@@ -86,36 +91,23 @@ namespace LOICollection::server::Plugins {
                         continue;
                     }
 
-                    auto earliest = this->pending.front().deadline;
-                    for (const auto& entry : this->pending) {
-                        if (entry.deadline < earliest)
-                            earliest = entry.deadline;
-                    }
-
                     auto now = std::chrono::steady_clock::now();
-                    if (now < earliest) {
-                        this->cv.wait_until(lock, earliest);
+                    if (now < this->pending.front().deadline) {
+                        this->cv.wait_until(lock, this->pending.front().deadline);
                         continue;
                     }
 
-                    for (auto it = this->pending.begin(); it != this->pending.end();) {
-                        if (it->deadline <= now) {
-                            expired.push_back(std::move(it->slot));
-                            it = this->pending.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
+                    auto expiredEnd = std::find_if(this->pending.begin(), this->pending.end(), [now](const Pending& entry) -> bool {
+                        return entry.deadline > now;
+                    });
+                    expired.reserve(static_cast<std::size_t>(expiredEnd - this->pending.begin()));
+                    for (auto it = this->pending.begin(); it != expiredEnd; ++it)
+                        expired.push_back(std::move(it->slot));
+                    this->pending.erase(this->pending.begin(), expiredEnd);
                 }
 
-                for (auto& slot : expired) {
-                    WebDispatchOutcome timeout;
-                    timeout.ok = false;
-                    timeout.status = 504;
-                    timeout.code = "request_timeout";
-                    timeout.message = "Game thread did not respond in time";
-                    slot->complete(std::move(timeout));
-                }
+                for (auto& slot : expired)
+                    slot->complete(Impl::timeoutOutcome());
             }
         }
     };
@@ -132,12 +124,12 @@ namespace LOICollection::server::Plugins {
         {
             std::lock_guard lock(this->mImpl->mutex);
             if (this->mImpl->stopped) {
-                WebDispatchOutcome outcome;
-                outcome.ok = false;
-                outcome.status = 503;
-                outcome.code = "internal_error";
-                outcome.message = "Web dispatch is stopped";
-                slot->complete(std::move(outcome));
+                slot->complete(WebDispatchOutcome{
+                    .ok = false,
+                    .status = 503,
+                    .code = "internal_error",
+                    .message = "Web dispatch is stopped"
+                });
                 return slot;
             }
 
@@ -151,10 +143,7 @@ namespace LOICollection::server::Plugins {
             try {
                 outcome = task();
             } catch (...) {
-                outcome.ok = false;
-                outcome.status = 500;
-                outcome.code = "internal_error";
-                outcome.message = "Internal error";
+                outcome = WebDispatchOutcome{ .ok = false, .status = 500, .code = "internal_error", .message = "Internal error" };
             }
             slot->complete(std::move(outcome));
         });
@@ -197,14 +186,8 @@ namespace LOICollection::server::Plugins {
             this->mImpl->pending.clear();
         }
 
-        for (auto& slot : remaining) {
-            WebDispatchOutcome outcome;
-            outcome.ok = false;
-            outcome.status = 504;
-            outcome.code = "request_timeout";
-            outcome.message = "Game thread did not respond in time";
-            slot->complete(std::move(outcome));
-        }
+        for (auto& slot : remaining)
+            slot->complete(Impl::timeoutOutcome());
     }
 
     std::size_t WebDispatch::pending() const {

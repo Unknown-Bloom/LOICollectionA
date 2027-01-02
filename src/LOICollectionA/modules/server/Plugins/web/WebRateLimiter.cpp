@@ -4,6 +4,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "LOICollectionA/include/server/Plugins/web/WebServer.h"
 
@@ -17,7 +18,14 @@ namespace LOICollection::server::Plugins {
     }
 
     bool WebRateLimiter::allowAt(const std::string& scope, const std::string& key, double capacity, double refillPerSecond, double cost, Clock::time_point now) {
-        std::string fullKey = scope + ":" + key;
+        if (capacity <= 0.0 || refillPerSecond < 0.0 || cost < 0.0)
+            return false;
+
+        std::string fullKey;
+        fullKey.reserve(scope.size() + key.size() + 1);
+        fullKey.append(scope).push_back(':');
+        fullKey.append(key);
+
         std::lock_guard lock(this->mMutex);
 
         auto it = this->mEntries.find(fullKey);
@@ -34,8 +42,8 @@ namespace LOICollection::server::Plugins {
             bucket.tokens = capacity;
             bucket.last = now;
 
-            this->mOrder.push_front(fullKey);
-            auto inserted = this->mEntries.emplace(fullKey, Entry{ bucket, this->mOrder.begin() });
+            this->mOrder.push_front(std::move(fullKey));
+            auto inserted = this->mEntries.emplace(this->mOrder.front(), Entry{ bucket, this->mOrder.begin() });
             it = inserted.first;
         } else {
             this->mOrder.splice(this->mOrder.begin(), this->mOrder, it->second.position);

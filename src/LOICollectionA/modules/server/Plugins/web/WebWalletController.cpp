@@ -32,7 +32,7 @@
 #include "LOICollectionA/modules/server/Plugins/web/detail/WebSupport.h"
 
 namespace LOICollection::server::Plugins::WebDetail {
-    namespace {
+    namespace WebWalletControllerDetail {
         class WebWalletController final : public oatpp::web::server::api::ApiController {
             typedef WebWalletController __ControllerType;
 
@@ -201,7 +201,7 @@ namespace LOICollection::server::Plugins::WebDetail {
                     return this->context.failAuth(auth.error());
 
                 if (!runtime.dispatch)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+                    return this->context.failInternal();
 
                 std::string uuid = auth.value().session.uuid;
                 slot = runtime.dispatch->submit([runtime, uuid]() -> WebDispatchOutcome {
@@ -246,7 +246,7 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!outcome.ok)
                     return this->context.failDispatch(outcome);
 
-                auto payload = std::any_cast<OverviewPayload>(outcome.payload);
+                auto payload = std::any_cast<OverviewPayload>(std::move(outcome.payload));
 
                 auto bank = WebBankData::createShared();
                 bank->principal = payload.principal;
@@ -289,8 +289,8 @@ namespace LOICollection::server::Plugins::WebDetail {
                     return this->context.failAuth(auth.error());
 
                 auto wallet = WalletPlugin::getShared();
-                if (!wallet->isValid())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Wallet module is disabled");
+                if (!this->context.walletEnabled())
+                    return this->context.failDisabled("Wallet module is disabled");
 
                 std::string before = queryOf(request, "before");
                 int limit = SystemUtils::toInt(queryOf(request, "limit", "20"), 20);
@@ -320,8 +320,8 @@ namespace LOICollection::server::Plugins::WebDetail {
                     return this->context.failAuth(auth.error());
 
                 auto wallet = WalletPlugin::getShared();
-                if (!wallet->isValid())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Wallet module is disabled");
+                if (!this->context.walletEnabled())
+                    return this->context.failDisabled("Wallet module is disabled");
 
                 auto bank = wallet->getBank(auth.value().session.uuid);
                 if (!bank.has_value())
@@ -347,40 +347,38 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!auth.has_value())
                     return this->context.failAuth(auth.error());
 
-                const auto& options = runtime.config.ServerConfig.Plugins.Web;
-                auto wallet = WalletPlugin::getShared();
-                if (!wallet->isValid() || !options.AllowTransfer)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Transfer is disabled");
+                if (!this->context.transferEnabled())
+                    return this->context.failDisabled("Transfer is disabled");
 
                 auto parsed = parseJson<WebTransferRequest>(this->context.mapper(), body);
                 if (!parsed.has_value())
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+                    return this->context.failInvalid("Invalid request body");
 
                 auto dto = parsed.value();
                 std::string target = toStd(dto->target);
                 if (!WebAuth::isValidPlayerName(target))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid target player name");
+                    return this->context.failInvalid("Invalid target player name");
 
                 long long amount = dto->amount ? static_cast<long long>(*dto->amount) : 0;
                 if (!WebAuth::isValidAmount(amount))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid amount");
+                    return this->context.failInvalid("Invalid amount");
 
                 bool confirmed = dto->confirmed ? static_cast<bool>(*dto->confirmed) : false;
                 std::string note = WebAuth::sanitizeText(toStd(dto->note), 64);
 
                 std::string clientKey = headerOf(request, "Idempotency-Key");
                 if (!WebAuth::isValidIdempotencyKey(clientKey))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid Idempotency-Key");
+                    return this->context.failInvalid("Invalid Idempotency-Key");
 
                 const auto& session = auth.value().session;
                 if (runtime.limiter) {
                     if (!runtime.limiter->allow("transfer_fast", session.tokenHash, 1.0, 0.5)
                         || !runtime.limiter->allow("transfer_min", session.tokenHash, 20.0, 20.0 / 60.0))
-                        return this->context.fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+                        return this->context.failRateLimited();
                 }
 
                 if (!runtime.store || !runtime.dispatch)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+                    return this->context.failInternal();
 
                 long long now = SystemUtils::getEpochSeconds();
                 std::string key = session.uuid + ":transfer:" + clientKey;
@@ -439,8 +437,7 @@ namespace LOICollection::server::Plugins::WebDetail {
             }
 
             std::shared_ptr<OutgoingResponse> finishTransfer(const std::shared_ptr<WebDispatchSlot>& slot) const {
-                auto outcome = WebDispatch::take(slot);
-                return this->context.failDispatch(outcome);
+                return this->context.failDispatch(WebDispatch::take(slot));
             }
 
             std::shared_ptr<OutgoingResponse> startBankAction(
@@ -454,28 +451,26 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!auth.has_value())
                     return this->context.failAuth(auth.error());
 
-                const auto& options = runtime.config.ServerConfig.Plugins.Web;
-                auto wallet = WalletPlugin::getShared();
-                if (!wallet->isValid() || !options.AllowBank)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Bank is disabled");
+                if (!this->context.bankEnabled())
+                    return this->context.failDisabled("Bank is disabled");
 
                 const auto& session = auth.value().session;
                 if (runtime.limiter && !runtime.limiter->allow("bank", session.tokenHash, 10.0, 10.0 / 60.0))
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+                    return this->context.failRateLimited();
 
                 long long amount = 0;
                 if (deposit) {
                     auto parsed = parseJson<WebBankDepositRequest>(this->context.mapper(), body);
                     if (!parsed.has_value())
-                        return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+                        return this->context.failInvalid("Invalid request body");
 
                     amount = parsed.value()->amount ? static_cast<long long>(*parsed.value()->amount) : 0;
                     if (!WebAuth::isValidAmount(amount))
-                        return this->context.fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid amount");
+                        return this->context.failInvalid("Invalid amount");
                 }
 
                 if (!runtime.dispatch)
-                    return this->context.fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+                    return this->context.failInternal();
 
                 std::string uuid = session.uuid;
                 slot = runtime.dispatch->submit([runtime, uuid, amount, deposit]() -> WebDispatchOutcome {
@@ -527,7 +522,7 @@ namespace LOICollection::server::Plugins::WebDetail {
                 if (!outcome.ok)
                     return this->context.failDispatch(outcome);
 
-                auto payload = std::any_cast<BankPayload>(outcome.payload);
+                auto payload = std::any_cast<BankPayload>(std::move(outcome.payload));
                 auto data = WebBankActionData::createShared();
                 data->balance = payload.balance;
 
@@ -592,6 +587,6 @@ namespace LOICollection::server::Plugins::WebDetail {
         WebRuntime runtime,
         std::shared_ptr<ObjectMapper> mapper
     ) {
-        return std::make_shared<WebWalletController>(std::move(runtime), std::move(mapper));
+        return std::make_shared<WebWalletControllerDetail::WebWalletController>(std::move(runtime), std::move(mapper));
     }
 }

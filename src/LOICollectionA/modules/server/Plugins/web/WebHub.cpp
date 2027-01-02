@@ -20,6 +20,8 @@
 
 #include "LOICollectionA/include/server/Plugins/web/WebHub.h"
 
+#include "LOICollectionA/modules/server/Plugins/web/detail/WebText.h"
+
 namespace LOICollection::server::Plugins {
     namespace WebHubDetail {
         constexpr std::size_t kMaxOutboundQueue = 64;
@@ -30,10 +32,17 @@ namespace LOICollection::server::Plugins {
             return "{\"event\":" + nlohmann::json(event).dump() + ",\"data\":" + dataJson + "}";
         }
 
-        std::string toStd(const oatpp::String& value) {
-            if (!value)
-                return {};
-            return std::string(value->data(), value->size());
+        void invalidateSocket(const std::shared_ptr<oatpp::websocket::AsyncWebSocket>& socket) {
+            if (!socket)
+                return;
+            auto connection = socket->getConnection();
+            if (connection.invalidator)
+                connection.invalidator->invalidate(connection.object);
+        }
+
+        void invalidateSockets(const std::vector<std::shared_ptr<oatpp::websocket::AsyncWebSocket>>& sockets) {
+            for (const auto& socket : sockets)
+                invalidateSocket(socket);
         }
     }
 
@@ -135,7 +144,7 @@ namespace LOICollection::server::Plugins {
                 auto it = params->find(oatpp::String(key));
                 if (it == params->end())
                     return {};
-                return WebHubDetail::toStd(it->second);
+                return WebDetail::toStd(it->second);
             };
 
             std::string connectionId = read("id");
@@ -167,6 +176,16 @@ namespace LOICollection::server::Plugins {
             std::deque<std::shared_ptr<const std::string>> outbound;
             bool closed = false;
             std::chrono::steady_clock::time_point lastActivity;
+
+            bool enqueue(const std::shared_ptr<const std::string>& payload) {
+                if (this->outbound.size() >= WebHubDetail::kMaxOutboundQueue) {
+                    this->closed = true;
+                    this->outbound.clear();
+                    return false;
+                }
+                this->outbound.push_back(payload);
+                return true;
+            }
         };
 
         std::size_t historySize = 200;
@@ -190,23 +209,16 @@ namespace LOICollection::server::Plugins {
                         ++it;
                         continue;
                     }
-                    if (connection->outbound.size() >= WebHubDetail::kMaxOutboundQueue) {
-                        connection->closed = true;
-                        connection->outbound.clear();
+                    if (!connection->enqueue(payload)) {
                         dropped.push_back(connection->socket);
                         it = this->connections.erase(it);
                         continue;
                     }
-                    connection->outbound.push_back(payload);
                     ++it;
                 }
             }
 
-            for (auto& socket : dropped) {
-                auto connection = socket->getConnection();
-                if (connection.invalidator)
-                    connection.invalidator->invalidate(connection.object);
-            }
+            WebHubDetail::invalidateSockets(dropped);
         }
     };
 
@@ -300,11 +312,7 @@ namespace LOICollection::server::Plugins {
             }
         }
 
-        for (auto& socket : sockets) {
-            auto connection = socket->getConnection();
-            if (connection.invalidator)
-                connection.invalidator->invalidate(connection.object);
-        }
+        WebHubDetail::invalidateSockets(sockets);
     }
 
     void WebHub::closeAll() {
@@ -318,11 +326,7 @@ namespace LOICollection::server::Plugins {
             this->mImpl->connections.clear();
         }
 
-        for (auto& socket : sockets) {
-            auto connection = socket->getConnection();
-            if (connection.invalidator)
-                connection.invalidator->invalidate(connection.object);
-        }
+        WebHubDetail::invalidateSockets(sockets);
     }
 
     std::size_t WebHub::connectionCount() const {
@@ -349,22 +353,15 @@ namespace LOICollection::server::Plugins {
                 return;
 
             auto& connection = it->second;
-            if (connection->outbound.size() >= WebHubDetail::kMaxOutboundQueue) {
-                connection->closed = true;
-                connection->outbound.clear();
+            if (!connection->enqueue(payload)) {
                 socket = connection->socket;
                 this->mImpl->connections.erase(it);
             } else {
                 connection->lastActivity = std::chrono::steady_clock::now();
-                connection->outbound.push_back(payload);
             }
         }
 
-        if (socket) {
-            auto connection = socket->getConnection();
-            if (connection.invalidator)
-                connection.invalidator->invalidate(connection.object);
-        }
+        WebHubDetail::invalidateSocket(socket);
     }
 
     void WebHub::touchConnection(const std::string& connectionId) {
@@ -402,16 +399,12 @@ namespace LOICollection::server::Plugins {
             }
         }
 
-        if (expiredSocket) {
-            auto connection = expiredSocket->getConnection();
-            if (connection.invalidator)
-                connection.invalidator->invalidate(connection.object);
-        }
+        WebHubDetail::invalidateSocket(expiredSocket);
         return state;
     }
 
     void WebHub::sendToConnectionPong(const std::string& connectionId) {
-        auto payload = std::make_shared<const std::string>(WebHubDetail::eventEnvelope("pong", "{}"));
+        static const auto payload = std::make_shared<const std::string>(WebHubDetail::eventEnvelope("pong", "{}"));
         this->enqueue(connectionId, payload);
     }
 

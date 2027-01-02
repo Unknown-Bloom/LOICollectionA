@@ -23,12 +23,6 @@
 #include "LOICollectionA/modules/server/Plugins/web/detail/WebSupport.h"
 
 namespace LOICollection::server::Plugins::WebDetail {
-    std::string toStd(const oatpp::String& value) {
-        if (!value)
-            return {};
-        return std::string(value->data(), value->size());
-    }
-
     std::string headerOf(const std::shared_ptr<IncomingRequest>& request, const char* name) {
         if (!request)
             return {};
@@ -53,27 +47,15 @@ namespace LOICollection::server::Plugins::WebDetail {
     }
 
     WebDispatchOutcome dispatchError(int status, std::string code, std::string message) {
-        WebDispatchOutcome outcome;
-        outcome.ok = false;
-        outcome.status = status;
-        outcome.code = std::move(code);
-        outcome.message = std::move(message);
-        return outcome;
+        return WebDispatchOutcome{ .ok = false, .status = status, .code = std::move(code), .message = std::move(message) };
     }
 
     WebDispatchOutcome dispatchBody(std::string body) {
-        WebDispatchOutcome outcome;
-        outcome.ok = true;
-        outcome.status = 200;
-        outcome.body = std::move(body);
-        return outcome;
+        return WebDispatchOutcome{ .ok = true, .status = 200, .body = std::move(body) };
     }
 
     WebDispatchOutcome dispatchOk() {
-        WebDispatchOutcome outcome;
-        outcome.ok = true;
-        outcome.status = 200;
-        return outcome;
+        return WebDispatchOutcome{ .ok = true, .status = 200 };
     }
 
     void discardIdempotency(observer<WebStore> store, const std::string& key) {
@@ -87,8 +69,8 @@ namespace LOICollection::server::Plugins::WebDetail {
     }
 
     std::string randomDeliveryId() {
-        static bool initialized = sodium_init() >= 0;
-        static_cast<void>(initialized);
+        static const bool ready = sodium_init() >= 0;
+        static_cast<void>(ready);
 
         unsigned char bytes[8];
         randombytes_buf(bytes, sizeof(bytes));

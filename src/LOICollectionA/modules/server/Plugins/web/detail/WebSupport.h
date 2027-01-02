@@ -25,6 +25,8 @@
 #include "LOICollectionA/include/server/Plugins/web/WebStatus.h"
 #include "LOICollectionA/include/server/Plugins/web/WebStore.h"
 
+#include "LOICollectionA/modules/server/Plugins/web/detail/WebText.h"
+
 class Player;
 
 namespace LOICollection::server::Plugins {
@@ -35,8 +37,6 @@ namespace LOICollection::server::Plugins::WebDetail {
     using IncomingRequest = oatpp::web::protocol::http::incoming::Request;
     using OutgoingResponse = oatpp::web::protocol::http::outgoing::Response;
     using ObjectMapper = oatpp::data::mapping::ObjectMapper;
-
-    std::string toStd(const oatpp::String& value);
 
     std::string headerOf(const std::shared_ptr<IncomingRequest>& request, const char* name);
 
@@ -68,11 +68,7 @@ namespace LOICollection::server::Plugins::WebDetail {
 
     template <typename T>
     WebDispatchOutcome dispatchPayload(T payload) {
-        WebDispatchOutcome outcome;
-        outcome.ok = true;
-        outcome.status = 200;
-        outcome.payload = std::move(payload);
-        return outcome;
+        return WebDispatchOutcome{ .ok = true, .status = 200, .payload = std::move(payload) };
     }
 
     void discardIdempotency(observer<WebStore> store, const std::string& key);
@@ -183,9 +179,21 @@ namespace LOICollection::server::Plugins::WebDetail {
 
         std::shared_ptr<OutgoingResponse> failStatus(int status, const std::string& code, const std::string& message) const;
 
+        std::shared_ptr<OutgoingResponse> failInvalid(const std::string& message = "Invalid argument") const;
+
+        std::shared_ptr<OutgoingResponse> failNotFound(const std::string& message = "Not found") const;
+
+        std::shared_ptr<OutgoingResponse> failDisabled(const std::string& message) const;
+
+        std::shared_ptr<OutgoingResponse> failRateLimited() const;
+
+        std::shared_ptr<OutgoingResponse> failInternal() const;
+
         std::shared_ptr<OutgoingResponse> failAuth(const ll::Error& error) const;
 
         std::shared_ptr<OutgoingResponse> failWallet(const ll::Error& error) const;
+
+        std::shared_ptr<OutgoingResponse> failMarket(const ll::Error& error) const;
 
         std::shared_ptr<OutgoingResponse> failDispatch(const WebDispatchOutcome& outcome) const;
 
@@ -199,7 +207,17 @@ namespace LOICollection::server::Plugins::WebDetail {
             const std::string& value
         ) const;
 
-        std::string serialize(const oatpp::Void& dto) const;
+        bool walletEnabled() const;
+
+        bool transferEnabled() const;
+
+        bool bankEnabled() const;
+
+        bool marketEnabled() const;
+
+        bool chatEnabled() const;
+
+        bool noticeEnabled() const;
 
         ll::Expected<AuthContext> authenticate(const std::shared_ptr<IncomingRequest>& request) const;
 
