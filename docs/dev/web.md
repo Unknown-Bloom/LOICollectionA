@@ -5,8 +5,16 @@
 ## 架构
 
 ```
-浏览器 ──HTTP/WS──► WebServer（oatpp 1.3.0 + oatpp-websocket 1.3.0）
-                      ├─ WebController  DTO 端点、校验、鉴权、幂等
+浏览器 ──HTTP/WS──► WebServer（oatpp 1.4.0 + oatpp-websocket 1.4.0）
+                      ├─ WebController  控制器工厂，按领域注册多个 ApiController
+                      │    ├─ WebAuthController           绑定、会话、WebSocket 握手
+                      │    ├─ WebWalletController         总览、流水、转账、银行
+                      │    ├─ WebMarketListingController  挂单、背包、行情、报告
+                      │    ├─ WebMarketStoreController    商店、商品、评价
+                      │    ├─ WebMarketTradeController    求购、拍卖
+                      │    ├─ WebCommunityController      聊天、公告、榜单
+                      │    └─ WebStaticController         静态资源
+                      ├─ WebSupport     请求解析、统一响应/错误映射、幂等与派发辅助
                       ├─ WebStore       web.db（绑定码、会话、幂等、待领取）
                       ├─ WebAuth        绑定码、会话、Cookie、摘要
                       ├─ WebHub         WebSocket 订阅表、每连接发送队列、聊天环形缓冲
@@ -17,7 +25,8 @@
 - 读路径（挂单、商店榜、流水、聊天历史、排行榜快照）在 executor 线程完成，不进入游戏线程。
 - 写路径（转账、银行存取、市场购买、聊天发送）通过 `WebDispatch` 投递到游戏线程，协程以 `oatpp::async::Lock::waitAsync()` 挂起而不占用线程；超时返回 `504 request_timeout`，游戏线程稍后完成时仍会写回幂等终态。
 - 浏览器静态资源从插件目录 `web/` 在启动时读入内存，带 ETag 直出；未启用模块时不监听端口、不创建 `web.db`、不注册命令与事件监听。
-- 模块头文件统一位于 `include/server/Plugins/web/`；oatpp 头文件仅出现在 `modules/server/Plugins/web/**.cpp` 与内部 `WebDto.h`，公共模块头（`WebPlugin.h`、`WebSchema.h`）与 `Global.h` 不包含 oatpp。
+- 控制器与支持层均使用 pimpl（`struct Impl` + `std::unique_ptr<Impl>`）隐藏实现细节；DTO 按领域拆分为 `include/server/Plugins/web/dto/WebDto*.h`，由 `WebDto.h` 汇总。oatpp 头文件仅出现在 `modules/server/Plugins/web/**.cpp`、内部 `detail/` 头与 `dto/` 头，公共模块头（`WebPlugin.h`、`WebSchema.h`）与 `Global.h` 不包含 oatpp。
+- oatpp 1.4.0 与 oatpp-websocket 1.4.0 通过项目内本地包仓库 `third_party/xmake-repo` 固定源码提交与 SHA-256。
 
 ## 配置
 

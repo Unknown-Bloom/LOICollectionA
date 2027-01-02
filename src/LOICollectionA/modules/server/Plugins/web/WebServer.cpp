@@ -4,27 +4,22 @@
 #include <charconv>
 #include <chrono>
 #include <cstddef>
+#include <exception>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <memory>
-#include <mutex>
-#include <sstream>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <ll/api/io/Logger.h>
 
-#include <oatpp/core/data/stream/BufferStream.hpp>
-#include <oatpp/core/data/share/MemoryLabel.hpp>
-#include <oatpp/core/macro/codegen.hpp>
+#include <oatpp/data/mapping/ObjectMapper.hpp>
+#include <oatpp/json/ObjectMapper.hpp>
 #include <oatpp/network/Address.hpp>
 #include <oatpp/network/Server.hpp>
 #include <oatpp/network/tcp/server/ConnectionProvider.hpp>
-#include <oatpp/parser/json/mapping/ObjectMapper.hpp>
+#include <oatpp/web/protocol/http/Http.hpp>
 #include <oatpp/web/protocol/http/incoming/Request.hpp>
 #include <oatpp/web/protocol/http/outgoing/ResponseFactory.hpp>
 #include <oatpp/web/server/AsyncHttpConnectionHandler.hpp>
@@ -34,8 +29,6 @@
 #include <oatpp/web/server/interceptor/RequestInterceptor.hpp>
 #include <oatpp/web/server/interceptor/ResponseInterceptor.hpp>
 #include <oatpp-websocket/AsyncConnectionHandler.hpp>
-
-#include "LOICollectionA/utils/core/Sha256.h"
 
 #include "LOICollectionA/include/server/Plugins/WebPlugin.h"
 
@@ -82,26 +75,8 @@ namespace LOICollection::server::Plugins {
             return ec == std::errc() && ptr == value.data() + value.size() && length >= 0;
         }
 
-        std::string contentTypeOf(const std::string& extension) {
-            if (extension == ".html") return "text/html; charset=utf-8";
-            if (extension == ".css") return "text/css; charset=utf-8";
-            if (extension == ".js") return "text/javascript; charset=utf-8";
-            if (extension == ".json") return "application/json; charset=utf-8";
-            if (extension == ".svg") return "image/svg+xml";
-            if (extension == ".png") return "image/png";
-            if (extension == ".ico") return "image/x-icon";
-            if (extension == ".webmanifest") return "application/manifest+json";
-            return {};
-        }
-
-        bool allowedExtension(const std::string& extension) {
-            return extension == ".html" || extension == ".css" || extension == ".js"
-                || extension == ".json" || extension == ".svg" || extension == ".png"
-                || extension == ".ico" || extension == ".webmanifest";
-        }
-
         std::shared_ptr<oatpp::web::protocol::http::outgoing::Response> makeErrorResponse(
-            const std::shared_ptr<oatpp::parser::json::mapping::ObjectMapper>& mapper,
+            const std::shared_ptr<oatpp::data::mapping::ObjectMapper>& mapper,
             const oatpp::web::protocol::http::Status& status,
             const std::string& code,
             const std::string& message
@@ -128,122 +103,22 @@ namespace LOICollection::server::Plugins {
                 default: return "internal_error";
             }
         }
-    }
 
-    WebRateLimiter::WebRateLimiter(std::size_t maxEntries) : mMaxEntries(maxEntries > 0 ? maxEntries : 1024) {}
-
-    WebRateLimiter::~WebRateLimiter() = default;
-
-    bool WebRateLimiter::allow(const std::string& scope, const std::string& key, double capacity, double refillPerSecond, double cost) {
-        return this->allowAt(scope, key, capacity, refillPerSecond, cost, Clock::now());
-    }
-
-    bool WebRateLimiter::allowAt(const std::string& scope, const std::string& key, double capacity, double refillPerSecond, double cost, Clock::time_point now) {
-        std::string fullKey = scope + ":" + key;
-        std::lock_guard lock(this->mMutex);
-
-        auto it = this->mEntries.find(fullKey);
-        if (it == this->mEntries.end()) {
-            if (this->mEntries.size() >= this->mMaxEntries) {
-                if (!this->mOrder.empty()) {
-                    std::string oldest = std::move(this->mOrder.back());
-                    this->mOrder.pop_back();
-                    this->mEntries.erase(oldest);
-                }
+        void unwrapHttpError(const std::exception& exception, oatpp::web::protocol::http::Status& status, std::string& message) {
+            if (auto* httpError = dynamic_cast<const oatpp::web::protocol::http::HttpError*>(&exception)) {
+                status = httpError->getInfo().status;
+                message = httpError->what();
+                return;
             }
 
-            Bucket bucket;
-            bucket.tokens = capacity;
-            bucket.last = now;
-
-            this->mOrder.push_front(fullKey);
-            auto inserted = this->mEntries.emplace(fullKey, Entry{ bucket, this->mOrder.begin() });
-            it = inserted.first;
-        } else {
-            this->mOrder.splice(this->mOrder.begin(), this->mOrder, it->second.position);
-            it->second.position = this->mOrder.begin();
+            try {
+                std::rethrow_if_nested(exception);
+            } catch (const std::exception& nested) {
+                unwrapHttpError(nested, status, message);
+            } catch (...) {
+            }
         }
 
-        auto& bucket = it->second.bucket;
-        double elapsed = std::chrono::duration<double>(now - bucket.last).count();
-        if (elapsed > 0.0) {
-            bucket.tokens = std::min(capacity, bucket.tokens + elapsed * refillPerSecond);
-            bucket.last = now;
-        }
-
-        if (bucket.tokens + 1e-9 < cost)
-            return false;
-
-        bucket.tokens -= cost;
-        return true;
-    }
-
-    void WebRateLimiter::clear() {
-        std::lock_guard lock(this->mMutex);
-        this->mEntries.clear();
-        this->mOrder.clear();
-    }
-
-    std::size_t WebRateLimiter::size() const {
-        std::lock_guard lock(this->mMutex);
-        return this->mEntries.size();
-    }
-
-    void WebAssetStore::load(const std::filesystem::path& root) {
-        this->mAssets.clear();
-        std::error_code ec;
-        if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec))
-            return;
-
-        std::filesystem::recursive_directory_iterator it(root, std::filesystem::directory_options::skip_permission_denied, ec);
-        std::filesystem::recursive_directory_iterator end;
-        for (; it != end; it.increment(ec)) {
-            if (ec)
-                break;
-
-            const auto& entry = *it;
-            std::error_code entryEc;
-            if (entry.is_symlink(entryEc) || !entry.is_regular_file(entryEc))
-                continue;
-
-            std::string extension = entry.path().extension().string();
-            std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) -> char {
-                return static_cast<char>(std::tolower(c));
-            });
-            if (!WebServerDetail::allowedExtension(extension))
-                continue;
-
-            auto relative = std::filesystem::relative(entry.path(), root, entryEc);
-            if (entryEc)
-                continue;
-
-            std::string url = "/" + relative.generic_string();
-            std::ifstream stream(entry.path(), std::ios::binary);
-            if (!stream)
-                continue;
-
-            std::string body((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
-            if (body.size() > 512 * 1024)
-                continue;
-
-            WebAsset asset;
-            asset.contentType = WebServerDetail::contentTypeOf(extension);
-            asset.etag = "\"" + LOICollection::utils::Sha256::toHex(LOICollection::utils::Sha256::compute(body)) + "\"";
-            asset.body = std::move(body);
-            this->mAssets.emplace(std::move(url), std::move(asset));
-        }
-    }
-
-    observer<const WebAsset> WebAssetStore::find(const std::string& path) const {
-        auto it = this->mAssets.find(path);
-        return it == this->mAssets.end() ? nullptr : &it->second;
-    }
-
-    std::size_t WebAssetStore::size() const {
-        return this->mAssets.size();
-    }
-
-    namespace WebServerDetail {
         class WebHttpConnectionHandler final : public oatpp::web::server::AsyncHttpConnectionHandler {
         public:
             WebHttpConnectionHandler(
@@ -281,7 +156,7 @@ namespace LOICollection::server::Plugins {
 
         class WebRequestInterceptor final : public oatpp::web::server::interceptor::RequestInterceptor {
         public:
-            WebRequestInterceptor(WebRuntime runtime, std::shared_ptr<oatpp::parser::json::mapping::ObjectMapper> mapper)
+            WebRequestInterceptor(WebRuntime runtime, std::shared_ptr<oatpp::data::mapping::ObjectMapper> mapper)
                 : mRuntime(std::move(runtime)), mMapper(std::move(mapper)) {}
 
             std::shared_ptr<OutgoingResponse> intercept(const std::shared_ptr<IncomingRequest>& request) override {
@@ -333,7 +208,7 @@ namespace LOICollection::server::Plugins {
 
         private:
             WebRuntime mRuntime;
-            std::shared_ptr<oatpp::parser::json::mapping::ObjectMapper> mMapper;
+            std::shared_ptr<oatpp::data::mapping::ObjectMapper> mMapper;
         };
 
         class WebResponseInterceptor final : public oatpp::web::server::interceptor::ResponseInterceptor {
@@ -367,23 +242,29 @@ namespace LOICollection::server::Plugins {
 
         class WebErrorHandler final : public oatpp::web::server::handler::ErrorHandler {
         public:
-            explicit WebErrorHandler(std::shared_ptr<oatpp::parser::json::mapping::ObjectMapper> mapper)
+            explicit WebErrorHandler(std::shared_ptr<oatpp::data::mapping::ObjectMapper> mapper)
                 : mMapper(std::move(mapper)) {}
 
-            std::shared_ptr<oatpp::web::protocol::http::outgoing::Response> handleError(
-                const oatpp::web::protocol::http::Status& status,
-                const oatpp::String& message,
-                const Headers&
-            ) override {
+            std::shared_ptr<oatpp::web::protocol::http::outgoing::Response> handleError(const std::exception_ptr& error) override {
+                oatpp::web::protocol::http::Status status = oatpp::web::protocol::http::Status::CODE_500;
+                std::string message;
+                try {
+                    if (error)
+                        std::rethrow_exception(error);
+                } catch (const std::exception& exception) {
+                    WebServerDetail::unwrapHttpError(exception, status, message);
+                } catch (...) {
+                }
+
                 std::string code = WebServerDetail::statusToCode(status);
-                std::string text = code == "internal_error" ? "Internal error" : WebServerDetail::toStd(message);
+                std::string text = code == "internal_error" ? "Internal error" : message;
                 if (text.empty())
-                    text = code;
+                    text = status.description ? status.description : code;
                 return WebServerDetail::makeErrorResponse(this->mMapper, status, code, text);
             }
 
         private:
-            std::shared_ptr<oatpp::parser::json::mapping::ObjectMapper> mMapper;
+            std::shared_ptr<oatpp::data::mapping::ObjectMapper> mMapper;
         };
     }
 
@@ -391,9 +272,9 @@ namespace LOICollection::server::Plugins {
         WebRuntime runtime;
         WebAssetStore assets;
         std::shared_ptr<oatpp::async::Executor> executor;
-        std::shared_ptr<oatpp::parser::json::mapping::ObjectMapper> mapper;
+        std::shared_ptr<oatpp::data::mapping::ObjectMapper> mapper;
         std::shared_ptr<oatpp::web::server::HttpRouter> router;
-        std::shared_ptr<oatpp::web::server::api::ApiController> controller;
+        std::vector<std::shared_ptr<oatpp::web::server::api::ApiController>> controllers;
         std::shared_ptr<WebServerDetail::WebHttpConnectionHandler> httpHandler;
         std::shared_ptr<oatpp::websocket::AsyncConnectionHandler> wsHandler;
         std::shared_ptr<oatpp::network::tcp::server::ConnectionProvider> provider;
@@ -427,11 +308,11 @@ namespace LOICollection::server::Plugins {
             this->mImpl->assets.load(this->mImpl->runtime.webRoot);
             this->mImpl->runtime.assets = &this->mImpl->assets;
 
-            auto serializerConfig = oatpp::parser::json::mapping::Serializer::Config::createShared();
-            serializerConfig->includeNullFields = false;
-            auto deserializerConfig = oatpp::parser::json::mapping::Deserializer::Config::createShared();
-            deserializerConfig->allowUnknownFields = false;
-            this->mImpl->mapper = oatpp::parser::json::mapping::ObjectMapper::createShared(serializerConfig, deserializerConfig);
+            oatpp::json::ObjectMapper::SerializerConfig serializerConfig;
+            serializerConfig.mapper.includeNullFields = false;
+            oatpp::json::ObjectMapper::DeserializerConfig deserializerConfig;
+            deserializerConfig.mapper.allowUnknownFields = false;
+            this->mImpl->mapper = std::make_shared<oatpp::json::ObjectMapper>(serializerConfig, deserializerConfig);
 
             int processorThreads = std::max(1, options.ProcessorThreads);
             int ioThreads = std::max(1, options.IoThreads);
@@ -441,8 +322,9 @@ namespace LOICollection::server::Plugins {
                 this->mImpl->runtime.hub->attach(this->mImpl->executor);
 
             this->mImpl->router = oatpp::web::server::HttpRouter::createShared();
-            this->mImpl->controller = createWebController(this->mImpl->runtime, this->mImpl->mapper);
-            this->mImpl->router->addController(this->mImpl->controller);
+            this->mImpl->controllers = createWebControllers(this->mImpl->runtime, this->mImpl->mapper);
+            for (const auto& controller : this->mImpl->controllers)
+                this->mImpl->router->addController(controller);
 
             this->mImpl->httpHandler = std::make_shared<WebServerDetail::WebHttpConnectionHandler>(
                 this->mImpl->router, this->mImpl->executor, static_cast<std::size_t>(std::max(1, options.MaxConnections))
@@ -481,7 +363,7 @@ namespace LOICollection::server::Plugins {
             this->mImpl->provider.reset();
             this->mImpl->wsHandler.reset();
             this->mImpl->httpHandler.reset();
-            this->mImpl->controller.reset();
+            this->mImpl->controllers.clear();
             this->mImpl->router.reset();
             this->mImpl->executor.reset();
             return false;
@@ -516,7 +398,7 @@ namespace LOICollection::server::Plugins {
         this->mImpl->provider.reset();
         this->mImpl->wsHandler.reset();
         this->mImpl->httpHandler.reset();
-        this->mImpl->controller.reset();
+        this->mImpl->controllers.clear();
         this->mImpl->router.reset();
         this->mImpl->executor.reset();
     }

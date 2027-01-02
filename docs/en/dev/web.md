@@ -5,8 +5,16 @@
 ## Architecture
 
 ```
-Browser ──HTTP/WS──► WebServer (oatpp 1.3.0 + oatpp-websocket 1.3.0)
-                      ├─ WebController  DTO endpoints, validation, auth, idempotency
+Browser ──HTTP/WS──► WebServer (oatpp 1.4.0 + oatpp-websocket 1.4.0)
+                      ├─ WebController  controller factory registering domain controllers
+                      │    ├─ WebAuthController           bind, session, WebSocket handshake
+                      │    ├─ WebWalletController         overview, ledger, transfer, bank
+                      │    ├─ WebMarketListingController  listings, inventory, quote, report
+                      │    ├─ WebMarketStoreController    stores, items, reviews
+                      │    ├─ WebMarketTradeController    wanted orders, auctions
+                      │    ├─ WebCommunityController      chat, notices, rankings
+                      │    └─ WebStaticController         static assets
+                      ├─ WebSupport     request parsing, response/error mapping, idempotency and dispatch helpers
                       ├─ WebStore       web.db (bind codes, sessions, idempotency, deliveries)
                       ├─ WebAuth        bind codes, sessions, cookies, digests
                       ├─ WebHub         WebSocket subscriptions, per-connection queue, chat ring buffer
@@ -17,7 +25,8 @@ Browser ──HTTP/WS──► WebServer (oatpp 1.3.0 + oatpp-websocket 1.3.0)
 - Read paths (listings, store ranking, ledger, chat history, ranking snapshots) run on executor threads and never enter the game thread.
 - Write paths (transfer, bank, market purchase, chat) are dispatched through `WebDispatch` to the game thread; coroutines suspend with `oatpp::async::Lock::waitAsync()` without occupying a thread. Timeouts return `504 request_timeout`, while the game thread still writes the idempotency terminal state when it finishes.
 - Static assets are loaded from `<modDir>/web` into memory at startup and served with ETag. When the module is disabled, no port is opened, no `web.db` is created, and no command or event listener is registered.
-- Module headers live under `include/server/Plugins/web/`; oatpp headers appear only in `modules/server/Plugins/web/**.cpp` and the internal `WebDto.h`, while public module headers (`WebPlugin.h`, `WebSchema.h`) and `Global.h` do not include oatpp.
+- Controllers and the support layer hide implementation details with pimpl (`struct Impl` + `std::unique_ptr<Impl>`). DTOs are split by domain into `include/server/Plugins/web/dto/WebDto*.h` and aggregated by `WebDto.h`. oatpp headers appear only in `modules/server/Plugins/web/**.cpp`, internal `detail/` headers and `dto/` headers, while public module headers (`WebPlugin.h`, `WebSchema.h`) and `Global.h` do not include oatpp.
+- oatpp 1.4.0 and oatpp-websocket 1.4.0 are pinned by source commit and SHA-256 through the project-local package repository `third_party/xmake-repo`.
 
 ## Configuration
 

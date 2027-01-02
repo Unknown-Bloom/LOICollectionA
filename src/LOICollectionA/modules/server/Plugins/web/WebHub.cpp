@@ -10,8 +10,8 @@
 #include <utility>
 #include <vector>
 
-#include <oatpp/core/base/Environment.hpp>
-#include <oatpp/core/async/Coroutine.hpp>
+#include <oatpp/Environment.hpp>
+#include <oatpp/async/Coroutine.hpp>
 
 #include <oatpp-websocket/AsyncConnectionHandler.hpp>
 #include <oatpp-websocket/AsyncWebSocket.hpp>
@@ -51,7 +51,7 @@ namespace LOICollection::server::Plugins {
             if (state.status == WebHub::OutboundState::Status::Empty) {
                 auto delay = this->mIdleDelayMs;
                 this->mIdleDelayMs = std::min<v_int64>(this->mIdleDelayMs * 2, 200);
-                return Action::createWaitRepeatAction(oatpp::base::Environment::getMicroTickCount() + delay * 1000);
+                return Action::createWaitRepeatAction(oatpp::Environment::getMicroTickCount() + delay * 1000);
             }
 
             this->mIdleDelayMs = 20;

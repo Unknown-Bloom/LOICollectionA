@@ -1,11 +1,12 @@
 #pragma once
 
 #include <memory>
+#include <vector>
 
 #include "LOICollectionA/base/Macro.h"
 #include "LOICollectionA/include/server/Plugins/web/WebServer.h"
 
-namespace oatpp::parser::json::mapping {
+namespace oatpp::data::mapping {
     class ObjectMapper;
 }
 
@@ -14,8 +15,8 @@ namespace oatpp::web::server::api {
 }
 
 namespace LOICollection::server::Plugins {
-    LOICOLLECTION_A_NDAPI std::shared_ptr<oatpp::web::server::api::ApiController> createWebController(
+    LOICOLLECTION_A_NDAPI std::vector<std::shared_ptr<oatpp::web::server::api::ApiController>> createWebControllers(
         WebRuntime runtime,
-        std::shared_ptr<oatpp::parser::json::mapping::ObjectMapper> mapper
+        std::shared_ptr<oatpp::data::mapping::ObjectMapper> mapper
     );
 }

@@ -573,3 +573,7 @@ docs/.vitepress/cache/
 # LCUI bytecode packages (generated at runtime)
 *.lcp
 *.lcp.dbg
+
+# Project local xmake package repository
+!third_party/xmake-repo/packages/
+!third_party/xmake-repo/packages/**

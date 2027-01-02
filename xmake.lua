@@ -1,6 +1,7 @@
 add_rules("mode.debug", "mode.release")
 
 add_repositories("liteldev-repo https://github.com/LiteLDev/xmake-repo.git")
+add_repositories("loicollection-repo third_party/xmake-repo")
 
 package("libsodium")
     set_homepage("https://libsodium.org")
@@ -59,7 +60,7 @@ add_requires(
 if not is_server then
     add_requires("imgui v1.92.9+b", {configs = {shared = false, win32 = true, dx11 = true}})
 else
-    add_requires("oatpp 1.3.0", "oatpp-websocket 1.3.0")
+    add_requires("oatpp 1.4.0", "oatpp-websocket 1.4.0")
 end
 
 set_toolchains("clang-cl")

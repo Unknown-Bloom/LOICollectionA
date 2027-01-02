@@ -8,8 +8,8 @@
 #include <utility>
 #include <vector>
 
-#include <oatpp/core/async/Lock.hpp>
-#include <oatpp/core/async/Coroutine.hpp>
+#include <oatpp/async/Lock.hpp>
+#include <oatpp/async/Coroutine.hpp>
 
 #include <ll/api/thread/ServerThreadExecutor.h>
 

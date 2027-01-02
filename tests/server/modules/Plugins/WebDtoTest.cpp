@@ -3,17 +3,17 @@
 #include <memory>
 #include <string>
 
-#include <oatpp/parser/json/mapping/ObjectMapper.hpp>
+#include <oatpp/json/ObjectMapper.hpp>
 
 #include "LOICollectionA/include/server/Plugins/web/WebDto.h"
 
 namespace WebDtoTestSupport {
-    std::shared_ptr<oatpp::parser::json::mapping::ObjectMapper> createStrictMapper() {
-        auto serializerConfig = oatpp::parser::json::mapping::Serializer::Config::createShared();
-        serializerConfig->includeNullFields = false;
-        auto deserializerConfig = oatpp::parser::json::mapping::Deserializer::Config::createShared();
-        deserializerConfig->allowUnknownFields = false;
-        return oatpp::parser::json::mapping::ObjectMapper::createShared(serializerConfig, deserializerConfig);
+    std::shared_ptr<oatpp::json::ObjectMapper> createStrictMapper() {
+        oatpp::json::ObjectMapper::SerializerConfig serializerConfig;
+        serializerConfig.mapper.includeNullFields = false;
+        oatpp::json::ObjectMapper::DeserializerConfig deserializerConfig;
+        deserializerConfig.mapper.allowUnknownFields = false;
+        return std::make_shared<oatpp::json::ObjectMapper>(serializerConfig, deserializerConfig);
     }
 }
 
