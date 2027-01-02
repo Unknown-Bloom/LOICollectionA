@@ -201,39 +201,7 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_API void logError(std::string_view message);
 
     private:
-        SyncNodeDeps mDeps;
-        IdentityStore mIdentities;
-        SyncSourceRegistry mSources;
-        mutable std::mutex mMutex;
-        SyncConfig mConfig;
-        std::filesystem::path mDataDir;
-        bool mConfigured = false;
-        std::unordered_map<std::string, std::unique_ptr<DatasetState>> mDatasets;
-        std::shared_ptr<SyncService> mService;
-        mutable std::mutex mIdentityMutex;
-        std::optional<NodeIdentity> mIdentity;
-
-        std::atomic<std::uint64_t> mApplyRows{ 0 };
-        std::atomic<std::uint64_t> mApplySkipped{ 0 };
-        std::atomic<std::uint64_t> mStaleRejected{ 0 };
-        std::atomic<std::uint64_t> mPolicyRejected{ 0 };
-        std::atomic<std::uint64_t> mJournalTrimmed{ 0 };
-        std::atomic<std::uint64_t> mCellGcRows{ 0 };
-        std::atomic<std::uint64_t> mSnapshotRowsSent{ 0 };
-        std::atomic<std::uint64_t> mSnapshotRowsReceived{ 0 };
-        std::atomic<std::uint64_t> mVerifyFailures{ 0 };
-        std::atomic<std::uint64_t> mRateLimited{ 0 };
-        std::atomic<std::uint64_t> mDigestMismatches{ 0 };
-        std::atomic<std::uint64_t> mFenceAcquired{ 0 };
-        std::atomic<std::uint64_t> mFenceRejected{ 0 };
-        std::atomic<std::uint64_t> mFenceTimeouts{ 0 };
-        std::atomic<std::int64_t> mLastApplyLagMs{ 0 };
-        std::atomic<std::uint64_t> mLwwOverwrites{ 0 };
-        std::atomic<std::uint64_t> mSnapshotBytesSent{ 0 };
-        std::atomic<std::uint64_t> mSnapshotBytesReceived{ 0 };
-        std::atomic<std::uint64_t> mRepairThrottled{ 0 };
-
-        mutable std::mutex mPolicyMutex;
-        std::unordered_map<std::string, SyncTablePolicy> mTablePolicies;
+        struct Impl;
+        std::unique_ptr<Impl> mImpl;
     };
 }

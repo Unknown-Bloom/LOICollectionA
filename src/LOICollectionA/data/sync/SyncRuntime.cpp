@@ -9,8 +9,6 @@
 #include <vector>
 
 #include <ll/api/Expected.h>
-#include <ll/api/io/Logger.h>
-#include <ll/api/io/LoggerRegistry.h>
 
 #include "LOICollectionA/data/sqlite/block/BlockStore.h"
 
@@ -54,6 +52,52 @@ namespace LOICollection::data::sync {
         }
     }
 
+    struct SyncRuntime::Impl {
+        SyncNodeDeps mDeps;
+        IdentityStore mIdentities;
+        SyncSourceRegistry mSources;
+        mutable std::mutex mMutex;
+        SyncConfig mConfig;
+        std::filesystem::path mDataDir;
+        bool mConfigured = false;
+        std::unordered_map<std::string, std::unique_ptr<DatasetState>> mDatasets;
+        std::shared_ptr<SyncService> mService;
+        mutable std::mutex mIdentityMutex;
+        std::optional<NodeIdentity> mIdentity;
+
+        std::atomic<std::uint64_t> mApplyRows{ 0 };
+        std::atomic<std::uint64_t> mApplySkipped{ 0 };
+        std::atomic<std::uint64_t> mStaleRejected{ 0 };
+        std::atomic<std::uint64_t> mPolicyRejected{ 0 };
+        std::atomic<std::uint64_t> mJournalTrimmed{ 0 };
+        std::atomic<std::uint64_t> mCellGcRows{ 0 };
+        std::atomic<std::uint64_t> mSnapshotRowsSent{ 0 };
+        std::atomic<std::uint64_t> mSnapshotRowsReceived{ 0 };
+        std::atomic<std::uint64_t> mVerifyFailures{ 0 };
+        std::atomic<std::uint64_t> mRateLimited{ 0 };
+        std::atomic<std::uint64_t> mDigestMismatches{ 0 };
+        std::atomic<std::uint64_t> mFenceAcquired{ 0 };
+        std::atomic<std::uint64_t> mFenceRejected{ 0 };
+        std::atomic<std::uint64_t> mFenceTimeouts{ 0 };
+        std::atomic<std::int64_t> mLastApplyLagMs{ 0 };
+        std::atomic<std::uint64_t> mLwwOverwrites{ 0 };
+        std::atomic<std::uint64_t> mSnapshotBytesSent{ 0 };
+        std::atomic<std::uint64_t> mSnapshotBytesReceived{ 0 };
+        std::atomic<std::uint64_t> mRepairThrottled{ 0 };
+
+        mutable std::mutex mPolicyMutex;
+        std::unordered_map<std::string, SyncTablePolicy> mTablePolicies;
+
+        explicit Impl(SyncNodeDeps deps) : mDeps(std::move(deps)) {
+            if (!this->mDeps.clock)
+                this->mDeps.clock = makeShared<RealSyncClock>();
+            if (!this->mDeps.random)
+                this->mDeps.random = makeShared<RealSyncRandom>();
+            if (!this->mDeps.logSink)
+                this->mDeps.logSink = makeShared<RealSyncLogSink>();
+        }
+    };
+
     SyncNodeDeps defaultSyncNodeDeps() {
         SyncNodeDeps deps;
         deps.clock = makeShared<RealSyncClock>();
@@ -66,14 +110,8 @@ namespace LOICollection::data::sync {
 
     SyncRuntime::SyncRuntime() : SyncRuntime(defaultSyncNodeDeps()) {}
 
-    SyncRuntime::SyncRuntime(SyncNodeDeps deps) : mDeps(std::move(deps)) {
-        if (!this->mDeps.clock)
-            this->mDeps.clock = makeShared<RealSyncClock>();
-        if (!this->mDeps.random)
-            this->mDeps.random = makeShared<RealSyncRandom>();
-        if (!this->mDeps.logSink)
-            this->mDeps.logSink = makeShared<RealSyncLogSink>();
-    }
+    SyncRuntime::SyncRuntime(SyncNodeDeps deps)
+        : mImpl(makeOwned<Impl>(std::move(deps))) {}
 
     SyncRuntime::~SyncRuntime() {
         this->shutdown();
@@ -85,27 +123,27 @@ namespace LOICollection::data::sync {
     }
 
     ISyncClock& SyncRuntime::clock() const noexcept {
-        return *this->mDeps.clock;
+        return *this->mImpl->mDeps.clock;
     }
 
     ISyncRandom& SyncRuntime::random() const noexcept {
-        return *this->mDeps.random;
+        return *this->mImpl->mDeps.random;
     }
 
     IdentityStore& SyncRuntime::identities() noexcept {
-        return this->mIdentities;
+        return this->mImpl->mIdentities;
     }
 
     SyncSourceRegistry& SyncRuntime::sources() noexcept {
-        return this->mSources;
+        return this->mImpl->mSources;
     }
 
     ISyncLogSink& SyncRuntime::logSink() const noexcept {
-        return *this->mDeps.logSink;
+        return *this->mImpl->mDeps.logSink;
     }
 
     SyncNodeDeps const& SyncRuntime::deps() const noexcept {
-        return this->mDeps;
+        return this->mImpl->mDeps;
     }
 
     ll::Expected<void> SyncRuntime::configure(SyncConfig const& config, std::filesystem::path const& dataDir) {
@@ -115,11 +153,10 @@ namespace LOICollection::data::sync {
             return ll::forwardError(validated.error());
 
         if (!effective.enabled) {
-            this->mMutex.lock();
-            this->mConfig = effective;
-            this->mDataDir = dataDir;
-            this->mConfigured = false;
-            this->mMutex.unlock();
+            std::lock_guard lock(this->mImpl->mMutex);
+            this->mImpl->mConfig = effective;
+            this->mImpl->mDataDir = dataDir;
+            this->mImpl->mConfigured = false;
             return {};
         }
 
@@ -171,16 +208,16 @@ namespace LOICollection::data::sync {
                 effective.datasets.push_back(item);
         }
 
-        auto identity = this->mIdentities.open(dataDir / "sync" / "identity.db");
+        auto identity = this->mImpl->mIdentities.open(dataDir / "sync" / "identity.db");
         if (!identity.has_value()) {
             if (jsonSource)
                 jsonSource->closeEngine();
             return ll::forwardError(identity.error());
         }
 
-        this->mSources.registerSource("sqlite", makeShared<SqliteSyncSource>(*this));
+        this->mImpl->mSources.registerSource("sqlite", makeShared<SqliteSyncSource>(*this));
         if (jsonSource)
-            this->mSources.registerSource("json", jsonSource);
+            this->mImpl->mSources.registerSource("json", jsonSource);
 
         std::vector<std::unique_ptr<DatasetState>> jsonStates;
         if (jsonSource) {
@@ -195,16 +232,16 @@ namespace LOICollection::data::sync {
 
         auto nodeCount = effective.nodes.size();
         {
-            std::lock_guard lock(this->mMutex);
-            this->mConfig = std::move(effective);
-            this->mDataDir = dataDir;
-            this->mConfigured = true;
+            std::lock_guard lock(this->mImpl->mMutex);
+            this->mImpl->mConfig = std::move(effective);
+            this->mImpl->mDataDir = dataDir;
+            this->mImpl->mConfigured = true;
             for (auto& state : jsonStates)
-                this->mDatasets[state->name] = std::move(state);
+                this->mImpl->mDatasets[state->name] = std::move(state);
         }
         {
-            std::lock_guard lock(this->mPolicyMutex);
-            this->mTablePolicies.clear();
+            std::lock_guard lock(this->mImpl->mPolicyMutex);
+            this->mImpl->mTablePolicies.clear();
         }
         for (auto const& item : effective.tablePolicies)
             this->setTablePolicy(item.dataset, item.table, item.policy);
@@ -217,8 +254,8 @@ namespace LOICollection::data::sync {
 
         auto ensured = this->ensureNodeIdentity();
         if (!ensured.has_value()) {
-            std::lock_guard lock(this->mMutex);
-            this->mConfigured = false;
+            std::lock_guard lock(this->mImpl->mMutex);
+            this->mImpl->mConfigured = false;
             return ll::forwardError(ensured.error());
         }
 
@@ -226,20 +263,20 @@ namespace LOICollection::data::sync {
     }
 
     std::optional<NodeIdentity> SyncRuntime::nodeIdentity() const {
-        std::lock_guard lock(this->mIdentityMutex);
-        return this->mIdentity;
+        std::lock_guard lock(this->mImpl->mIdentityMutex);
+        return this->mImpl->mIdentity;
     }
 
     ll::Expected<NodeIdentity> SyncRuntime::ensureNodeIdentity() {
         {
-            std::lock_guard lock(this->mIdentityMutex);
-            if (this->mIdentity.has_value())
-                return *this->mIdentity;
+            std::lock_guard lock(this->mImpl->mIdentityMutex);
+            if (this->mImpl->mIdentity.has_value())
+                return *this->mImpl->mIdentity;
         }
         std::string path;
         {
-            std::lock_guard lock(this->mMutex);
-            path = this->mConfig.identityFile;
+            std::lock_guard lock(this->mImpl->mMutex);
+            path = this->mImpl->mConfig.identityFile;
         }
         if (path.empty())
             path = "data/sync/node_identity.key";
@@ -247,36 +284,36 @@ namespace LOICollection::data::sync {
         if (!loaded.has_value())
             return ll::forwardError(loaded.error());
         {
-            std::lock_guard lock(this->mIdentityMutex);
-            if (!this->mIdentity.has_value())
-                this->mIdentity = *loaded;
-            return *this->mIdentity;
+            std::lock_guard lock(this->mImpl->mIdentityMutex);
+            if (!this->mImpl->mIdentity.has_value())
+                this->mImpl->mIdentity = *loaded;
+            return *this->mImpl->mIdentity;
         }
     }
 
     void SyncRuntime::shutdown() {
         std::shared_ptr<SyncService> service;
         {
-            std::lock_guard lock(this->mMutex);
-            service = std::move(this->mService);
+            std::lock_guard lock(this->mImpl->mMutex);
+            service = std::move(this->mImpl->mService);
         }
         if (service) {
             service->stop();
             service.reset();
         }
 
-        if (auto jsonSrc = this->mSources.source("json"))
+        if (auto jsonSrc = this->mImpl->mSources.source("json"))
             jsonSrc->shutdown();
 
         std::unordered_map<std::string, std::unique_ptr<DatasetState>> datasets;
         {
-            std::lock_guard lock(this->mMutex);
-            datasets = std::move(this->mDatasets);
-            this->mConfigured = false;
+            std::lock_guard lock(this->mImpl->mMutex);
+            datasets = std::move(this->mImpl->mDatasets);
+            this->mImpl->mConfigured = false;
         }
         {
-            std::lock_guard lock(this->mIdentityMutex);
-            this->mIdentity.reset();
+            std::lock_guard lock(this->mImpl->mIdentityMutex);
+            this->mImpl->mIdentity.reset();
         }
         for (auto& [name, dataset] : datasets)
             if (dataset && dataset->store)
@@ -284,52 +321,52 @@ namespace LOICollection::data::sync {
         datasets.clear();
 
         {
-            std::lock_guard lock(this->mPolicyMutex);
-            this->mTablePolicies.clear();
+            std::lock_guard lock(this->mImpl->mPolicyMutex);
+            this->mImpl->mTablePolicies.clear();
         }
-        this->mApplyRows.store(0);
-        this->mApplySkipped.store(0);
-        this->mStaleRejected.store(0);
-        this->mPolicyRejected.store(0);
-        this->mJournalTrimmed.store(0);
-        this->mCellGcRows.store(0);
-        this->mSnapshotRowsSent.store(0);
-        this->mSnapshotRowsReceived.store(0);
-        this->mVerifyFailures.store(0);
-        this->mRateLimited.store(0);
-        this->mDigestMismatches.store(0);
-        this->mFenceAcquired.store(0);
-        this->mFenceRejected.store(0);
-        this->mFenceTimeouts.store(0);
-        this->mLastApplyLagMs.store(0);
-        this->mLwwOverwrites.store(0);
-        this->mSnapshotBytesSent.store(0);
-        this->mSnapshotBytesReceived.store(0);
-        this->mRepairThrottled.store(0);
+        this->mImpl->mApplyRows.store(0);
+        this->mImpl->mApplySkipped.store(0);
+        this->mImpl->mStaleRejected.store(0);
+        this->mImpl->mPolicyRejected.store(0);
+        this->mImpl->mJournalTrimmed.store(0);
+        this->mImpl->mCellGcRows.store(0);
+        this->mImpl->mSnapshotRowsSent.store(0);
+        this->mImpl->mSnapshotRowsReceived.store(0);
+        this->mImpl->mVerifyFailures.store(0);
+        this->mImpl->mRateLimited.store(0);
+        this->mImpl->mDigestMismatches.store(0);
+        this->mImpl->mFenceAcquired.store(0);
+        this->mImpl->mFenceRejected.store(0);
+        this->mImpl->mFenceTimeouts.store(0);
+        this->mImpl->mLastApplyLagMs.store(0);
+        this->mImpl->mLwwOverwrites.store(0);
+        this->mImpl->mSnapshotBytesSent.store(0);
+        this->mImpl->mSnapshotBytesReceived.store(0);
+        this->mImpl->mRepairThrottled.store(0);
 
-        this->mIdentities.close();
+        this->mImpl->mIdentities.close();
     }
 
     bool SyncRuntime::enabled() const noexcept {
-        std::lock_guard lock(this->mMutex);
-        return this->mConfigured && this->mConfig.enabled;
+        std::lock_guard lock(this->mImpl->mMutex);
+        return this->mImpl->mConfigured && this->mImpl->mConfig.enabled;
     }
 
     SyncConfig const& SyncRuntime::config() const noexcept {
-        return this->mConfig;
+        return this->mImpl->mConfig;
     }
 
     std::filesystem::path const& SyncRuntime::dataDir() const noexcept {
-        return this->mDataDir;
+        return this->mImpl->mDataDir;
     }
 
     void SyncRuntime::mountDataset(std::string_view dataset, BlockStore& store) {
         SyncConfig config;
         {
-            std::lock_guard lock(this->mMutex);
-            if (!this->mConfigured || !this->mConfig.enabled)
+            std::lock_guard lock(this->mImpl->mMutex);
+            if (!this->mImpl->mConfigured || !this->mImpl->mConfig.enabled)
                 return;
-            config = this->mConfig;
+            config = this->mImpl->mConfig;
         }
         if (!config.hasDataset(dataset))
             return;
@@ -361,8 +398,8 @@ namespace LOICollection::data::sync {
         store.setDataset(std::string(dataset));
         store.setSyncEnabled(true);
 
-        std::lock_guard lock(this->mMutex);
-        this->mDatasets[std::string(dataset)] = std::move(state);
+        std::lock_guard lock(this->mImpl->mMutex);
+        this->mImpl->mDatasets[std::string(dataset)] = std::move(state);
     }
 
     void SyncRuntime::registerTypedTable(BlockStore& store, LOICollection::data::detail::TypedTableCore const& core) {
@@ -404,7 +441,7 @@ namespace LOICollection::data::sync {
             if (!dataset)
                 continue;
             if (!dataset->store) {
-                if (auto src = this->mSources.source(dataset->kind)) {
+                if (auto src = this->mImpl->mSources.source(dataset->kind)) {
                     if (auto claimed = src->claim(*dataset, xuid, localUuid); !claimed.has_value())
                         this->logWarn("Failed to claim json dataset '" + dataset->name + "': " + claimed.error().message());
                 }
@@ -429,8 +466,8 @@ namespace LOICollection::data::sync {
 
         std::shared_ptr<SyncService> service;
         {
-            std::lock_guard lock(this->mMutex);
-            service = this->mService;
+            std::lock_guard lock(this->mImpl->mMutex);
+            service = this->mImpl->mService;
         }
         if (service)
             service->requestFence(xuid);
@@ -438,14 +475,14 @@ namespace LOICollection::data::sync {
 
     bool SyncRuntime::authorizePlayerWrite(std::string const& xuid, std::uint64_t& fence) {
         fence = 0;
-        auto mode = this->mConfig.playerFence.mode;
+        auto mode = this->mImpl->mConfig.playerFence.mode;
         if (mode == "Off")
             return true;
         auto svc = this->service();
         if (!svc || !svc->running())
             return true;
         auto state = svc->playerFence(xuid);
-        if (!state.present || state.holder != this->mConfig.nodeId)
+        if (!state.present || state.holder != this->mImpl->mConfig.nodeId)
             return false;
         if (mode == "Quorum" && !state.ready)
             return false;
@@ -456,7 +493,7 @@ namespace LOICollection::data::sync {
     bool SyncRuntime::acceptRemoteFence(std::string const& xuid, std::uint64_t fence) {
         if (fence == 0)
             return true;
-        if (this->mConfig.playerFence.mode == "Off")
+        if (this->mImpl->mConfig.playerFence.mode == "Off")
             return true;
         auto svc = this->service();
         if (!svc || !svc->running())
@@ -468,18 +505,18 @@ namespace LOICollection::data::sync {
     }
 
     observer<DatasetState> SyncRuntime::dataset(std::string_view name) noexcept {
-        std::lock_guard lock(this->mMutex);
-        auto it = this->mDatasets.find(std::string(name));
-        if (it == this->mDatasets.end())
+        std::lock_guard lock(this->mImpl->mMutex);
+        auto it = this->mImpl->mDatasets.find(std::string(name));
+        if (it == this->mImpl->mDatasets.end())
             return {};
         return it->second.get();
     }
 
     std::vector<observer<DatasetState>> SyncRuntime::datasets() {
         std::vector<observer<DatasetState>> out;
-        std::lock_guard lock(this->mMutex);
-        out.reserve(this->mDatasets.size());
-        for (auto const& [name, dataset] : this->mDatasets)
+        std::lock_guard lock(this->mImpl->mMutex);
+        out.reserve(this->mImpl->mDatasets.size());
+        for (auto const& [name, dataset] : this->mImpl->mDatasets)
             out.push_back(dataset.get());
         return out;
     }
@@ -487,9 +524,9 @@ namespace LOICollection::data::sync {
     std::optional<TableSchema> SyncRuntime::findTableSchema(
         std::string_view datasetName, std::string_view table
     ) const {
-        std::lock_guard lock(this->mMutex);
-        auto it = this->mDatasets.find(std::string(datasetName));
-        if (it == this->mDatasets.end())
+        std::lock_guard lock(this->mImpl->mMutex);
+        auto it = this->mImpl->mDatasets.find(std::string(datasetName));
+        if (it == this->mImpl->mDatasets.end())
             return std::nullopt;
 
         if (!it->second)
@@ -504,9 +541,9 @@ namespace LOICollection::data::sync {
     std::optional<LOICollection::data::detail::TypedTableCore> SyncRuntime::findTableCore(
         std::string_view datasetName, std::string_view table
     ) const {
-        std::lock_guard lock(this->mMutex);
-        auto it = this->mDatasets.find(std::string(datasetName));
-        if (it == this->mDatasets.end())
+        std::lock_guard lock(this->mImpl->mMutex);
+        auto it = this->mImpl->mDatasets.find(std::string(datasetName));
+        if (it == this->mImpl->mDatasets.end())
             return std::nullopt;
 
         if (!it->second)
@@ -522,9 +559,9 @@ namespace LOICollection::data::sync {
         std::string_view datasetName
     ) const {
         std::vector<std::pair<std::string, TableSchema>> out;
-        std::lock_guard lock(this->mMutex);
-        auto it = this->mDatasets.find(std::string(datasetName));
-        if (it == this->mDatasets.end() || !it->second)
+        std::lock_guard lock(this->mImpl->mMutex);
+        auto it = this->mImpl->mDatasets.find(std::string(datasetName));
+        if (it == this->mImpl->mDatasets.end() || !it->second)
             return out;
 
         std::lock_guard tableLock(it->second->mutex);
@@ -570,8 +607,8 @@ namespace LOICollection::data::sync {
         this->markSeqCommitted(datasetName, changeSet.seq);
         std::shared_ptr<SyncService> service;
         {
-            std::lock_guard lock(this->mMutex);
-            service = this->mService;
+            std::lock_guard lock(this->mImpl->mMutex);
+            service = this->mImpl->mService;
         }
         if (service)
             service->onLocalChange(datasetName, changeSet);
@@ -585,7 +622,7 @@ namespace LOICollection::data::sync {
             if (!dataset)
                 continue;
             if (!dataset->store) {
-                if (auto src = this->mSources.source(dataset->kind)) {
+                if (auto src = this->mImpl->mSources.source(dataset->kind)) {
                     auto initialized = src->initialize(*dataset);
                     if (!initialized.has_value())
                         this->logWarn("Baseline json dataset '" + dataset->name + "' failed: " + initialized.error().message());
@@ -609,12 +646,12 @@ namespace LOICollection::data::sync {
 
         SyncConfig config;
         {
-            std::lock_guard lock(this->mMutex);
-            if (this->mService)
+            std::lock_guard lock(this->mImpl->mMutex);
+            if (this->mImpl->mService)
                 return {};
-            if (!this->mConfigured || !this->mConfig.enabled)
+            if (!this->mImpl->mConfigured || !this->mImpl->mConfig.enabled)
                 return {};
-            config = this->mConfig;
+            config = this->mImpl->mConfig;
         }
 
         auto service = makeShared<SyncService>(config, *this);
@@ -624,9 +661,9 @@ namespace LOICollection::data::sync {
 
         bool installed = false;
         {
-            std::lock_guard lock(this->mMutex);
-            if (this->mConfigured && this->mConfig.enabled && !this->mService) {
-                this->mService = std::move(service);
+            std::lock_guard lock(this->mImpl->mMutex);
+            if (this->mImpl->mConfigured && this->mImpl->mConfig.enabled && !this->mImpl->mService) {
+                this->mImpl->mService = std::move(service);
                 installed = true;
             }
         }
@@ -638,8 +675,8 @@ namespace LOICollection::data::sync {
     void SyncRuntime::stop() {
         std::shared_ptr<SyncService> service;
         {
-            std::lock_guard lock(this->mMutex);
-            service = std::move(this->mService);
+            std::lock_guard lock(this->mImpl->mMutex);
+            service = std::move(this->mImpl->mService);
         }
         if (service) {
             service->stop();
@@ -648,13 +685,13 @@ namespace LOICollection::data::sync {
     }
 
     bool SyncRuntime::running() const noexcept {
-        std::lock_guard lock(this->mMutex);
-        return this->mService && this->mService->running();
+        std::lock_guard lock(this->mImpl->mMutex);
+        return this->mImpl->mService && this->mImpl->mService->running();
     }
 
     observer<SyncService> SyncRuntime::service() const noexcept {
-        std::lock_guard lock(this->mMutex);
-        return this->mService.get();
+        std::lock_guard lock(this->mImpl->mMutex);
+        return this->mImpl->mService.get();
     }
 
     void SyncRuntime::logInfo(std::string_view message) {
@@ -671,35 +708,35 @@ namespace LOICollection::data::sync {
 
     SyncMetrics SyncRuntime::metrics() const {
         SyncMetrics out;
-        out.applyRows = this->mApplyRows.load();
-        out.applySkipped = this->mApplySkipped.load();
-        out.staleRejected = this->mStaleRejected.load();
-        out.policyRejected = this->mPolicyRejected.load();
-        out.journalTrimmed = this->mJournalTrimmed.load();
-        out.cellGcRows = this->mCellGcRows.load();
-        out.snapshotRowsSent = this->mSnapshotRowsSent.load();
-        out.snapshotRowsReceived = this->mSnapshotRowsReceived.load();
-        out.verifyFailures = this->mVerifyFailures.load();
-        out.rateLimited = this->mRateLimited.load();
-        out.digestMismatches = this->mDigestMismatches.load();
-        out.fenceAcquired = this->mFenceAcquired.load();
-        out.fenceRejected = this->mFenceRejected.load();
-        out.fenceTimeouts = this->mFenceTimeouts.load();
-        out.lastApplyLagMs = this->mLastApplyLagMs.load();
-        out.lwwOverwrites = this->mLwwOverwrites.load();
-        out.snapshotBytesSent = this->mSnapshotBytesSent.load();
-        out.snapshotBytesReceived = this->mSnapshotBytesReceived.load();
-        out.repairThrottled = this->mRepairThrottled.load();
+        out.applyRows = this->mImpl->mApplyRows.load();
+        out.applySkipped = this->mImpl->mApplySkipped.load();
+        out.staleRejected = this->mImpl->mStaleRejected.load();
+        out.policyRejected = this->mImpl->mPolicyRejected.load();
+        out.journalTrimmed = this->mImpl->mJournalTrimmed.load();
+        out.cellGcRows = this->mImpl->mCellGcRows.load();
+        out.snapshotRowsSent = this->mImpl->mSnapshotRowsSent.load();
+        out.snapshotRowsReceived = this->mImpl->mSnapshotRowsReceived.load();
+        out.verifyFailures = this->mImpl->mVerifyFailures.load();
+        out.rateLimited = this->mImpl->mRateLimited.load();
+        out.digestMismatches = this->mImpl->mDigestMismatches.load();
+        out.fenceAcquired = this->mImpl->mFenceAcquired.load();
+        out.fenceRejected = this->mImpl->mFenceRejected.load();
+        out.fenceTimeouts = this->mImpl->mFenceTimeouts.load();
+        out.lastApplyLagMs = this->mImpl->mLastApplyLagMs.load();
+        out.lwwOverwrites = this->mImpl->mLwwOverwrites.load();
+        out.snapshotBytesSent = this->mImpl->mSnapshotBytesSent.load();
+        out.snapshotBytesReceived = this->mImpl->mSnapshotBytesReceived.load();
+        out.repairThrottled = this->mImpl->mRepairThrottled.load();
 
         std::vector<observer<DatasetState>> states;
         {
-            std::lock_guard lock(this->mMutex);
-            states.reserve(this->mDatasets.size());
-            for (auto const& [name, dataset] : this->mDatasets)
+            std::lock_guard lock(this->mImpl->mMutex);
+            states.reserve(this->mImpl->mDatasets.size());
+            for (auto const& [name, dataset] : this->mImpl->mDatasets)
                 if (dataset)
                     states.push_back(dataset.get());
         }
-        auto& registry = this->mSources;
+        auto& registry = this->mImpl->mSources;
         for (auto dataset : states) {
             DatasetMetrics item;
             item.name = dataset->name;
@@ -736,8 +773,8 @@ namespace LOICollection::data::sync {
     std::string SyncRuntime::diagnostics() const {
         std::string format;
         {
-            std::lock_guard lock(this->mMutex);
-            format = this->mConfig.diagnostics.format;
+            std::lock_guard lock(this->mImpl->mMutex);
+            format = this->mImpl->mConfig.diagnostics.format;
         }
         auto snapshot = this->metrics();
         if (format == "Json")
@@ -754,14 +791,14 @@ namespace LOICollection::data::sync {
     ) const {
         observer<DatasetState> state{};
         {
-            std::lock_guard lock(this->mMutex);
-            auto it = this->mDatasets.find(std::string(datasetName));
-            if (it != this->mDatasets.end())
+            std::lock_guard lock(this->mImpl->mMutex);
+            auto it = this->mImpl->mDatasets.find(std::string(datasetName));
+            if (it != this->mImpl->mDatasets.end())
                 state = it->second.get();
         }
         if (!state)
             return ll::makeStringError("sync dataset is not mounted: " + std::string(datasetName));
-        auto src = this->mSources.source(
+        auto src = this->mImpl->mSources.source(
             state->kind.empty() ? std::string_view("sqlite") : std::string_view(state->kind)
         );
         if (!src)
@@ -783,11 +820,11 @@ namespace LOICollection::data::sync {
         key.append(dataset);
         key.push_back('\x1f');
         key.append(table);
-        std::lock_guard lock(this->mPolicyMutex);
+        std::lock_guard lock(this->mImpl->mPolicyMutex);
         if (policy == SyncTablePolicy::Lww)
-            this->mTablePolicies.erase(key);
+            this->mImpl->mTablePolicies.erase(key);
         else
-            this->mTablePolicies[key] = policy;
+            this->mImpl->mTablePolicies[key] = policy;
     }
 
     SyncTablePolicy SyncRuntime::tablePolicy(std::string_view dataset, std::string_view table) const {
@@ -796,32 +833,32 @@ namespace LOICollection::data::sync {
         key.append(dataset);
         key.push_back('\x1f');
         key.append(table);
-        std::lock_guard lock(this->mPolicyMutex);
-        auto it = this->mTablePolicies.find(key);
-        return it == this->mTablePolicies.end() ? SyncTablePolicy::Lww : it->second;
+        std::lock_guard lock(this->mImpl->mPolicyMutex);
+        auto it = this->mImpl->mTablePolicies.find(key);
+        return it == this->mImpl->mTablePolicies.end() ? SyncTablePolicy::Lww : it->second;
     }
 
     NodeId SyncRuntime::tableOwner(std::string_view) const {
-        std::lock_guard lock(this->mMutex);
+        std::lock_guard lock(this->mImpl->mMutex);
         NodeId owner = 0;
-        for (auto const& node : this->mConfig.nodes) {
+        for (auto const& node : this->mImpl->mConfig.nodes) {
             if (node.id == 0)
                 continue;
             if (owner == 0 || node.id < owner)
                 owner = node.id;
         }
-        return owner == 0 ? this->mConfig.nodeId : owner;
+        return owner == 0 ? this->mImpl->mConfig.nodeId : owner;
     }
 
     NodeId SyncRuntime::rowOwner(
         std::string_view dataset, std::string_view table, std::string_view key
     ) const {
-        std::lock_guard lock(this->mMutex);
-        if (this->mConfig.nodes.empty())
-            return this->mConfig.nodeId;
+        std::lock_guard lock(this->mImpl->mMutex);
+        if (this->mImpl->mConfig.nodes.empty())
+            return this->mImpl->mConfig.nodeId;
         NodeId best = 0;
         std::uint64_t bestScore = 0;
-        for (auto const& node : this->mConfig.nodes) {
+        for (auto const& node : this->mImpl->mConfig.nodes) {
             if (node.id == 0)
                 continue;
             auto score = ownershipScore(dataset, table, key, node.id);
@@ -830,82 +867,82 @@ namespace LOICollection::data::sync {
                 bestScore = score;
             }
         }
-        return best == 0 ? this->mConfig.nodeId : best;
+        return best == 0 ? this->mImpl->mConfig.nodeId : best;
     }
 
     void SyncRuntime::recordApplyRows(std::uint64_t count) {
-        this->mApplyRows.fetch_add(count);
+        this->mImpl->mApplyRows.fetch_add(count);
     }
 
     void SyncRuntime::recordApplySkipped(std::uint64_t count) {
-        this->mApplySkipped.fetch_add(count);
+        this->mImpl->mApplySkipped.fetch_add(count);
     }
 
     void SyncRuntime::recordStaleRejected(std::uint64_t count) {
-        this->mStaleRejected.fetch_add(count);
+        this->mImpl->mStaleRejected.fetch_add(count);
     }
 
     void SyncRuntime::recordPolicyRejected(std::uint64_t count) {
-        this->mPolicyRejected.fetch_add(count);
+        this->mImpl->mPolicyRejected.fetch_add(count);
     }
 
     void SyncRuntime::recordJournalTrimmed(std::uint64_t count) {
-        this->mJournalTrimmed.fetch_add(count);
+        this->mImpl->mJournalTrimmed.fetch_add(count);
     }
 
     void SyncRuntime::recordCellGcRows(std::uint64_t count) {
-        this->mCellGcRows.fetch_add(count);
+        this->mImpl->mCellGcRows.fetch_add(count);
     }
 
     void SyncRuntime::recordSnapshotRowsSent(std::uint64_t count) {
-        this->mSnapshotRowsSent.fetch_add(count);
+        this->mImpl->mSnapshotRowsSent.fetch_add(count);
     }
 
     void SyncRuntime::recordSnapshotRowsReceived(std::uint64_t count) {
-        this->mSnapshotRowsReceived.fetch_add(count);
+        this->mImpl->mSnapshotRowsReceived.fetch_add(count);
     }
 
     void SyncRuntime::recordVerifyFailure(std::uint64_t count) {
-        this->mVerifyFailures.fetch_add(count);
+        this->mImpl->mVerifyFailures.fetch_add(count);
     }
 
     void SyncRuntime::recordRateLimited(std::uint64_t count) {
-        this->mRateLimited.fetch_add(count);
+        this->mImpl->mRateLimited.fetch_add(count);
     }
 
     void SyncRuntime::recordDigestMismatch(std::uint64_t count) {
-        this->mDigestMismatches.fetch_add(count);
+        this->mImpl->mDigestMismatches.fetch_add(count);
     }
 
     void SyncRuntime::recordFenceAcquired(std::uint64_t count) {
-        this->mFenceAcquired.fetch_add(count);
+        this->mImpl->mFenceAcquired.fetch_add(count);
     }
 
     void SyncRuntime::recordFenceRejected(std::uint64_t count) {
-        this->mFenceRejected.fetch_add(count);
+        this->mImpl->mFenceRejected.fetch_add(count);
     }
 
     void SyncRuntime::recordFenceTimeout(std::uint64_t count) {
-        this->mFenceTimeouts.fetch_add(count);
+        this->mImpl->mFenceTimeouts.fetch_add(count);
     }
 
     void SyncRuntime::recordApplyLagMs(std::int64_t lagMs) {
-        this->mLastApplyLagMs.store(lagMs < 0 ? 0 : lagMs);
+        this->mImpl->mLastApplyLagMs.store(lagMs < 0 ? 0 : lagMs);
     }
 
     void SyncRuntime::recordLwwOverwrites(std::uint64_t count) {
-        this->mLwwOverwrites.fetch_add(count);
+        this->mImpl->mLwwOverwrites.fetch_add(count);
     }
 
     void SyncRuntime::recordSnapshotBytesSent(std::uint64_t bytes) {
-        this->mSnapshotBytesSent.fetch_add(bytes);
+        this->mImpl->mSnapshotBytesSent.fetch_add(bytes);
     }
 
     void SyncRuntime::recordSnapshotBytesReceived(std::uint64_t bytes) {
-        this->mSnapshotBytesReceived.fetch_add(bytes);
+        this->mImpl->mSnapshotBytesReceived.fetch_add(bytes);
     }
 
     void SyncRuntime::recordRepairThrottled(std::uint64_t count) {
-        this->mRepairThrottled.fetch_add(count);
+        this->mImpl->mRepairThrottled.fetch_add(count);
     }
 }

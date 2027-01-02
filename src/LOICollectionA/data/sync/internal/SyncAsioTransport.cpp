@@ -10,7 +10,7 @@
 #include "LOICollectionA/data/sync/internal/SyncAsioTransport.h"
 
 namespace LOICollection::data::sync::service_detail {
-    namespace {
+    namespace transport_detail {
         constexpr int kConnectTimeoutMs = 3000;
         constexpr int kAcceptRetryMs = 100;
 
@@ -82,6 +82,8 @@ namespace LOICollection::data::sync::service_detail {
             std::string mRemoteAddress;
         };
     }
+
+    using namespace transport_detail;
 
     struct AsioTransport::Impl {
         asio::io_context io;

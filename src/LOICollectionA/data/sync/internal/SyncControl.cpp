@@ -18,7 +18,7 @@
 #include "LOICollectionA/data/sync/internal/SyncLink.h"
 
 namespace LOICollection::data::sync::service_detail {
-    namespace {
+    namespace control_detail {
         std::map<OriginId, Seq> minApplied(std::map<OriginId, Seq> const& base, std::map<OriginId, Seq> const& other) {
             std::map<OriginId, Seq> out = base;
             for (auto const& [origin, seq] : other) {
@@ -69,18 +69,183 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    SyncControl::SyncControl(SyncCore& core) : mCore(core) {}
+    using namespace control_detail;
 
-    void SyncControl::bind(SyncLink& link) {
+    struct SyncControl::Impl {
+        explicit Impl(SyncCore& core);
+
+        void bind(SyncLink& link);
+
+        void reset();
+        std::vector<Task> tick(std::int64_t now);
+        std::int64_t nextDeadline(std::int64_t now);
+
+        [[nodiscard]] bool leaderKnown();
+        [[nodiscard]] bool isLeader();
+        [[nodiscard]] NodeId leaderId();
+        [[nodiscard]] std::int64_t startedAt() const noexcept;
+
+        void stamp(SyncMessage& message);
+        SyncMessage readyMessage();
+        SyncMessage spineAttachMessage();
+        std::vector<Task> connectionReadyTasks();
+
+        void handleReady(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handlePreVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handlePreVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleHeartbeat(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleHeartbeatAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleSpineAttach(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleSpineAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleIdentityAnnounce(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void announceSelf();
+        void handleFencePrepare(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleFencePromise(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleFenceGrant(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+
+        void requestFence(std::string const& xuid);
+        FenceState fenceState(std::string const& xuid);
+
+        [[nodiscard]] NodeId temporaryParent();
+        [[nodiscard]] std::unordered_map<OriginId, Seq> trimAdvice();
+        [[nodiscard]] bool fenceEnabled() const noexcept;
+
+        void recordOnlineConnections(
+            std::vector<std::shared_ptr<Connection>> const& conns, std::int64_t now
+        );
+        std::unordered_map<NodeId, std::int64_t> lastOnlineSnapshot();
+
+        [[nodiscard]] Presence clusterPresence();
+        std::string onlineText();
+        void logLeaderChange(NodeId previous, NodeId current, std::uint64_t term, bool self);
+        void logClusterProbe();
+
+        std::vector<std::pair<NodeId, NodeId>> treeSnapshot();
+        void neighborNodes(NodeId& parent, NodeId& backup, std::unordered_set<NodeId>& children);
+
+    private:
+        enum class Role : std::uint8_t {
+            Follower = 0,
+            PreCandidate = 1,
+            Candidate = 2,
+            Leader = 3
+        };
+
+        struct LogKey {
+            Hlc hlc;
+            Seq seq = 0;
+
+            [[nodiscard]] friend bool operator==(LogKey const&, LogKey const&) noexcept = default;
+
+            [[nodiscard]] friend auto operator<=>(LogKey const& left, LogKey const& right) noexcept {
+                if (left.hlc != right.hlc)
+                    return left.hlc <=> right.hlc;
+                return left.seq <=> right.seq;
+            }
+        };
+
+        struct HeartbeatAgg {
+            NodeId upstream = 0;
+            std::uint64_t term = 0;
+            std::int64_t deadline = 0;
+            std::map<OriginId, Seq> merged;
+            bool replied = false;
+        };
+
+        struct FenceRequest {
+            NodeId holder = 0;
+            std::uint64_t fence = 0;
+            std::uint64_t term = 0;
+            std::int64_t deadline = 0;
+            std::unordered_set<NodeId> promises;
+            std::map<OriginId, Seq> watermark;
+        };
+
+        struct FenceWait {
+            std::uint64_t fence = 0;
+            std::map<OriginId, Seq> watermark;
+            std::int64_t deadline = 0;
+            bool requesting = false;
+        };
+
+        std::int64_t nextElectionDeadline();
+        bool persistElectionStateLocked(std::uint64_t term, NodeId votedFor);
+        void loadElectionStateLocked();
+        LogKey localLogKeyLocked();
+        bool ensureLeaderLeaseLocked();
+        void stepDownForQuorumLossLocked();
+        bool startElectionLocked();
+        SyncMessage preVoteRequestMessageLocked();
+        SyncMessage voteRequestMessageLocked();
+        void becomeLeaderLocked();
+        bool stepDownLocked(std::uint64_t newTerm);
+        bool validLeaderProofsLocked(SyncMessage const& message) const;
+        std::unordered_set<NodeId> liveNodes();
+        SyncMessage heartbeatMessageLocked() const;
+        std::map<OriginId, Seq> localAppliedMinLocked();
+        void loadFencesLocked();
+        void saveFencesLocked();
+        void persistFenceLocked(std::string const& xuid, std::uint64_t fence, NodeId holder);
+        void replyFenceLocked(
+            std::shared_ptr<Connection> const& conn, SyncMessage const& request,
+            std::vector<Task>& tasks, bool granted, std::uint64_t fence,
+            std::map<OriginId, Seq> watermark
+        );
+
+        SyncCore& mCore;
+        observer<SyncLink> mLink{};
+
+        std::mutex mControlMutex;
+        Role mRole = Role::Follower;
+        bool mElectionStateCorrupt = false;
+        std::uint64_t mTerm = 0;
+        NodeId mVotedFor = 0;
+        NodeId mLeaderId = 0;
+        NodeId mLastKnownLeader = 0;
+        std::uint64_t mEpoch = 0;
+        NodeId mTempParent = 0;
+        std::unordered_set<NodeId> mTempChildren;
+        std::int64_t mElectionDeadline = 0;
+        std::int64_t mLastHeartbeat = 0;
+        std::int64_t mLastLeaderContact = 0;
+        std::int64_t mLastQuorumAt = 0;
+        std::int64_t mStartedAt = 0;
+        std::int64_t mLeaderSince = 0;
+        std::uint64_t mHeartbeatSeq = 0;
+        std::map<OriginId, Seq> mTrimAdvice;
+        std::map<OriginId, Seq> mNextTrimAdvice;
+        std::unordered_map<std::uint64_t, HeartbeatAgg> mHeartbeatAggs;
+        std::unordered_map<std::uint64_t, std::unordered_map<NodeId, std::map<OriginId, Seq>>> mHeartbeatAcks;
+        std::unordered_map<NodeId, std::int64_t> mLastOnlineAt;
+        std::unordered_set<NodeId> mPreVotes;
+        std::uint64_t mPreVoteTerm = 0;
+        std::unordered_set<NodeId> mVotes;
+        std::unordered_map<NodeId, std::array<std::uint8_t, 64>> mVoteProofs;
+        std::vector<VoteProof> mLeaderProofs;
+
+        std::uint32_t mFenceCounter = 0;
+        std::unordered_map<std::string, std::pair<std::uint64_t, NodeId>> mFences;
+        std::unordered_map<std::string, FenceRequest> mFenceRequests;
+        std::unordered_map<std::string, FenceWait> mFenceWaits;
+        std::unordered_set<std::string> mFenceReady;
+        std::unordered_map<NodeId, SyncMessage> mIdentityAnnounces;
+        SyncMessage mSelfAnnounce;
+    };
+
+    SyncControl::Impl::Impl(SyncCore& core) : mCore(core) {}
+
+    void SyncControl::Impl::bind(SyncLink& link) {
         this->mLink = &link;
     }
 
-    bool SyncControl::fenceEnabled() const noexcept {
+    bool SyncControl::Impl::fenceEnabled() const noexcept {
         auto const& mode = this->mCore.config.playerFence.mode;
         return mode == "Quorum" || mode == "BestEffort";
     }
 
-    void SyncControl::reset() {
+    void SyncControl::Impl::reset() {
         std::lock_guard lock(this->mControlMutex);
         this->mRole = Role::Follower;
         this->mElectionStateCorrupt = false;
@@ -127,7 +292,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mElectionDeadline = this->nextElectionDeadline();
     }
 
-    std::int64_t SyncControl::nextElectionDeadline() {
+    std::int64_t SyncControl::Impl::nextElectionDeadline() {
         auto minMs = this->mCore.config.election.electionTimeoutMinMs;
         auto maxMs = this->mCore.config.election.electionTimeoutMaxMs;
         auto now = this->mCore.nowMs();
@@ -138,7 +303,7 @@ namespace LOICollection::data::sync::service_detail {
         return now + minMs + offset;
     }
 
-    bool SyncControl::persistElectionStateLocked(std::uint64_t term, NodeId votedFor) {
+    bool SyncControl::Impl::persistElectionStateLocked(std::uint64_t term, NodeId votedFor) {
         if (this->mElectionStateCorrupt)
             return false;
         auto path = this->mCore.runtime.dataDir() / "election_state";
@@ -154,7 +319,7 @@ namespace LOICollection::data::sync::service_detail {
         return true;
     }
 
-    void SyncControl::loadElectionStateLocked() {
+    void SyncControl::Impl::loadElectionStateLocked() {
         this->mTerm = 0;
         this->mVotedFor = 0;
         this->mElectionStateCorrupt = false;
@@ -208,7 +373,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mVotedFor = votedFor;
     }
 
-    SyncControl::LogKey SyncControl::localLogKeyLocked() {
+    SyncControl::Impl::LogKey SyncControl::Impl::localLogKeyLocked() {
         LogKey key;
         for (auto* dataset : this->mCore.runtime.datasets()) {
             if (!dataset)
@@ -228,7 +393,7 @@ namespace LOICollection::data::sync::service_detail {
         return key;
     }
 
-    bool SyncControl::ensureLeaderLeaseLocked() {
+    bool SyncControl::Impl::ensureLeaderLeaseLocked() {
         if (this->mRole != Role::Leader)
             return false;
         auto now = this->mCore.nowMs();
@@ -239,7 +404,7 @@ namespace LOICollection::data::sync::service_detail {
         return false;
     }
 
-    void SyncControl::stepDownForQuorumLossLocked() {
+    void SyncControl::Impl::stepDownForQuorumLossLocked() {
         auto term = this->mTerm;
         (void)this->stepDownLocked(term);
         this->mCore.runtime.logWarn(
@@ -248,7 +413,7 @@ namespace LOICollection::data::sync::service_detail {
         );
     }
 
-    bool SyncControl::startElectionLocked() {
+    bool SyncControl::Impl::startElectionLocked() {
         auto self = this->mCore.config.nodeId;
         auto newTerm = this->mPreVoteTerm > this->mTerm ? this->mPreVoteTerm : this->mTerm + 1;
         if (this->mElectionStateCorrupt || !this->persistElectionStateLocked(newTerm, self)) {
@@ -273,7 +438,7 @@ namespace LOICollection::data::sync::service_detail {
         return true;
     }
 
-    SyncMessage SyncControl::preVoteRequestMessageLocked() {
+    SyncMessage SyncControl::Impl::preVoteRequestMessageLocked() {
         SyncMessage message;
         auto self = this->mCore.config.nodeId;
         auto key = this->localLogKeyLocked();
@@ -285,7 +450,7 @@ namespace LOICollection::data::sync::service_detail {
         return message;
     }
 
-    SyncMessage SyncControl::voteRequestMessageLocked() {
+    SyncMessage SyncControl::Impl::voteRequestMessageLocked() {
         SyncMessage message;
         auto self = this->mCore.config.nodeId;
         auto key = this->localLogKeyLocked();
@@ -302,7 +467,7 @@ namespace LOICollection::data::sync::service_detail {
         return message;
     }
 
-    std::unordered_set<NodeId> SyncControl::liveNodes() {
+    std::unordered_set<NodeId> SyncControl::Impl::liveNodes() {
         std::unordered_set<NodeId> live;
         if (this->mLink) {
             for (auto const& conn : this->mLink->connectionSnapshot())
@@ -313,7 +478,7 @@ namespace LOICollection::data::sync::service_detail {
         return live;
     }
 
-    std::map<OriginId, Seq> SyncControl::localAppliedMinLocked() {
+    std::map<OriginId, Seq> SyncControl::Impl::localAppliedMinLocked() {
         std::map<OriginId, Seq> out;
         for (auto dataset : this->mCore.runtime.datasets()) {
             if (!dataset)
@@ -337,7 +502,7 @@ namespace LOICollection::data::sync::service_detail {
         return out;
     }
 
-    void SyncControl::becomeLeaderLocked() {
+    void SyncControl::Impl::becomeLeaderLocked() {
         this->mRole = Role::Leader;
         this->mLeaderId = this->mCore.config.nodeId;
         this->mLastKnownLeader = this->mCore.config.nodeId;
@@ -364,7 +529,7 @@ namespace LOICollection::data::sync::service_detail {
         );
     }
 
-    bool SyncControl::stepDownLocked(std::uint64_t newTerm) {
+    bool SyncControl::Impl::stepDownLocked(std::uint64_t newTerm) {
         if (newTerm > this->mTerm) {
             if (!this->persistElectionStateLocked(newTerm, 0))
                 return false;
@@ -383,7 +548,7 @@ namespace LOICollection::data::sync::service_detail {
         return true;
     }
 
-    SyncMessage SyncControl::heartbeatMessageLocked() const {
+    SyncMessage SyncControl::Impl::heartbeatMessageLocked() const {
         SyncMessage message;
         message.term = this->mTerm;
         message.epoch = this->mEpoch;
@@ -395,7 +560,7 @@ namespace LOICollection::data::sync::service_detail {
         return message;
     }
 
-    std::vector<Task> SyncControl::tick(std::int64_t now) {
+    std::vector<Task> SyncControl::Impl::tick(std::int64_t now) {
         std::vector<Task> tasks;
         std::lock_guard lock(this->mControlMutex);
 
@@ -564,7 +729,7 @@ namespace LOICollection::data::sync::service_detail {
         return tasks;
     }
 
-    std::int64_t SyncControl::nextDeadline(std::int64_t) {
+    std::int64_t SyncControl::Impl::nextDeadline(std::int64_t) {
         std::lock_guard lock(this->mControlMutex);
         if (this->mRole == Role::Leader) {
             auto next = this->mLastHeartbeat + this->mCore.config.election.heartbeatMs;
@@ -575,46 +740,46 @@ namespace LOICollection::data::sync::service_detail {
         return this->mElectionDeadline;
     }
 
-    bool SyncControl::leaderKnown() {
+    bool SyncControl::Impl::leaderKnown() {
         std::lock_guard lock(this->mControlMutex);
         if (this->mRole == Role::Leader)
             return this->ensureLeaderLeaseLocked();
         return this->mLeaderId != 0;
     }
 
-    bool SyncControl::isLeader() {
+    bool SyncControl::Impl::isLeader() {
         std::lock_guard lock(this->mControlMutex);
         return this->ensureLeaderLeaseLocked();
     }
 
-    NodeId SyncControl::leaderId() {
+    NodeId SyncControl::Impl::leaderId() {
         std::lock_guard lock(this->mControlMutex);
         (void)this->ensureLeaderLeaseLocked();
         return this->mLeaderId;
     }
 
-    std::int64_t SyncControl::startedAt() const noexcept {
+    std::int64_t SyncControl::Impl::startedAt() const noexcept {
         return this->mStartedAt;
     }
 
-    NodeId SyncControl::temporaryParent() {
+    NodeId SyncControl::Impl::temporaryParent() {
         std::lock_guard lock(this->mControlMutex);
         return this->mTempParent;
     }
 
-    std::unordered_map<OriginId, Seq> SyncControl::trimAdvice() {
+    std::unordered_map<OriginId, Seq> SyncControl::Impl::trimAdvice() {
         std::lock_guard lock(this->mControlMutex);
         return {this->mTrimAdvice.begin(), this->mTrimAdvice.end()};
     }
 
-    void SyncControl::stamp(SyncMessage& message) {
+    void SyncControl::Impl::stamp(SyncMessage& message) {
         std::lock_guard lock(this->mControlMutex);
         message.term = this->mTerm;
         message.epoch = this->mEpoch;
         message.leaderId = this->mLeaderId;
     }
 
-    SyncMessage SyncControl::readyMessage() {
+    SyncMessage SyncControl::Impl::readyMessage() {
         SyncMessage ready;
         std::lock_guard lock(this->mControlMutex);
         ready.term = this->mTerm;
@@ -623,7 +788,7 @@ namespace LOICollection::data::sync::service_detail {
         return ready;
     }
 
-    SyncMessage SyncControl::spineAttachMessage() {
+    SyncMessage SyncControl::Impl::spineAttachMessage() {
         SyncMessage attach;
         std::lock_guard lock(this->mControlMutex);
         attach.term = this->mTerm;
@@ -632,7 +797,7 @@ namespace LOICollection::data::sync::service_detail {
         return attach;
     }
 
-    std::vector<Task> SyncControl::connectionReadyTasks() {
+    std::vector<Task> SyncControl::Impl::connectionReadyTasks() {
         std::lock_guard lock(this->mControlMutex);
         std::vector<Task> tasks;
         for (auto const& [node, announce] : this->mIdentityAnnounces) {
@@ -652,7 +817,7 @@ namespace LOICollection::data::sync::service_detail {
         return tasks;
     }
 
-    void SyncControl::announceSelf() {
+    void SyncControl::Impl::announceSelf() {
         if (!this->mLink)
             return;
         SyncMessage announce;
@@ -665,7 +830,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mLink->broadcast(MessageType::IdentityAnnounce, announce);
     }
 
-    void SyncControl::handleIdentityAnnounce(
+    void SyncControl::Impl::handleIdentityAnnounce(
         std::shared_ptr<Connection> const& conn, SyncMessage const& message
     ) {
         (void)conn;
@@ -739,7 +904,7 @@ namespace LOICollection::data::sync::service_detail {
             this->mLink->broadcast(MessageType::IdentityAnnounce, message);
     }
 
-    bool SyncControl::validLeaderProofsLocked(SyncMessage const& message) const {
+    bool SyncControl::Impl::validLeaderProofsLocked(SyncMessage const& message) const {
         std::unordered_set<NodeId> seen;
         for (auto const& proof : message.proofs) {
             if (proof.voter == 0 || !this->mCore.isAllowedNode(proof.voter))
@@ -759,7 +924,7 @@ namespace LOICollection::data::sync::service_detail {
         return false;
     }
 
-    void SyncControl::handleReady(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncControl::Impl::handleReady(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.sourceNode == 0 || message.sourceNode != message.nodeId
             || !this->mCore.isAllowedNode(message.nodeId)) {
             this->mCore.warnThrottled(
@@ -770,7 +935,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    void SyncControl::handlePreVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncControl::Impl::handlePreVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.sourceNode == 0 || message.sourceNode != message.nodeId
             || message.nodeId == this->mCore.config.nodeId
             || !this->mCore.isAllowedNode(message.nodeId)) {
@@ -821,7 +986,7 @@ namespace LOICollection::data::sync::service_detail {
             this->mLink->sendRouted(message.nodeId, MessageType::PreVoteResponse, response);
     }
 
-    void SyncControl::handlePreVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncControl::Impl::handlePreVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.sourceNode == 0 || message.sourceNode != message.nodeId
             || message.nodeId == this->mCore.config.nodeId
             || !this->mCore.isAllowedNode(message.nodeId)) {
@@ -886,7 +1051,7 @@ namespace LOICollection::data::sync::service_detail {
                 this->mLink->broadcast(task.type, task.message);
     }
 
-    void SyncControl::handleVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncControl::Impl::handleVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.sourceNode == 0 || message.sourceNode != message.nodeId
             || message.nodeId == this->mCore.config.nodeId
             || !this->mCore.isAllowedNode(message.nodeId)) {
@@ -970,7 +1135,7 @@ namespace LOICollection::data::sync::service_detail {
             this->mLink->sendRouted(message.nodeId, MessageType::VoteResponse, response);
     }
 
-    void SyncControl::handleVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncControl::Impl::handleVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.sourceNode == 0 || message.sourceNode != message.nodeId
             || message.nodeId == this->mCore.config.nodeId
             || !this->mCore.isAllowedNode(message.nodeId)) {
@@ -1030,7 +1195,7 @@ namespace LOICollection::data::sync::service_detail {
                 this->mLink->broadcast(task.type, task.message);
     }
 
-    void SyncControl::handleHeartbeat(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncControl::Impl::handleHeartbeat(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.sourceNode == 0 || message.nodeId != message.sourceNode
             || message.leaderId != message.sourceNode
             || message.sourceNode == this->mCore.config.nodeId
@@ -1107,7 +1272,7 @@ namespace LOICollection::data::sync::service_detail {
             this->logLeaderChange(previousLeader, message.leaderId, seenTerm, false);
     }
 
-    void SyncControl::handleHeartbeatAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncControl::Impl::handleHeartbeatAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.sourceNode == 0 || message.nodeId == 0
             || message.sourceNode == this->mCore.config.nodeId
             || message.nodeId == this->mCore.config.nodeId
@@ -1155,7 +1320,7 @@ namespace LOICollection::data::sync::service_detail {
             this->mLink->sendRouted(upstream, MessageType::HeartbeatAck, forwarded);
     }
 
-    void SyncControl::handleSpineAttach(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncControl::Impl::handleSpineAttach(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.sourceNode == 0 || message.sourceNode != message.nodeId
             || !this->mCore.isAllowedNode(message.nodeId)) {
             this->mCore.warnThrottled(
@@ -1184,7 +1349,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mLink->sendReply(conn, MessageType::SpineAck, ack, message);
     }
 
-    void SyncControl::handleSpineAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncControl::Impl::handleSpineAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.sourceNode == 0 || message.nodeId != message.sourceNode
             || !this->mCore.isAllowedNode(message.nodeId)) {
             this->mCore.warnThrottled(
@@ -1202,7 +1367,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mTempParent = message.nodeId;
     }
 
-    void SyncControl::requestFence(std::string const& xuid) {
+    void SyncControl::Impl::requestFence(std::string const& xuid) {
         if (!this->fenceEnabled() || xuid.empty() || !this->mLink)
             return;
         auto now = this->mCore.nowMs();
@@ -1278,7 +1443,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mLink->broadcast(MessageType::FencePrepare, prepare);
     }
 
-    void SyncControl::replyFenceLocked(
+    void SyncControl::Impl::replyFenceLocked(
         std::shared_ptr<Connection> const& conn, SyncMessage const& request,
         std::vector<Task>& tasks, bool granted, std::uint64_t fence,
         std::map<OriginId, Seq> watermark
@@ -1297,7 +1462,7 @@ namespace LOICollection::data::sync::service_detail {
         tasks.push_back(Task{ {}, request.sourceNode, MessageType::FencePromise, std::move(response) });
     }
 
-    void SyncControl::handleFencePrepare(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncControl::Impl::handleFencePrepare(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (!this->fenceEnabled())
             return;
         if (message.sourceNode == 0 || message.sourceNode != message.nodeId
@@ -1398,7 +1563,7 @@ namespace LOICollection::data::sync::service_detail {
             this->mLink->sendRouted(message.nodeId, MessageType::FencePromise, promise);
     }
 
-    void SyncControl::handleFencePromise(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncControl::Impl::handleFencePromise(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (!this->fenceEnabled())
             return;
         if (message.sourceNode == 0 || message.sourceNode != message.nodeId
@@ -1463,7 +1628,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mLink->broadcast(MessageType::FenceGrant, commit);
     }
 
-    void SyncControl::handleFenceGrant(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncControl::Impl::handleFenceGrant(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (!this->fenceEnabled())
             return;
         if (message.sourceNode == 0 || message.sourceNode != message.nodeId
@@ -1506,7 +1671,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    SyncControl::FenceState SyncControl::fenceState(std::string const& xuid) {
+    SyncControl::FenceState SyncControl::Impl::fenceState(std::string const& xuid) {
         std::lock_guard lock(this->mControlMutex);
         FenceState state;
         auto it = this->mFences.find(xuid);
@@ -1519,7 +1684,7 @@ namespace LOICollection::data::sync::service_detail {
         return state;
     }
 
-    void SyncControl::loadFencesLocked() {
+    void SyncControl::Impl::loadFencesLocked() {
         auto path = this->mCore.runtime.dataDir() / "fences.txt";
         std::ifstream input(path);
         if (!input)
@@ -1532,7 +1697,7 @@ namespace LOICollection::data::sync::service_detail {
                 this->mFences[xuid] = { fence, holder };
     }
 
-    void SyncControl::saveFencesLocked() {
+    void SyncControl::Impl::saveFencesLocked() {
         auto path = this->mCore.runtime.dataDir() / "fences.txt";
         std::ofstream output(path, std::ios::trunc);
         if (!output)
@@ -1541,7 +1706,7 @@ namespace LOICollection::data::sync::service_detail {
             output << xuid << ' ' << entry.first << ' ' << entry.second << '\n';
     }
 
-    void SyncControl::persistFenceLocked(std::string const& xuid, std::uint64_t fence, NodeId holder) {
+    void SyncControl::Impl::persistFenceLocked(std::string const& xuid, std::uint64_t fence, NodeId holder) {
         auto it = this->mFences.find(xuid);
         if (it != this->mFences.end()) {
             if (it->second.first > fence)
@@ -1557,7 +1722,7 @@ namespace LOICollection::data::sync::service_detail {
         this->saveFencesLocked();
     }
 
-    void SyncControl::recordOnlineConnections(
+    void SyncControl::Impl::recordOnlineConnections(
         std::vector<std::shared_ptr<Connection>> const& conns, std::int64_t now
     ) {
         std::lock_guard lock(this->mControlMutex);
@@ -1566,12 +1731,12 @@ namespace LOICollection::data::sync::service_detail {
                 this->mLastOnlineAt[conn->nodeId] = now;
     }
 
-    std::unordered_map<NodeId, std::int64_t> SyncControl::lastOnlineSnapshot() {
+    std::unordered_map<NodeId, std::int64_t> SyncControl::Impl::lastOnlineSnapshot() {
         std::lock_guard lock(this->mControlMutex);
         return this->mLastOnlineAt;
     }
 
-    SyncControl::Presence SyncControl::clusterPresence() {
+    SyncControl::Presence SyncControl::Impl::clusterPresence() {
         Presence presence;
         auto conns = this->mLink ? this->mLink->connectionSnapshot()
                                  : std::vector<std::shared_ptr<Connection>>{};
@@ -1590,7 +1755,7 @@ namespace LOICollection::data::sync::service_detail {
         return presence;
     }
 
-    std::string SyncControl::onlineText() {
+    std::string SyncControl::Impl::onlineText() {
         auto presence = this->clusterPresence();
         auto total = this->mCore.config.nodes.empty() ? std::size_t{ 1 } : this->mCore.config.nodes.size();
         std::string text = std::to_string(presence.online) + "/" + std::to_string(total);
@@ -1603,7 +1768,7 @@ namespace LOICollection::data::sync::service_detail {
         return text;
     }
 
-    void SyncControl::logLeaderChange(NodeId previous, NodeId current, std::uint64_t term, bool self) {
+    void SyncControl::Impl::logLeaderChange(NodeId previous, NodeId current, std::uint64_t term, bool self) {
         std::string message = previous == 0
             ? "DatabaseSync discovered leader node " + std::to_string(current)
             : "DatabaseSync leader changed from node " + std::to_string(previous)
@@ -1615,7 +1780,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mCore.runtime.logInfo(message);
     }
 
-    void SyncControl::logClusterProbe() {
+    void SyncControl::Impl::logClusterProbe() {
         NodeId leader = 0;
         NodeId parent = 0;
         NodeId tempParent = 0;
@@ -1660,7 +1825,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mCore.runtime.logInfo(message);
     }
 
-    std::vector<std::pair<NodeId, NodeId>> SyncControl::treeSnapshot() {
+    std::vector<std::pair<NodeId, NodeId>> SyncControl::Impl::treeSnapshot() {
         std::vector<std::pair<NodeId, NodeId>> edges;
         for (auto const& node : this->mCore.config.nodes) {
             auto parent = this->mCore.topology.parentOf(node.id);
@@ -1670,7 +1835,7 @@ namespace LOICollection::data::sync::service_detail {
         return edges;
     }
 
-    void SyncControl::neighborNodes(NodeId& parent, NodeId& backup, std::unordered_set<NodeId>& children) {
+    void SyncControl::Impl::neighborNodes(NodeId& parent, NodeId& backup, std::unordered_set<NodeId>& children) {
         std::lock_guard lock(this->mControlMutex);
         auto parentId = this->mCore.topology.parentOf(this->mCore.config.nodeId);
         parent = this->mTempParent != 0 ? this->mTempParent : parentId.value_or(0);
@@ -1680,4 +1845,164 @@ namespace LOICollection::data::sync::service_detail {
         for (auto child : this->mCore.topology.childrenOf(this->mCore.config.nodeId))
             children.insert(child);
     }
+
+    SyncControl::SyncControl(SyncCore& core) : mImpl(makeOwned<Impl>(core)) {}
+    SyncControl::~SyncControl() = default;
+
+    void SyncControl::bind(SyncLink& link) {
+        this->mImpl->bind(link);
+    }
+
+    void SyncControl::reset() {
+        this->mImpl->reset();
+    }
+
+    std::vector<Task> SyncControl::tick(std::int64_t now) {
+        return this->mImpl->tick(now);
+    }
+
+    std::int64_t SyncControl::nextDeadline(std::int64_t now) {
+        return this->mImpl->nextDeadline(now);
+    }
+
+    bool SyncControl::leaderKnown() {
+        return this->mImpl->leaderKnown();
+    }
+
+    bool SyncControl::isLeader() {
+        return this->mImpl->isLeader();
+    }
+
+    NodeId SyncControl::leaderId() {
+        return this->mImpl->leaderId();
+    }
+
+    std::int64_t SyncControl::startedAt() const noexcept {
+        return this->mImpl->startedAt();
+    }
+
+    void SyncControl::stamp(SyncMessage& message) {
+        this->mImpl->stamp(message);
+    }
+
+    SyncMessage SyncControl::readyMessage() {
+        return this->mImpl->readyMessage();
+    }
+
+    SyncMessage SyncControl::spineAttachMessage() {
+        return this->mImpl->spineAttachMessage();
+    }
+
+    std::vector<Task> SyncControl::connectionReadyTasks() {
+        return this->mImpl->connectionReadyTasks();
+    }
+
+    void SyncControl::handleReady(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleReady(conn, message);
+    }
+
+    void SyncControl::handlePreVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handlePreVoteRequest(conn, message);
+    }
+
+    void SyncControl::handlePreVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handlePreVoteResponse(conn, message);
+    }
+
+    void SyncControl::handleVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleVoteRequest(conn, message);
+    }
+
+    void SyncControl::handleVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleVoteResponse(conn, message);
+    }
+
+    void SyncControl::handleHeartbeat(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleHeartbeat(conn, message);
+    }
+
+    void SyncControl::handleHeartbeatAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleHeartbeatAck(conn, message);
+    }
+
+    void SyncControl::handleSpineAttach(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleSpineAttach(conn, message);
+    }
+
+    void SyncControl::handleSpineAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleSpineAck(conn, message);
+    }
+
+    void SyncControl::handleIdentityAnnounce(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleIdentityAnnounce(conn, message);
+    }
+
+    void SyncControl::announceSelf() {
+        this->mImpl->announceSelf();
+    }
+
+    void SyncControl::handleFencePrepare(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleFencePrepare(conn, message);
+    }
+
+    void SyncControl::handleFencePromise(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleFencePromise(conn, message);
+    }
+
+    void SyncControl::handleFenceGrant(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleFenceGrant(conn, message);
+    }
+
+    void SyncControl::requestFence(std::string const& xuid) {
+        this->mImpl->requestFence(xuid);
+    }
+
+    SyncControl::FenceState SyncControl::fenceState(std::string const& xuid) {
+        return this->mImpl->fenceState(xuid);
+    }
+
+    NodeId SyncControl::temporaryParent() {
+        return this->mImpl->temporaryParent();
+    }
+
+    std::unordered_map<OriginId, Seq> SyncControl::trimAdvice() {
+        return this->mImpl->trimAdvice();
+    }
+
+    bool SyncControl::fenceEnabled() const noexcept {
+        return this->mImpl->fenceEnabled();
+    }
+
+    void SyncControl::recordOnlineConnections(std::vector<std::shared_ptr<Connection>> const& conns, std::int64_t now) {
+        this->mImpl->recordOnlineConnections(conns, now);
+    }
+
+    std::unordered_map<NodeId, std::int64_t> SyncControl::lastOnlineSnapshot() {
+        return this->mImpl->lastOnlineSnapshot();
+    }
+
+    SyncControl::Presence SyncControl::clusterPresence() {
+        return this->mImpl->clusterPresence();
+    }
+
+    std::string SyncControl::onlineText() {
+        return this->mImpl->onlineText();
+    }
+
+    void SyncControl::logLeaderChange(NodeId previous, NodeId current, std::uint64_t term, bool self) {
+        this->mImpl->logLeaderChange(previous, current, term, self);
+    }
+
+    void SyncControl::logClusterProbe() {
+        this->mImpl->logClusterProbe();
+    }
+
+    std::vector<std::pair<NodeId, NodeId>> SyncControl::treeSnapshot() {
+        return this->mImpl->treeSnapshot();
+    }
+
+    void SyncControl::neighborNodes(NodeId& parent, NodeId& backup, std::unordered_set<NodeId>& children) {
+        this->mImpl->neighborNodes(parent, backup, children);
+    }
+
 }

@@ -5,19 +5,19 @@
 #include "LOICollectionA/data/sync/SyncClock.h"
 
 namespace LOICollection::data::sync {
-    namespace {
+    namespace hlc_detail {
         RealSyncClock const& defaultClock() {
             static RealSyncClock clock;
             return clock;
         }
     }
 
-    HlcClock::HlcClock(Hlc initial) : mLast(initial), mClock(&defaultClock()) {}
+    HlcClock::HlcClock(Hlc initial) : mLast(initial), mClock(&hlc_detail::defaultClock()) {}
 
     HlcClock::HlcClock(ISyncClock const& clock, Hlc initial) : mLast(initial), mClock(&clock) {}
 
     std::int64_t HlcClock::nowMilliseconds() noexcept {
-        return defaultClock().wallMs();
+        return hlc_detail::defaultClock().wallMs();
     }
 
     Hlc HlcClock::next() {

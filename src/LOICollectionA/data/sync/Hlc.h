@@ -4,6 +4,7 @@
 #include <mutex>
 
 #include "LOICollectionA/base/Macro.h"
+#include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sync/SyncTypes.h"
 
 namespace LOICollection::data::sync {
@@ -25,6 +26,6 @@ namespace LOICollection::data::sync {
     private:
         mutable std::mutex mMutex;
         Hlc mLast;
-        ISyncClock const* mClock = nullptr;
+        observer<ISyncClock const> mClock{};
     };
 }

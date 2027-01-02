@@ -1,12 +1,21 @@
+#include <atomic>
 #include <chrono>
 #include <exception>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
+#include <asio.hpp>
+#include <asio/thread_pool.hpp>
+
+#include "LOICollectionA/base/Ownership.h"
 #include "LOICollectionA/data/sync/internal/SyncAsioExecutor.h"
 
 namespace LOICollection::data::sync::service_detail {
-    namespace {
+    namespace executor_detail {
         class AsioTimer final : public ITimer, public std::enable_shared_from_this<AsioTimer> {
         public:
             AsioTimer(asio::io_context& io, std::function<void()> fn)
@@ -48,43 +57,57 @@ namespace LOICollection::data::sync::service_detail {
         };
     }
 
+    struct AsioExecutor::Impl {
+        asio::io_context mIo;
+        std::unique_ptr<asio::executor_work_guard<asio::io_context::executor_type>> mWork;
+        std::shared_ptr<asio::thread_pool> mWorkers;
+        std::vector<std::thread> mIoThreads;
+        std::mutex mMutex;
+        int mIoThreadCount = 2;
+        int mWorkerThreadCount = 4;
+        bool mStarted = false;
+
+        Impl(int ioThreads, int workerThreads)
+            : mIoThreadCount(ioThreads > 0 ? ioThreads : 2),
+              mWorkerThreadCount(workerThreads > 0 ? workerThreads : 4) {}
+    };
+
     AsioExecutor::AsioExecutor(int ioThreads, int workerThreads)
-        : mIoThreadCount(ioThreads > 0 ? ioThreads : 2),
-          mWorkerThreadCount(workerThreads > 0 ? workerThreads : 4) {}
+        : mImpl(makeOwned<Impl>(ioThreads, workerThreads)) {}
 
     AsioExecutor::~AsioExecutor() {
         this->stop();
     }
 
     ll::Expected<void> AsioExecutor::start() {
-        std::lock_guard lock(this->mMutex);
-        if (this->mStarted)
+        std::lock_guard lock(this->mImpl->mMutex);
+        if (this->mImpl->mStarted)
             return {};
         try {
-            this->mIo.restart();
-            this->mWork = std::make_unique<asio::executor_work_guard<asio::io_context::executor_type>>(
-                asio::make_work_guard(this->mIo)
+            this->mImpl->mIo.restart();
+            this->mImpl->mWork = std::make_unique<asio::executor_work_guard<asio::io_context::executor_type>>(
+                asio::make_work_guard(this->mImpl->mIo)
             );
-            this->mWorkers = std::make_shared<asio::thread_pool>(
-                static_cast<std::size_t>(this->mWorkerThreadCount)
+            this->mImpl->mWorkers = std::make_shared<asio::thread_pool>(
+                static_cast<std::size_t>(this->mImpl->mWorkerThreadCount)
             );
-            for (int i = 0; i < this->mIoThreadCount; ++i)
-                this->mIoThreads.emplace_back([this]() -> void { this->mIo.run(); });
-            this->mStarted = true;
+            for (int i = 0; i < this->mImpl->mIoThreadCount; ++i)
+                this->mImpl->mIoThreads.emplace_back([this]() -> void { this->mImpl->mIo.run(); });
+            this->mImpl->mStarted = true;
         } catch (std::exception const& e) {
-            if (this->mWork)
-                this->mWork->reset();
-            this->mIo.stop();
-            for (auto& thread : this->mIoThreads)
+            if (this->mImpl->mWork)
+                this->mImpl->mWork->reset();
+            this->mImpl->mIo.stop();
+            for (auto& thread : this->mImpl->mIoThreads)
                 if (thread.joinable())
                     thread.join();
-            this->mIoThreads.clear();
-            if (this->mWorkers) {
-                this->mWorkers->join();
-                this->mWorkers.reset();
+            this->mImpl->mIoThreads.clear();
+            if (this->mImpl->mWorkers) {
+                this->mImpl->mWorkers->join();
+                this->mImpl->mWorkers.reset();
             }
-            this->mWork.reset();
-            this->mStarted = false;
+            this->mImpl->mWork.reset();
+            this->mImpl->mStarted = false;
             return ll::makeStringError(std::string("database sync executor start failed: ") + e.what());
         }
         return {};
@@ -94,44 +117,44 @@ namespace LOICollection::data::sync::service_detail {
         std::vector<std::thread> ioThreads;
         std::shared_ptr<asio::thread_pool> workers;
         {
-            std::lock_guard lock(this->mMutex);
-            if (!this->mStarted && !this->mWork && !this->mWorkers)
+            std::lock_guard lock(this->mImpl->mMutex);
+            if (!this->mImpl->mStarted && !this->mImpl->mWork && !this->mImpl->mWorkers)
                 return;
-            if (this->mWork)
-                this->mWork->reset();
-            this->mIo.stop();
-            ioThreads = std::move(this->mIoThreads);
-            this->mIoThreads.clear();
-            workers = std::move(this->mWorkers);
-            this->mStarted = false;
+            if (this->mImpl->mWork)
+                this->mImpl->mWork->reset();
+            this->mImpl->mIo.stop();
+            ioThreads = std::move(this->mImpl->mIoThreads);
+            this->mImpl->mIoThreads.clear();
+            workers = std::move(this->mImpl->mWorkers);
+            this->mImpl->mStarted = false;
         }
         for (auto& thread : ioThreads)
             if (thread.joinable())
                 thread.join();
         if (workers)
             workers->join();
-        std::lock_guard lock(this->mMutex);
-        if (!this->mStarted)
-            this->mWork.reset();
+        std::lock_guard lock(this->mImpl->mMutex);
+        if (!this->mImpl->mStarted)
+            this->mImpl->mWork.reset();
     }
 
     void AsioExecutor::postWorker(std::function<void()> fn) {
         if (!fn)
             return;
-        std::lock_guard lock(this->mMutex);
-        if (!this->mStarted || !this->mWorkers)
+        std::lock_guard lock(this->mImpl->mMutex);
+        if (!this->mImpl->mStarted || !this->mImpl->mWorkers)
             return;
-        asio::post(*this->mWorkers, std::move(fn));
+        asio::post(*this->mImpl->mWorkers, std::move(fn));
     }
 
     void AsioExecutor::postIo(std::function<void()> fn) {
         if (!fn)
             return;
-        asio::post(this->mIo, std::move(fn));
+        asio::post(this->mImpl->mIo, std::move(fn));
     }
 
     std::shared_ptr<ITimer> AsioExecutor::schedule(std::int64_t delayMs, std::function<void()> fn) {
-        auto timer = std::make_shared<AsioTimer>(this->mIo, std::move(fn));
+        auto timer = std::make_shared<executor_detail::AsioTimer>(this->mImpl->mIo, std::move(fn));
         timer->arm(delayMs);
         return timer;
     }

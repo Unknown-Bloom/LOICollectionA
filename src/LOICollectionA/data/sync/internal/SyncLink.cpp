@@ -21,7 +21,7 @@
 #include "LOICollectionA/data/sync/internal/SyncTransport.h"
 
 namespace LOICollection::data::sync::service_detail {
-    namespace {
+    namespace link_detail {
         FramePriority priorityOf(MessageType type) {
             switch (type) {
                 case MessageType::Ready:
@@ -57,21 +57,148 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    SyncLink::SyncLink(SyncCore& core) : mCore(core) {}
+    using namespace link_detail;
 
-    void SyncLink::bind(SyncControl& control, SyncData& data) {
+    struct SyncLink::Impl {
+        explicit Impl(SyncCore& core);
+
+        void bind(SyncControl& control, SyncData& data);
+
+        ll::Expected<void> start();
+        void stop();
+        void accept(std::shared_ptr<ISyncSocket> socket, std::string const& remoteIp);
+
+        std::vector<std::shared_ptr<Connection>> connectionSnapshot();
+        std::shared_ptr<Connection> connectionFor(NodeId node);
+
+        void sendMessage(
+            std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage const& message
+        );
+        void sendMessage(
+            std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage&& message
+        );
+        void broadcast(MessageType type, SyncMessage const& message);
+        void sendRouted(NodeId target, MessageType type, SyncMessage const& message);
+        void sendReply(
+            std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage const& message,
+            SyncMessage const& request
+        );
+        void sendPackTo(std::shared_ptr<Connection> const& conn, std::string_view pack);
+        void broadcastPack(std::string const& pack);
+        void forwardPack(std::string const& pack, NodeId excludeNode);
+        void checkIdle(int64_t now);
+
+    private:
+        struct IpRateState {
+            double tokens = 16.0;
+            std::int64_t lastRefill = 0;
+            int failures = 0;
+            std::int64_t banUntil = 0;
+        };
+
+        bool readExactUntil(
+            ISyncSocket& socket, char* data, std::size_t size, std::int64_t deadline
+        );
+        bool readFrameImpl(
+            ISyncSocket& socket, std::int64_t deadline, int stallMs, bool refresh,
+            std::size_t maxBytes, std::string& out
+        );
+        bool readFrameDeadline(
+            ISyncSocket& socket, std::int64_t deadline,
+            std::size_t maxBytes, std::string& out
+        );
+        bool writeAll(ISyncSocket& socket, std::string_view data);
+        bool writeFrame(ISyncSocket& socket, std::string_view body);
+        bool sendPlain(ISyncSocket& socket, MessageType type, std::string_view payload);
+        bool readPlainDeadline(
+            ISyncSocket& socket, std::int64_t deadline,
+            std::size_t maxBytes, FrameData& out
+        );
+        int handshakeTimeoutBudgetMs() const noexcept;
+        bool markNonceUsed(std::array<std::uint8_t, 32> const& nonce);
+        bool checkPeerIdentityAllowed(NodeId peerId, std::array<std::uint8_t, 32> const& publicKey);
+        bool confirmPeerIdentity(NodeId peerId, std::array<std::uint8_t, 32> const& publicKey);
+        bool isIpBanned(std::string const& ip);
+        bool checkIngressRateLimit(std::string const& ip);
+        void recordAuthFailure(std::string const& ip);
+        void recordAuthSuccess(std::string const& ip);
+        bool responderHandshake(
+            ISyncSocket& socket, NodeId& remoteNode, SecureSession& session
+        );
+        bool initiatorHandshake(
+            ISyncSocket& socket, NodeId expectedNode, SecureSession& session
+        );
+
+        void handleAccept(std::shared_ptr<ISyncSocket> socket, std::string const& remoteIp);
+        void startMaintenance();
+        void maintenance();
+        void pruneBackupConnections();
+        void dialNode(NodeId target);
+        void handshakeInitiator(std::shared_ptr<Connection> conn);
+        void handshakeResponder(std::shared_ptr<Connection> conn, std::string remoteIp);
+        bool tryBeginHandshake(std::string const& ip);
+        void endHandshake(std::string const& ip);
+        void attachConnection(std::shared_ptr<Connection> conn);
+        void onConnectionReady(std::shared_ptr<Connection> const& conn);
+        void onConnectionClosed(std::shared_ptr<Connection> const& conn);
+        void startRead(std::shared_ptr<Connection> conn);
+        void continueReadHeader(std::shared_ptr<Connection> conn);
+        void continueReadBody(std::shared_ptr<Connection> conn);
+        void armReadTimer(std::shared_ptr<Connection> conn, int timeoutMs);
+        void handleFrame(std::shared_ptr<Connection> conn, FrameData frame);
+        void dispatchMessage(
+            std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage const& message
+        );
+        void dispatchOffload(
+            std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage message
+        );
+        void forwardMessage(
+            std::shared_ptr<Connection> const& ingress, MessageType type, SyncMessage const& message
+        );
+        void sendEncoded(std::shared_ptr<Connection> const& conn, MessageType type, std::string_view payload);
+        void startWrite(std::shared_ptr<Connection> conn);
+        void pumpWrite(std::shared_ptr<Connection> conn);
+        void armWriteTimer(std::shared_ptr<Connection> conn, int timeoutMs);
+        bool isControlMessage(MessageType type) const noexcept;
+        std::vector<std::shared_ptr<Connection>> neighborsExcept(NodeId node);
+
+        SyncCore& mCore;
+        observer<SyncControl> mControl{};
+        observer<SyncData> mData{};
+
+        std::mutex mConnMutex;
+        std::unordered_map<NodeId, std::shared_ptr<Connection>> mConnections;
+        std::unordered_set<NodeId> mDialing;
+        std::int64_t mParentMissingSince = 0;
+
+        std::shared_ptr<ITimer> mMaintenanceTimer;
+        std::mutex mMaintenanceTimerMutex;
+
+        std::mutex mHandshakeMutex;
+        int mActiveHandshakes = 0;
+        std::unordered_map<std::string, int> mHandshakeByIp;
+
+        std::mutex mRateMutex;
+        std::unordered_map<std::string, IpRateState> mIpStates;
+        std::mutex mNonceMutex;
+        std::unordered_map<std::string, std::int64_t> mSeenNonces;
+    };
+
+    SyncLink::Impl::Impl(SyncCore& core) : mCore(core) {}
+
+    void SyncLink::Impl::bind(SyncControl& control, SyncData& data) {
         this->mControl = &control;
         this->mData = &data;
     }
 
-    ll::Expected<void> SyncLink::start() {
+    ll::Expected<void> SyncLink::Impl::start() {
         if (!this->mCore.executor || !this->mCore.transport)
             return ll::makeStringError("database sync transport is not available");
         this->startMaintenance();
         return {};
     }
 
-    void SyncLink::stop() {
+    void SyncLink::Impl::stop() {
         if (this->mCore.stopping.exchange(true))
             return;
         this->mCore.running.store(false);
@@ -105,7 +232,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mCore.nextMessageId.store(0);
     }
 
-    std::vector<std::shared_ptr<Connection>> SyncLink::connectionSnapshot() {
+    std::vector<std::shared_ptr<Connection>> SyncLink::Impl::connectionSnapshot() {
         std::vector<std::shared_ptr<Connection>> out;
         std::lock_guard lock(this->mConnMutex);
         out.reserve(this->mConnections.size());
@@ -117,7 +244,7 @@ namespace LOICollection::data::sync::service_detail {
         return out;
     }
 
-    std::shared_ptr<Connection> SyncLink::connectionFor(NodeId node) {
+    std::shared_ptr<Connection> SyncLink::Impl::connectionFor(NodeId node) {
         std::lock_guard lock(this->mConnMutex);
         auto it = this->mConnections.find(node);
         if (it == this->mConnections.end() || !it->second || !it->second->alive.load())
@@ -125,7 +252,7 @@ namespace LOICollection::data::sync::service_detail {
         return it->second;
     }
 
-    std::vector<std::shared_ptr<Connection>> SyncLink::neighborsExcept(NodeId node) {
+    std::vector<std::shared_ptr<Connection>> SyncLink::Impl::neighborsExcept(NodeId node) {
         std::vector<std::shared_ptr<Connection>> out;
         std::lock_guard lock(this->mConnMutex);
         for (auto const& [id, conn] : this->mConnections) {
@@ -136,11 +263,11 @@ namespace LOICollection::data::sync::service_detail {
         return out;
     }
 
-    bool SyncLink::isControlMessage(MessageType type) const noexcept {
+    bool SyncLink::Impl::isControlMessage(MessageType type) const noexcept {
         return priorityOf(type) == FramePriority::Control;
     }
 
-    void SyncLink::accept(std::shared_ptr<ISyncSocket> socket, std::string const& remoteIp) {
+    void SyncLink::Impl::accept(std::shared_ptr<ISyncSocket> socket, std::string const& remoteIp) {
         if (!socket)
             return;
         if (!this->mCore.executor || this->mCore.stopping.load() || !this->mCore.running.load()) {
@@ -152,7 +279,7 @@ namespace LOICollection::data::sync::service_detail {
         });
     }
 
-    void SyncLink::handleAccept(std::shared_ptr<ISyncSocket> socket, std::string const& remoteIp) {
+    void SyncLink::Impl::handleAccept(std::shared_ptr<ISyncSocket> socket, std::string const& remoteIp) {
         if (!this->mCore.running.load() || this->mCore.stopping.load()) {
             if (socket)
                 socket->close();
@@ -171,7 +298,7 @@ namespace LOICollection::data::sync::service_detail {
         });
     }
 
-    bool SyncLink::tryBeginHandshake(std::string const& ip) {
+    bool SyncLink::Impl::tryBeginHandshake(std::string const& ip) {
         std::lock_guard lock(this->mHandshakeMutex);
         if (this->mActiveHandshakes >= this->mCore.config.maxConcurrentHandshakes)
             return false;
@@ -184,7 +311,7 @@ namespace LOICollection::data::sync::service_detail {
         return true;
     }
 
-    void SyncLink::endHandshake(std::string const& ip) {
+    void SyncLink::Impl::endHandshake(std::string const& ip) {
         std::lock_guard lock(this->mHandshakeMutex);
         if (this->mActiveHandshakes > 0)
             --this->mActiveHandshakes;
@@ -193,7 +320,7 @@ namespace LOICollection::data::sync::service_detail {
             this->mHandshakeByIp.erase(it);
     }
 
-    void SyncLink::handshakeResponder(std::shared_ptr<Connection> conn, std::string remoteIp) {
+    void SyncLink::Impl::handshakeResponder(std::shared_ptr<Connection> conn, std::string remoteIp) {
         conn->handshaking.store(true);
         NodeId remote = 0;
         bool ok = false;
@@ -224,7 +351,7 @@ namespace LOICollection::data::sync::service_detail {
         });
     }
 
-    void SyncLink::startMaintenance() {
+    void SyncLink::Impl::startMaintenance() {
         if (!this->mCore.running.load() || this->mCore.stopping.load() || !this->mCore.executor)
             return;
         auto timer = this->mCore.executor->schedule(10, [this]() -> void {
@@ -240,7 +367,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mMaintenanceTimer = std::move(timer);
     }
 
-    void SyncLink::maintenance() {
+    void SyncLink::Impl::maintenance() {
         auto selfId = this->mCore.config.nodeId;
         auto now = this->mCore.nowMs();
         auto parent = this->mCore.topology.parentOf(selfId);
@@ -294,7 +421,7 @@ namespace LOICollection::data::sync::service_detail {
             this->startMaintenance();
     }
 
-    void SyncLink::pruneBackupConnections() {
+    void SyncLink::Impl::pruneBackupConnections() {
         auto selfId = this->mCore.config.nodeId;
         auto tempParent = this->mControl ? this->mControl->temporaryParent() : NodeId{ 0 };
         for (auto const& conn : this->connectionSnapshot()) {
@@ -309,7 +436,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    void SyncLink::dialNode(NodeId target) {
+    void SyncLink::Impl::dialNode(NodeId target) {
         {
             std::lock_guard lock(this->mConnMutex);
             if (this->mDialing.contains(target) || this->mConnections.contains(target))
@@ -353,7 +480,7 @@ namespace LOICollection::data::sync::service_detail {
         );
     }
 
-    void SyncLink::handshakeInitiator(std::shared_ptr<Connection> conn) {
+    void SyncLink::Impl::handshakeInitiator(std::shared_ptr<Connection> conn) {
         conn->handshaking.store(true);
         bool ok = false;
         try {
@@ -387,7 +514,7 @@ namespace LOICollection::data::sync::service_detail {
         });
     }
 
-    void SyncLink::attachConnection(std::shared_ptr<Connection> conn) {
+    void SyncLink::Impl::attachConnection(std::shared_ptr<Connection> conn) {
         if (this->mCore.stopping.load() || !this->mCore.running.load()) {
             conn->close();
             return;
@@ -433,7 +560,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mCore.notify();
     }
 
-    void SyncLink::onConnectionReady(std::shared_ptr<Connection> const& conn) {
+    void SyncLink::Impl::onConnectionReady(std::shared_ptr<Connection> const& conn) {
         if (!this->mControl || !this->mData)
             return;
         SyncMessage ready = this->mControl->readyMessage();
@@ -452,7 +579,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mControl->announceSelf();
     }
 
-    void SyncLink::onConnectionClosed(std::shared_ptr<Connection> const& conn) {
+    void SyncLink::Impl::onConnectionClosed(std::shared_ptr<Connection> const& conn) {
         bool removed = false;
         {
             std::lock_guard lock(this->mConnMutex);
@@ -473,7 +600,7 @@ namespace LOICollection::data::sync::service_detail {
             );
     }
 
-    void SyncLink::sendEncoded(
+    void SyncLink::Impl::sendEncoded(
         std::shared_ptr<Connection> const& conn, MessageType type, std::string_view payload
     ) {
         if (!conn || !conn->alive.load() || !conn->ready.load())
@@ -504,7 +631,7 @@ namespace LOICollection::data::sync::service_detail {
             this->startWrite(conn);
     }
 
-    void SyncLink::sendMessage(
+    void SyncLink::Impl::sendMessage(
         std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage const& message
     ) {
         if (!conn || !conn->alive.load() || !conn->ready.load())
@@ -524,13 +651,13 @@ namespace LOICollection::data::sync::service_detail {
         this->sendEncoded(conn, type, *encoded);
     }
 
-    void SyncLink::sendMessage(
+    void SyncLink::Impl::sendMessage(
         std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage&& message
     ) {
         this->sendMessage(conn, type, static_cast<SyncMessage const&>(message));
     }
 
-    void SyncLink::broadcast(MessageType type, SyncMessage const& message) {
+    void SyncLink::Impl::broadcast(MessageType type, SyncMessage const& message) {
         SyncMessage out = message;
         out.sourceNode = this->mCore.config.nodeId;
         out.targetNode = 0;
@@ -548,7 +675,7 @@ namespace LOICollection::data::sync::service_detail {
             this->sendEncoded(conn, type, *encoded);
     }
 
-    void SyncLink::sendRouted(NodeId target, MessageType type, SyncMessage const& message) {
+    void SyncLink::Impl::sendRouted(NodeId target, MessageType type, SyncMessage const& message) {
         if (target == 0 || target == this->mCore.config.nodeId || this->mCore.stopping.load())
             return;
         SyncMessage out = message;
@@ -589,7 +716,7 @@ namespace LOICollection::data::sync::service_detail {
         this->sendEncoded(conn, type, *encoded);
     }
 
-    void SyncLink::sendReply(
+    void SyncLink::Impl::sendReply(
         std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage const& message,
         SyncMessage const& request
     ) {
@@ -608,7 +735,7 @@ namespace LOICollection::data::sync::service_detail {
         this->sendRouted(target, type, message);
     }
 
-    void SyncLink::sendPackTo(std::shared_ptr<Connection> const& conn, std::string_view pack) {
+    void SyncLink::Impl::sendPackTo(std::shared_ptr<Connection> const& conn, std::string_view pack) {
         if (!conn || !conn->alive.load() || !conn->ready.load())
             return;
         if (pack.size() + 64 > this->mCore.config.transport.maxFrameBytes) {
@@ -631,12 +758,12 @@ namespace LOICollection::data::sync::service_detail {
             this->startWrite(conn);
     }
 
-    void SyncLink::broadcastPack(std::string const& pack) {
+    void SyncLink::Impl::broadcastPack(std::string const& pack) {
         for (auto const& conn : this->connectionSnapshot())
             this->sendPackTo(conn, pack);
     }
 
-    void SyncLink::forwardPack(std::string const& pack, NodeId excludeNode) {
+    void SyncLink::Impl::forwardPack(std::string const& pack, NodeId excludeNode) {
         for (auto const& conn : this->connectionSnapshot()) {
             if (conn->nodeId == excludeNode)
                 continue;
@@ -644,7 +771,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    void SyncLink::forwardMessage(
+    void SyncLink::Impl::forwardMessage(
         std::shared_ptr<Connection> const& ingress, MessageType type, SyncMessage const& message
     ) {
         auto encoded = encodeMessage(message);
@@ -662,7 +789,7 @@ namespace LOICollection::data::sync::service_detail {
             this->sendEncoded(conn, type, *encoded);
     }
 
-    void SyncLink::startRead(std::shared_ptr<Connection> conn) {
+    void SyncLink::Impl::startRead(std::shared_ptr<Connection> conn) {
         if (!conn || !conn->alive.load() || this->mCore.stopping.load() || !this->mCore.executor)
             return;
         this->mCore.executor->postIo([this, conn]() -> void {
@@ -670,7 +797,7 @@ namespace LOICollection::data::sync::service_detail {
         });
     }
 
-    void SyncLink::armReadTimer(std::shared_ptr<Connection> conn, int timeoutMs) {
+    void SyncLink::Impl::armReadTimer(std::shared_ptr<Connection> conn, int timeoutMs) {
         if (!conn || !this->mCore.executor)
             return;
         auto timer = this->mCore.executor->schedule(timeoutMs, [this, conn]() -> void {
@@ -698,7 +825,7 @@ namespace LOICollection::data::sync::service_detail {
             previous->cancel();
     }
 
-    void SyncLink::continueReadHeader(std::shared_ptr<Connection> conn) {
+    void SyncLink::Impl::continueReadHeader(std::shared_ptr<Connection> conn) {
         if (!conn || !conn->alive.load() || this->mCore.stopping.load() || !this->mCore.running.load())
             return;
         if (!this->mCore.executor || !conn->socket)
@@ -749,7 +876,7 @@ namespace LOICollection::data::sync::service_detail {
         this->continueReadBody(conn);
     }
 
-    void SyncLink::continueReadBody(std::shared_ptr<Connection> conn) {
+    void SyncLink::Impl::continueReadBody(std::shared_ptr<Connection> conn) {
         if (!conn || !conn->alive.load() || this->mCore.stopping.load() || !this->mCore.running.load())
             return;
         if (!this->mCore.executor || !conn->socket)
@@ -797,7 +924,7 @@ namespace LOICollection::data::sync::service_detail {
         this->handleFrame(conn, FrameData{ MessageType::Error, std::move(body) });
     }
 
-    void SyncLink::handleFrame(std::shared_ptr<Connection> conn, FrameData frame) {
+    void SyncLink::Impl::handleFrame(std::shared_ptr<Connection> conn, FrameData frame) {
         FrameData opened;
         if (!conn->openFrom(frame.payload, opened)) {
             this->mCore.runtime.recordVerifyFailure();
@@ -878,7 +1005,7 @@ namespace LOICollection::data::sync::service_detail {
         this->dispatchOffload(conn, frame.type, std::move(message));
     }
 
-    void SyncLink::dispatchOffload(
+    void SyncLink::Impl::dispatchOffload(
         std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage message
     ) {
         this->mCore.postWorker([this, conn, type, message = std::move(message)]() -> void {
@@ -892,7 +1019,7 @@ namespace LOICollection::data::sync::service_detail {
         });
     }
 
-    void SyncLink::dispatchMessage(
+    void SyncLink::Impl::dispatchMessage(
         std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage const& message
     ) {
         switch (type) {
@@ -979,7 +1106,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    void SyncLink::startWrite(std::shared_ptr<Connection> conn) {
+    void SyncLink::Impl::startWrite(std::shared_ptr<Connection> conn) {
         if (!conn || !conn->alive.load() || this->mCore.stopping.load() || !this->mCore.executor)
             return;
         this->mCore.executor->postIo([this, conn]() -> void {
@@ -987,7 +1114,7 @@ namespace LOICollection::data::sync::service_detail {
         });
     }
 
-    void SyncLink::armWriteTimer(std::shared_ptr<Connection> conn, int timeoutMs) {
+    void SyncLink::Impl::armWriteTimer(std::shared_ptr<Connection> conn, int timeoutMs) {
         if (!conn || !this->mCore.executor)
             return;
         auto timer = this->mCore.executor->schedule(timeoutMs, [this, conn]() -> void {
@@ -1015,7 +1142,7 @@ namespace LOICollection::data::sync::service_detail {
             previous->cancel();
     }
 
-    void SyncLink::pumpWrite(std::shared_ptr<Connection> conn) {
+    void SyncLink::Impl::pumpWrite(std::shared_ptr<Connection> conn) {
         if (!conn || !conn->alive.load() || this->mCore.stopping.load() || !this->mCore.running.load())
             return;
         if (!this->mCore.executor || !conn->socket)
@@ -1062,7 +1189,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    void SyncLink::checkIdle(std::int64_t now) {
+    void SyncLink::Impl::checkIdle(std::int64_t now) {
         for (auto const& conn : this->connectionSnapshot()) {
             if (conn && conn->alive.load() && now - conn->lastSeen.load() > kIdleTimeoutMs) {
                 conn->close();
@@ -1071,7 +1198,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    bool SyncLink::readExactUntil(
+    bool SyncLink::Impl::readExactUntil(
         ISyncSocket& socket, char* data, std::size_t size, std::int64_t deadline
     ) {
         std::size_t got = 0;
@@ -1090,7 +1217,7 @@ namespace LOICollection::data::sync::service_detail {
         return true;
     }
 
-    bool SyncLink::readFrameImpl(
+    bool SyncLink::Impl::readFrameImpl(
         ISyncSocket& socket, std::int64_t deadline, int stallMs, bool refresh,
         std::size_t maxBytes, std::string& out
     ) {
@@ -1122,14 +1249,14 @@ namespace LOICollection::data::sync::service_detail {
         return true;
     }
 
-    bool SyncLink::readFrameDeadline(
+    bool SyncLink::Impl::readFrameDeadline(
         ISyncSocket& socket, std::int64_t deadline,
         std::size_t maxBytes, std::string& out
     ) {
         return this->readFrameImpl(socket, deadline, 0, false, maxBytes, out);
     }
 
-    bool SyncLink::writeAll(ISyncSocket& socket, std::string_view data) {
+    bool SyncLink::Impl::writeAll(ISyncSocket& socket, std::string_view data) {
         std::size_t sent = 0;
         auto deadline = this->mCore.nowMs() + kWriteStallMs;
         while (sent < data.size()) {
@@ -1148,18 +1275,18 @@ namespace LOICollection::data::sync::service_detail {
         return true;
     }
 
-    bool SyncLink::writeFrame(ISyncSocket& socket, std::string_view body) {
+    bool SyncLink::Impl::writeFrame(ISyncSocket& socket, std::string_view body) {
         std::string header;
         header.reserve(4);
         putU32(header, static_cast<std::uint32_t>(body.size()));
         return this->writeAll(socket, header) && this->writeAll(socket, body);
     }
 
-    bool SyncLink::sendPlain(ISyncSocket& socket, MessageType type, std::string_view payload) {
+    bool SyncLink::Impl::sendPlain(ISyncSocket& socket, MessageType type, std::string_view payload) {
         return this->writeFrame(socket, encodePlainBody(type, payload));
     }
 
-    bool SyncLink::readPlainDeadline(
+    bool SyncLink::Impl::readPlainDeadline(
         ISyncSocket& socket, std::int64_t deadline,
         std::size_t maxBytes, FrameData& out
     ) {
@@ -1173,12 +1300,12 @@ namespace LOICollection::data::sync::service_detail {
         return true;
     }
 
-    int SyncLink::handshakeTimeoutBudgetMs() const noexcept {
+    int SyncLink::Impl::handshakeTimeoutBudgetMs() const noexcept {
         int value = this->mCore.config.handshakeTimeoutMs >= 500 ? this->mCore.config.handshakeTimeoutMs : 8000;
         return std::min(value, kHandshakeStallMs);
     }
 
-    bool SyncLink::markNonceUsed(std::array<std::uint8_t, 32> const& nonce) {
+    bool SyncLink::Impl::markNonceUsed(std::array<std::uint8_t, 32> const& nonce) {
         auto now = this->mCore.nowMs();
         auto ttl = static_cast<std::int64_t>(this->mCore.handshakeClockSkewBudgetMs()) * 2;
         std::lock_guard lock(this->mNonceMutex);
@@ -1197,7 +1324,7 @@ namespace LOICollection::data::sync::service_detail {
         return true;
     }
 
-    bool SyncLink::checkPeerIdentityAllowed(NodeId peerId, std::array<std::uint8_t, 32> const& publicKey) {
+    bool SyncLink::Impl::checkPeerIdentityAllowed(NodeId peerId, std::array<std::uint8_t, 32> const& publicKey) {
         if (peerId == 0 || peerId == this->mCore.config.nodeId)
             return false;
         auto nodeCfg = this->mCore.config.findNode(peerId);
@@ -1214,7 +1341,7 @@ namespace LOICollection::data::sync::service_detail {
         return this->mCore.trustStore.verifyOrPin(peerId, publicKey, this->mCore.config.trustOnFirstUse, false);
     }
 
-    bool SyncLink::confirmPeerIdentity(NodeId peerId, std::array<std::uint8_t, 32> const& publicKey) {
+    bool SyncLink::Impl::confirmPeerIdentity(NodeId peerId, std::array<std::uint8_t, 32> const& publicKey) {
         auto nodeCfg = this->mCore.config.findNode(peerId);
         if (!nodeCfg)
             return false;
@@ -1232,7 +1359,7 @@ namespace LOICollection::data::sync::service_detail {
         return ok;
     }
 
-    bool SyncLink::isIpBanned(std::string const& ip) {
+    bool SyncLink::Impl::isIpBanned(std::string const& ip) {
         if (ip.empty())
             return false;
         std::lock_guard lock(this->mRateMutex);
@@ -1240,7 +1367,7 @@ namespace LOICollection::data::sync::service_detail {
         return it != this->mIpStates.end() && it->second.banUntil > this->mCore.nowMs();
     }
 
-    bool SyncLink::checkIngressRateLimit(std::string const& ip) {
+    bool SyncLink::Impl::checkIngressRateLimit(std::string const& ip) {
         if (ip.empty())
             return false;
         auto now = this->mCore.nowMs();
@@ -1272,7 +1399,7 @@ namespace LOICollection::data::sync::service_detail {
         return true;
     }
 
-    void SyncLink::recordAuthFailure(std::string const& ip) {
+    void SyncLink::Impl::recordAuthFailure(std::string const& ip) {
         if (ip.empty())
             return;
         auto now = this->mCore.nowMs();
@@ -1289,7 +1416,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    void SyncLink::recordAuthSuccess(std::string const& ip) {
+    void SyncLink::Impl::recordAuthSuccess(std::string const& ip) {
         if (ip.empty())
             return;
         auto now = this->mCore.nowMs();
@@ -1303,7 +1430,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    bool SyncLink::responderHandshake(
+    bool SyncLink::Impl::responderHandshake(
         ISyncSocket& socket, NodeId& remoteNode, SecureSession& session
     ) {
         auto deadline = this->mCore.nowMs() + this->handshakeTimeoutBudgetMs();
@@ -1409,7 +1536,7 @@ namespace LOICollection::data::sync::service_detail {
         return true;
     }
 
-    bool SyncLink::initiatorHandshake(
+    bool SyncLink::Impl::initiatorHandshake(
         ISyncSocket& socket, NodeId expectedNode, SecureSession& session
     ) {
         auto deadline = this->mCore.nowMs() + this->handshakeTimeoutBudgetMs();
@@ -1508,4 +1635,68 @@ namespace LOICollection::data::sync::service_detail {
         }
         return true;
     }
+
+    SyncLink::SyncLink(SyncCore& core) : mImpl(makeOwned<Impl>(core)) {}
+    SyncLink::~SyncLink() = default;
+
+    void SyncLink::bind(SyncControl& control, SyncData& data) {
+        this->mImpl->bind(control, data);
+    }
+
+    ll::Expected<void> SyncLink::start() {
+        return this->mImpl->start();
+    }
+
+    void SyncLink::stop() {
+        this->mImpl->stop();
+    }
+
+    void SyncLink::accept(std::shared_ptr<ISyncSocket> socket, std::string const& remoteIp) {
+        this->mImpl->accept(std::move(socket), remoteIp);
+    }
+
+    std::vector<std::shared_ptr<Connection>> SyncLink::connectionSnapshot() {
+        return this->mImpl->connectionSnapshot();
+    }
+
+    std::shared_ptr<Connection> SyncLink::connectionFor(NodeId node) {
+        return this->mImpl->connectionFor(node);
+    }
+
+    void SyncLink::sendMessage(std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage const& message) {
+        this->mImpl->sendMessage(conn, type, message);
+    }
+
+    void SyncLink::sendMessage(std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage&& message) {
+        this->mImpl->sendMessage(conn, type, std::move(message));
+    }
+
+    void SyncLink::broadcast(MessageType type, SyncMessage const& message) {
+        this->mImpl->broadcast(type, message);
+    }
+
+    void SyncLink::sendRouted(NodeId target, MessageType type, SyncMessage const& message) {
+        this->mImpl->sendRouted(target, type, message);
+    }
+
+    void SyncLink::sendReply(std::shared_ptr<Connection> const& conn, MessageType type, SyncMessage const& message, SyncMessage const& request) {
+        this->mImpl->sendReply(conn, type, message, request);
+    }
+
+    void SyncLink::sendPackTo(std::shared_ptr<Connection> const& conn, std::string_view pack) {
+        this->mImpl->sendPackTo(conn, pack);
+    }
+
+    void SyncLink::broadcastPack(std::string const& pack) {
+        this->mImpl->broadcastPack(pack);
+    }
+
+    void SyncLink::forwardPack(std::string const& pack, NodeId excludeNode) {
+        this->mImpl->forwardPack(pack, excludeNode);
+    }
+
+    void SyncLink::checkIdle(int64_t now) {
+        this->mImpl->checkIdle(now);
+    }
+
 }

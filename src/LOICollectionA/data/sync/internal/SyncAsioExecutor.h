@@ -1,13 +1,8 @@
 #pragma once
 
-#include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
-#include <mutex>
-#include <thread>
-#include <vector>
-
-#include <asio.hpp>
-#include <asio/thread_pool.hpp>
 
 #include "LOICollectionA/data/sync/internal/SyncExecutor.h"
 
@@ -24,14 +19,8 @@ namespace LOICollection::data::sync::service_detail {
         std::shared_ptr<ITimer> schedule(std::int64_t delayMs, std::function<void()> fn) override;
 
     private:
-        asio::io_context mIo;
-        std::unique_ptr<asio::executor_work_guard<asio::io_context::executor_type>> mWork;
-        std::shared_ptr<asio::thread_pool> mWorkers;
-        std::vector<std::thread> mIoThreads;
-        std::mutex mMutex;
-        int mIoThreadCount = 2;
-        int mWorkerThreadCount = 4;
-        bool mStarted = false;
+        struct Impl;
+        std::unique_ptr<Impl> mImpl;
     };
 
     class AsioExecutorFactory final : public ISyncExecutorFactory {

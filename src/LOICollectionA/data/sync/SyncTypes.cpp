@@ -4,7 +4,7 @@
 #include "LOICollectionA/data/sync/SyncTypes.h"
 
 namespace LOICollection::data::sync {
-    namespace {
+    namespace types_detail {
         std::uint64_t mix64(std::uint64_t value) noexcept {
             value ^= value >> 33;
             value *= 0xff51afd7ed558ccdULL;
@@ -27,7 +27,7 @@ namespace LOICollection::data::sync {
     std::uint64_t ownershipScore(
         std::string_view dataset, std::string_view table, std::string_view key, NodeId node
     ) noexcept {
-        std::uint64_t hash = hashText(dataset);
+        std::uint64_t hash = types_detail::hashText(dataset);
         hash ^= 0x1f;
         hash *= 1099511628211ULL;
         for (unsigned char byte : table) {
@@ -40,7 +40,7 @@ namespace LOICollection::data::sync {
             hash ^= byte;
             hash *= 1099511628211ULL;
         }
-        return mix64(mix64(hash) ^ (node + 0x9e3779b97f4a7c15ULL));
+        return types_detail::mix64(types_detail::mix64(hash) ^ (node + 0x9e3779b97f4a7c15ULL));
     }
 
     NodeId selectRowOwner(

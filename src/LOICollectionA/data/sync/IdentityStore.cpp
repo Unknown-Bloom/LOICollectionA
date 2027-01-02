@@ -1,9 +1,11 @@
-#include <chrono>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 
 #include <SQLiteCpp/SQLiteCpp.h>
@@ -14,36 +16,45 @@
 #include "LOICollectionA/data/sync/IdentityStore.h"
 
 namespace LOICollection::data::sync {
-    IdentityStore::IdentityStore() = default;
+    struct IdentityStore::Impl {
+        mutable std::shared_mutex mMapMutex;
+        std::unordered_map<std::string, std::string> mByUuid;
+        std::unordered_map<std::string, std::string> mByXuid;
+
+        mutable std::mutex mDbMutex;
+        std::unique_ptr<SQLite::Database> mDatabase;
+    };
+
+    IdentityStore::IdentityStore() : mImpl(makeOwned<Impl>()) {}
     IdentityStore::~IdentityStore() = default;
 
     ll::Expected<void> IdentityStore::open(std::filesystem::path const& path) {
-        std::lock_guard lock(this->mDbMutex);
+        std::lock_guard lock(this->mImpl->mDbMutex);
 
         std::error_code ec;
         if (path.has_parent_path())
             std::filesystem::create_directories(path.parent_path(), ec);
 
         try {
-            this->mDatabase = makeOwned<SQLite::Database>(
+            this->mImpl->mDatabase = makeOwned<SQLite::Database>(
                 path.string().c_str(), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE
             );
-            this->mDatabase->setBusyTimeout(5000);
-            this->mDatabase->tryExec("PRAGMA journal_mode = WAL;");
-            this->mDatabase->tryExec("PRAGMA synchronous = NORMAL;");
-            this->mDatabase->tryExec(
+            this->mImpl->mDatabase->setBusyTimeout(5000);
+            this->mImpl->mDatabase->tryExec("PRAGMA journal_mode = WAL;");
+            this->mImpl->mDatabase->tryExec("PRAGMA synchronous = NORMAL;");
+            this->mImpl->mDatabase->tryExec(
                 "CREATE TABLE IF NOT EXISTS identity("
                 "local_uuid TEXT PRIMARY KEY, xuid TEXT NOT NULL, name TEXT,"
                 "verified INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)"
             );
-            this->mDatabase->tryExec(
+            this->mImpl->mDatabase->tryExec(
                 "CREATE INDEX IF NOT EXISTS identity_xuid ON identity(xuid)"
             );
 
             std::unordered_map<std::string, std::string> byUuid;
             std::unordered_map<std::string, std::string> byXuid;
             SQLite::Statement query(
-                *this->mDatabase,
+                *this->mImpl->mDatabase,
                 "SELECT local_uuid, xuid FROM identity ORDER BY updated_at DESC"
             );
 
@@ -58,12 +69,12 @@ namespace LOICollection::data::sync {
             }
 
             {
-                std::unique_lock mapLock(this->mMapMutex);
-                this->mByUuid = std::move(byUuid);
-                this->mByXuid = std::move(byXuid);
+                std::unique_lock mapLock(this->mImpl->mMapMutex);
+                this->mImpl->mByUuid = std::move(byUuid);
+                this->mImpl->mByXuid = std::move(byXuid);
             }
         } catch (SQLite::Exception const& e) {
-            this->mDatabase.reset();
+            this->mImpl->mDatabase.reset();
             return ll::makeStringError(std::string("open identity store failed: ") + e.what());
         }
 
@@ -71,17 +82,17 @@ namespace LOICollection::data::sync {
     }
 
     void IdentityStore::close() {
-        std::lock_guard lock(this->mDbMutex);
-        this->mDatabase.reset();
+        std::lock_guard lock(this->mImpl->mDbMutex);
+        this->mImpl->mDatabase.reset();
 
-        std::unique_lock mapLock(this->mMapMutex);
-        this->mByUuid.clear();
-        this->mByXuid.clear();
+        std::unique_lock mapLock(this->mImpl->mMapMutex);
+        this->mImpl->mByUuid.clear();
+        this->mImpl->mByXuid.clear();
     }
 
     bool IdentityStore::opened() const noexcept {
-        std::lock_guard lock(this->mDbMutex);
-        return static_cast<bool>(this->mDatabase);
+        std::lock_guard lock(this->mImpl->mDbMutex);
+        return static_cast<bool>(this->mImpl->mDatabase);
     }
 
     void IdentityStore::record(
@@ -92,29 +103,29 @@ namespace LOICollection::data::sync {
             return;
 
         {
-            std::unique_lock lock(this->mMapMutex);
-            if (auto it = this->mByUuid.find(localUuid); it != this->mByUuid.end() && it->second != xuid) {
-                if (auto reverse = this->mByXuid.find(it->second);
-                    reverse != this->mByXuid.end() && reverse->second == localUuid)
-                    this->mByXuid.erase(reverse);
+            std::unique_lock lock(this->mImpl->mMapMutex);
+            if (auto it = this->mImpl->mByUuid.find(localUuid); it != this->mImpl->mByUuid.end() && it->second != xuid) {
+                if (auto reverse = this->mImpl->mByXuid.find(it->second);
+                    reverse != this->mImpl->mByXuid.end() && reverse->second == localUuid)
+                    this->mImpl->mByXuid.erase(reverse);
             }
-            if (auto it = this->mByXuid.find(xuid); it != this->mByXuid.end() && it->second != localUuid) {
-                if (auto reverse = this->mByUuid.find(it->second);
-                    reverse != this->mByUuid.end() && reverse->second == xuid)
-                    this->mByUuid.erase(reverse);
+            if (auto it = this->mImpl->mByXuid.find(xuid); it != this->mImpl->mByXuid.end() && it->second != localUuid) {
+                if (auto reverse = this->mImpl->mByUuid.find(it->second);
+                    reverse != this->mImpl->mByUuid.end() && reverse->second == xuid)
+                    this->mImpl->mByUuid.erase(reverse);
             }
-            this->mByUuid[localUuid] = xuid;
-            this->mByXuid[xuid] = localUuid;
+            this->mImpl->mByUuid[localUuid] = xuid;
+            this->mImpl->mByXuid[xuid] = localUuid;
         }
 
-        std::lock_guard lock(this->mDbMutex);
-        if (!this->mDatabase)
+        std::lock_guard lock(this->mImpl->mDbMutex);
+        if (!this->mImpl->mDatabase)
             return;
 
         try {
-            SQLite::Transaction transaction(*this->mDatabase);
+            SQLite::Transaction transaction(*this->mImpl->mDatabase);
             SQLite::Statement remove(
-                *this->mDatabase,
+                *this->mImpl->mDatabase,
                 "DELETE FROM identity WHERE xuid=? AND local_uuid<>?"
             );
             remove.bind(1, xuid);
@@ -122,7 +133,7 @@ namespace LOICollection::data::sync {
             remove.exec();
 
             SQLite::Statement upsert(
-                *this->mDatabase,
+                *this->mImpl->mDatabase,
                 "INSERT INTO identity(local_uuid, xuid, name, verified, updated_at)"
                 " VALUES(?,?,?,?,?)"
                 " ON CONFLICT(local_uuid) DO UPDATE SET"
@@ -141,18 +152,18 @@ namespace LOICollection::data::sync {
     }
 
     std::optional<std::string> IdentityStore::xuidOf(std::string_view localUuid) const {
-        std::shared_lock lock(this->mMapMutex);
-        auto it = this->mByUuid.find(std::string(localUuid));
-        if (it == this->mByUuid.end())
+        std::shared_lock lock(this->mImpl->mMapMutex);
+        auto it = this->mImpl->mByUuid.find(std::string(localUuid));
+        if (it == this->mImpl->mByUuid.end())
             return std::nullopt;
 
         return it->second;
     }
 
     std::optional<std::string> IdentityStore::localUuidOf(std::string_view xuid) const {
-        std::shared_lock lock(this->mMapMutex);
-        auto it = this->mByXuid.find(std::string(xuid));
-        if (it == this->mByXuid.end())
+        std::shared_lock lock(this->mImpl->mMapMutex);
+        auto it = this->mImpl->mByXuid.find(std::string(xuid));
+        if (it == this->mImpl->mByXuid.end())
             return std::nullopt;
 
         return it->second;

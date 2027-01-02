@@ -2,20 +2,13 @@
 
 #include <filesystem>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <shared_mutex>
-#include <unordered_map>
 
 #include <ll/api/Expected.h>
 
 #include "LOICollectionA/base/Macro.h"
-
-namespace SQLite {
-    class Database;
-}
 
 namespace LOICollection::data::sync {
     class IdentityStore {
@@ -42,11 +35,7 @@ namespace LOICollection::data::sync {
         LOICOLLECTION_A_NDAPI static std::optional<std::string> xuidFromCanonical(std::string_view key);
 
     private:
-        mutable std::shared_mutex mMapMutex;
-        std::unordered_map<std::string, std::string> mByUuid;
-        std::unordered_map<std::string, std::string> mByXuid;
-
-        mutable std::mutex mDbMutex;
-        std::unique_ptr<SQLite::Database> mDatabase;
+        struct Impl;
+        std::unique_ptr<Impl> mImpl;
     };
 }

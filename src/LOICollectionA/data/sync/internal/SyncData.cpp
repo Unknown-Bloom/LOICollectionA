@@ -16,6 +16,7 @@
 #include "LOICollectionA/data/sync/SyncCapture.h"
 #include "LOICollectionA/data/sync/SyncCodec.h"
 #include "LOICollectionA/data/sync/SyncJournal.h"
+#include "LOICollectionA/data/sync/SyncRateLimiter.h"
 #include "LOICollectionA/data/sync/SyncRuntime.h"
 #include "LOICollectionA/data/sync/SyncSource.h"
 #include "LOICollectionA/data/sync/internal/SyncControl.h"
@@ -26,7 +27,7 @@
 #include "LOICollectionA/data/sync/internal/SyncLink.h"
 
 namespace LOICollection::data::sync::service_detail {
-    namespace {
+    namespace data_detail {
         constexpr std::size_t kMaxSnapshotPages = 16384;
         constexpr std::size_t kBatchCacheLimit = 512;
         constexpr std::size_t kBatchCachePerKey = 64;
@@ -57,7 +58,134 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    SyncData::SyncData(SyncCore& core)
+    using namespace data_detail;
+
+    struct SyncData::Impl {
+        explicit Impl(SyncCore& core);
+
+        void bind(SyncLink& link, SyncControl& control);
+
+        void markDirtyDataset(std::string_view name);
+        void markDirtyConnection(NodeId id);
+        void onLocalChange(std::string_view dataset, ChangeSet const& changeSet);
+
+        void sendSchemas(std::shared_ptr<Connection> const& conn);
+        void sendAllVectors(std::shared_ptr<Connection> const& conn);
+        void sendVectors(std::shared_ptr<Connection> const& conn, DatasetState& dataset);
+        void sendAck(std::shared_ptr<Connection> const& conn, DatasetState& dataset);
+
+        void handleSchemaList(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleVectors(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleChangeBatch(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleRequestRange(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handlePack(std::shared_ptr<Connection> const& conn, std::string const& payload);
+        void handleSnapshotManifestRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleSnapshotManifest(std::shared_ptr<Connection> const&, SyncMessage const& message);
+        void handleSnapshotPageRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleSnapshotPage(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+        void handleDigestSummary(std::shared_ptr<Connection> const& conn, SyncMessage const& message);
+
+        void tick(std::int64_t now);
+        void trimJournals(std::int64_t now);
+        void pushDigests(std::int64_t now);
+
+    private:
+        struct BatchCacheEntry {
+            BatchRecord record;
+            std::int64_t storedAt = 0;
+        };
+
+        struct SnapshotOutbound {
+            SnapshotManifestData manifest;
+            std::vector<std::string> pages;
+            std::int64_t createdAt = 0;
+        };
+
+        struct SnapshotInbound {
+            SnapshotManifestData manifest;
+            std::map<std::uint32_t, std::string> pages;
+            std::map<std::uint32_t, std::int64_t> inflight;
+            NodeId provider = 0;
+            std::int64_t updatedAt = 0;
+            std::size_t requested = 0;
+            std::size_t bytes = 0;
+        };
+
+        std::mutex& stripeFor(std::string_view dataset);
+        bool blockedFor(std::shared_ptr<Connection> const& conn, std::string_view dataset);
+        void installSnapshotState(SnapshotManifestData const& manifest, std::vector<RowChange> rows);
+        void sendPackEnvelopes(
+            std::shared_ptr<Connection> const& conn, std::vector<BatchEnvelope> const& envelopes
+        );
+        void processPack(
+            NodeId fromNode, std::string const& payload,
+            std::shared_ptr<Connection> const& source = {}
+        );
+        void retryDeferredPacks(std::int64_t now);
+        void tickWorker(std::int64_t now);
+        void sealLocalBatches(std::int64_t now);
+        void flushOutgoingPacks(bool force);
+        void ingestChangeSets(DatasetState& dataset, NodeId ingress, std::vector<ChangeSet> const& changes);
+        void cacheBatch(std::string const& dataset, BatchRecord const& record, std::int64_t now);
+        void requestMissing(
+            std::shared_ptr<Connection> const& conn, DatasetState& dataset,
+            std::vector<VectorExtent> const& extents, std::int64_t now
+        );
+        void requestSnapshotManifest(std::string const& dataset, OriginId origin, std::int64_t now);
+        void sendSnapshotManifest(std::shared_ptr<Connection> const& conn, SyncMessage const& request, DatasetState& dataset);
+        static SyncMessage manifestMessage(SnapshotManifestData const& manifest);
+        static SnapshotManifestData manifestFromMessage(SyncMessage const& message);
+
+        SyncCore& mCore;
+        observer<SyncLink> mLink{};
+        observer<SyncControl> mControl{};
+
+        std::array<std::mutex, 16> mStripes;
+        std::unordered_map<std::string, std::unordered_map<OriginId, std::map<Seq, ChangeSet>>> mPending;
+
+        std::mutex mDirtyMutex;
+        std::unordered_set<std::string> mDirtyDatasets;
+        std::unordered_set<NodeId> mDirtyConnections;
+
+        std::mutex mStateMutex;
+        std::unordered_map<std::string, Seq> mSealedSeq;
+        std::unordered_map<std::string, std::int64_t> mDirtySince;
+        std::unordered_map<std::string, std::uint64_t> mSnapshotGeneration;
+        std::int64_t mLastTrim = 0;
+        std::int64_t mLastProbe = 0;
+        std::int64_t mLastDigest = 0;
+        bool mProbed = false;
+
+        std::mutex mOutgoingMutex;
+        std::vector<BatchEnvelope> mOutgoing;
+        std::size_t mOutgoingBytes = 0;
+        std::int64_t mOutgoingSince = 0;
+
+        std::mutex mCacheMutex;
+        std::unordered_map<std::string, std::deque<BatchCacheEntry>> mBatchCache;
+        std::size_t mBatchCacheEntries = 0;
+        std::unordered_set<std::string> mSeenPackKeys;
+        struct DeferredPack {
+            NodeId fromNode = 0;
+            OriginId origin = 0;
+            std::string payload;
+            std::int64_t receivedAt = 0;
+        };
+        std::mutex mDeferredMutex;
+        std::vector<DeferredPack> mDeferredPacks;
+        std::deque<std::string> mSeenPackOrder;
+
+        std::mutex mSnapshotMutex;
+        std::unordered_map<std::string, SnapshotOutbound> mSnapshotOut;
+        std::unordered_map<std::string, SnapshotInbound> mSnapshotIn;
+        std::unordered_set<std::string> mSnapshotNeedCooldown;
+        SyncRateLimiter mSnapshotLimiter;
+
+        std::atomic<bool> mTickBusy{ false };
+    };
+
+    SyncData::Impl::Impl(SyncCore& core)
         : mCore(core),
           mSnapshotLimiter(
               core.config.repair.maxInboundSnapshotBytesPerSecond > 0
@@ -65,33 +193,33 @@ namespace LOICollection::data::sync::service_detail {
                   : 0
           ) {}
 
-    void SyncData::bind(SyncLink& link, SyncControl& control) {
+    void SyncData::Impl::bind(SyncLink& link, SyncControl& control) {
         this->mLink = &link;
         this->mControl = &control;
     }
 
-    std::mutex& SyncData::stripeFor(std::string_view dataset) {
+    std::mutex& SyncData::Impl::stripeFor(std::string_view dataset) {
         return this->mStripes[std::hash<std::string_view>{}(dataset) % this->mStripes.size()];
     }
 
-    bool SyncData::blockedFor(std::shared_ptr<Connection> const& conn, std::string_view dataset) {
+    bool SyncData::Impl::blockedFor(std::shared_ptr<Connection> const& conn, std::string_view dataset) {
         if (!conn)
             return false;
         std::lock_guard lock(conn->dataMutex);
         return conn->blockedDatasets.contains(std::string(dataset));
     }
 
-    void SyncData::markDirtyDataset(std::string_view name) {
+    void SyncData::Impl::markDirtyDataset(std::string_view name) {
         std::lock_guard lock(this->mDirtyMutex);
         this->mDirtyDatasets.emplace(name);
     }
 
-    void SyncData::markDirtyConnection(NodeId id) {
+    void SyncData::Impl::markDirtyConnection(NodeId id) {
         std::lock_guard lock(this->mDirtyMutex);
         this->mDirtyConnections.insert(id);
     }
 
-    void SyncData::onLocalChange(std::string_view dataset, ChangeSet const& changeSet) {
+    void SyncData::Impl::onLocalChange(std::string_view dataset, ChangeSet const& changeSet) {
         (void)changeSet;
         {
             std::lock_guard lock(this->mStateMutex);
@@ -100,7 +228,7 @@ namespace LOICollection::data::sync::service_detail {
         this->markDirtyDataset(dataset);
     }
 
-    void SyncData::sendSchemas(std::shared_ptr<Connection> const& conn) {
+    void SyncData::Impl::sendSchemas(std::shared_ptr<Connection> const& conn) {
         SyncMessage message;
         message.nodeId = this->mCore.config.nodeId;
         for (auto dataset : this->mCore.runtime.datasets()) {
@@ -115,7 +243,7 @@ namespace LOICollection::data::sync::service_detail {
             this->mLink->sendMessage(conn, MessageType::SchemaList, message);
     }
 
-    void SyncData::sendVectors(std::shared_ptr<Connection> const& conn, DatasetState& dataset) {
+    void SyncData::Impl::sendVectors(std::shared_ptr<Connection> const& conn, DatasetState& dataset) {
         if (this->blockedFor(conn, dataset.name))
             return;
         SyncMessage message;
@@ -149,7 +277,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mLink->sendMessage(conn, MessageType::Vectors, std::move(message));
     }
 
-    void SyncData::sendAllVectors(std::shared_ptr<Connection> const& conn) {
+    void SyncData::Impl::sendAllVectors(std::shared_ptr<Connection> const& conn) {
         if (!this->mLink || !conn)
             return;
         for (auto dataset : this->mCore.runtime.datasets())
@@ -157,7 +285,7 @@ namespace LOICollection::data::sync::service_detail {
                 this->sendVectors(conn, *dataset);
     }
 
-    void SyncData::sendAck(std::shared_ptr<Connection> const& conn, DatasetState& dataset) {
+    void SyncData::Impl::sendAck(std::shared_ptr<Connection> const& conn, DatasetState& dataset) {
         if (this->blockedFor(conn, dataset.name))
             return;
         SyncMessage message;
@@ -174,7 +302,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mLink->sendMessage(conn, MessageType::Ack, std::move(message));
     }
 
-    void SyncData::handleSchemaList(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncData::Impl::handleSchemaList(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         (void)conn;
         for (auto const& schema : message.schemas) {
             if (schema.dataset.empty() || schema.name.empty())
@@ -210,7 +338,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    void SyncData::handleVectors(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncData::Impl::handleVectors(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.dataset.empty() || !this->mCore.config.hasDataset(message.dataset))
             return;
         if (this->blockedFor(conn, message.dataset))
@@ -242,7 +370,7 @@ namespace LOICollection::data::sync::service_detail {
         this->requestMissing(conn, *dataset, extentsCopy, this->mCore.nowMs());
     }
 
-    void SyncData::requestMissing(
+    void SyncData::Impl::requestMissing(
         std::shared_ptr<Connection> const& conn, DatasetState& dataset,
         std::vector<VectorExtent> const& extents, std::int64_t now
     ) {
@@ -289,7 +417,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    void SyncData::handleAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncData::Impl::handleAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.dataset.empty() || !this->mCore.config.hasDataset(message.dataset))
             return;
         if (this->blockedFor(conn, message.dataset))
@@ -309,7 +437,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    void SyncData::handleChangeBatch(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncData::Impl::handleChangeBatch(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (this->blockedFor(conn, message.dataset))
             return;
         auto dataset = this->mCore.runtime.dataset(message.dataset);
@@ -338,7 +466,7 @@ namespace LOICollection::data::sync::service_detail {
             this->ingestChangeSets(*dataset, 0, accepted);
     }
 
-    void SyncData::cacheBatch(std::string const& dataset, BatchRecord const& record, std::int64_t now) {
+    void SyncData::Impl::cacheBatch(std::string const& dataset, BatchRecord const& record, std::int64_t now) {
         std::lock_guard lock(this->mCacheMutex);
         auto& queue = this->mBatchCache[cacheKey(dataset, record.header.origin)];
         for (auto const& entry : queue)
@@ -368,7 +496,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    void SyncData::ingestChangeSets(
+    void SyncData::Impl::ingestChangeSets(
         DatasetState& dataset, NodeId ingress, std::vector<ChangeSet> const& changes
     ) {
         auto src = this->mCore.sourceFor(dataset);
@@ -457,7 +585,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    void SyncData::sendPackEnvelopes(
+    void SyncData::Impl::sendPackEnvelopes(
         std::shared_ptr<Connection> const& conn, std::vector<BatchEnvelope> const& envelopes
     ) {
         if (!conn || envelopes.empty())
@@ -509,7 +637,7 @@ namespace LOICollection::data::sync::service_detail {
         flush();
     }
 
-    void SyncData::handleRequestRange(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncData::Impl::handleRequestRange(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.dataset.empty() || message.origin == 0)
             return;
         auto dataset = this->mCore.runtime.dataset(message.dataset);
@@ -579,13 +707,13 @@ namespace LOICollection::data::sync::service_detail {
         this->sendPackEnvelopes(conn, envelopes);
     }
 
-    void SyncData::handlePack(std::shared_ptr<Connection> const& conn, std::string const& payload) {
+    void SyncData::Impl::handlePack(std::shared_ptr<Connection> const& conn, std::string const& payload) {
         if (!conn)
             return;
         this->processPack(conn->nodeId, payload, conn);
     }
 
-    void SyncData::processPack(
+    void SyncData::Impl::processPack(
         NodeId fromNode, std::string const& payload, std::shared_ptr<Connection> const& source
     ) {
         std::unordered_set<std::string> blocked;
@@ -735,7 +863,7 @@ namespace LOICollection::data::sync::service_detail {
             this->ingestChangeSets(*item.dataset, fromNode, item.changes);
     }
 
-    void SyncData::retryDeferredPacks(std::int64_t now) {
+    void SyncData::Impl::retryDeferredPacks(std::int64_t now) {
         std::vector<DeferredPack> ready;
         {
             std::lock_guard lock(this->mDeferredMutex);
@@ -759,7 +887,7 @@ namespace LOICollection::data::sync::service_detail {
             this->processPack(item.fromNode, item.payload);
     }
 
-    void SyncData::handleDigestSummary(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncData::Impl::handleDigestSummary(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.dataset.empty() || message.digests.empty() || !conn)
             return;
         if (this->blockedFor(conn, message.dataset))
@@ -803,7 +931,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    void SyncData::pushDigests(std::int64_t now) {
+    void SyncData::Impl::pushDigests(std::int64_t now) {
         if (!this->mLink)
             return;
         auto self = this->mCore.config.nodeId;
@@ -838,7 +966,7 @@ namespace LOICollection::data::sync::service_detail {
         (void)now;
     }
 
-    void SyncData::tick(std::int64_t now) {
+    void SyncData::Impl::tick(std::int64_t now) {
         if (!this->mCore.running.load() || this->mCore.stopping.load())
             return;
         if (!this->mCore.executor)
@@ -856,7 +984,7 @@ namespace LOICollection::data::sync::service_detail {
         });
     }
 
-    void SyncData::tickWorker(std::int64_t now) {
+    void SyncData::Impl::tickWorker(std::int64_t now) {
         if (!this->mProbed) {
             this->mProbed = true;
             this->mLastProbe = now;
@@ -993,7 +1121,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    void SyncData::sealLocalBatches(std::int64_t now) {
+    void SyncData::Impl::sealLocalBatches(std::int64_t now) {
         std::vector<std::string> dirty;
         {
             std::lock_guard lock(this->mDirtyMutex);
@@ -1114,7 +1242,7 @@ namespace LOICollection::data::sync::service_detail {
         }
     }
 
-    void SyncData::flushOutgoingPacks(bool force) {
+    void SyncData::Impl::flushOutgoingPacks(bool force) {
         std::vector<BatchEnvelope> envelopes;
         {
             std::lock_guard lock(this->mOutgoingMutex);
@@ -1175,7 +1303,7 @@ namespace LOICollection::data::sync::service_detail {
         flushChunk();
     }
 
-    void SyncData::requestSnapshotManifest(std::string const& dataset, OriginId origin, std::int64_t now) {
+    void SyncData::Impl::requestSnapshotManifest(std::string const& dataset, OriginId origin, std::int64_t now) {
         if (!this->mLink || origin == 0 || origin == this->mCore.config.nodeId)
             return;
         std::string key = cacheKey(dataset, origin);
@@ -1206,7 +1334,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mLink->sendRouted(origin, MessageType::SnapshotManifestRequest, request);
     }
 
-    SyncMessage SyncData::manifestMessage(SnapshotManifestData const& manifest) {
+    SyncMessage SyncData::Impl::manifestMessage(SnapshotManifestData const& manifest) {
         SyncMessage message;
         message.dataset = manifest.dataset;
         message.origin = manifest.origin;
@@ -1220,7 +1348,7 @@ namespace LOICollection::data::sync::service_detail {
         return message;
     }
 
-    SnapshotManifestData SyncData::manifestFromMessage(SyncMessage const& message) {
+    SnapshotManifestData SyncData::Impl::manifestFromMessage(SyncMessage const& message) {
         SnapshotManifestData manifest;
         manifest.dataset = message.dataset;
         manifest.origin = message.origin;
@@ -1233,7 +1361,7 @@ namespace LOICollection::data::sync::service_detail {
         return manifest;
     }
 
-    void SyncData::handleSnapshotManifestRequest(
+    void SyncData::Impl::handleSnapshotManifestRequest(
         std::shared_ptr<Connection> const& conn, SyncMessage const& message
     ) {
         if (message.dataset.empty() || message.origin != this->mCore.config.nodeId)
@@ -1248,7 +1376,7 @@ namespace LOICollection::data::sync::service_detail {
         this->sendSnapshotManifest(conn, message, *dataset);
     }
 
-    void SyncData::sendSnapshotManifest(
+    void SyncData::Impl::sendSnapshotManifest(
         std::shared_ptr<Connection> const& conn, SyncMessage const& request, DatasetState& dataset
     ) {
         auto src = this->mCore.sourceFor(dataset);
@@ -1349,7 +1477,7 @@ namespace LOICollection::data::sync::service_detail {
             this->mLink->sendReply(conn, MessageType::SnapshotManifest, manifestMessage(manifest), request);
     }
 
-    void SyncData::handleSnapshotManifest(
+    void SyncData::Impl::handleSnapshotManifest(
         std::shared_ptr<Connection> const& conn, SyncMessage const& message
     ) {
         auto manifest = manifestFromMessage(message);
@@ -1428,7 +1556,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mSnapshotIn[key] = std::move(inbound);
     }
 
-    void SyncData::handleSnapshotPageRequest(
+    void SyncData::Impl::handleSnapshotPageRequest(
         std::shared_ptr<Connection> const& conn, SyncMessage const& message
     ) {
         if (message.dataset.empty() || message.origin != this->mCore.config.nodeId)
@@ -1466,7 +1594,7 @@ namespace LOICollection::data::sync::service_detail {
         this->mCore.runtime.recordSnapshotBytesSent(payload.size());
     }
 
-    void SyncData::handleSnapshotPage(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+    void SyncData::Impl::handleSnapshotPage(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.dataset.empty() || message.origin == 0)
             return;
         if (this->blockedFor(conn, message.dataset))
@@ -1557,7 +1685,7 @@ namespace LOICollection::data::sync::service_detail {
         this->installSnapshotState(manifest, std::move(rows));
     }
 
-    void SyncData::installSnapshotState(SnapshotManifestData const& manifest, std::vector<RowChange> rows) {
+    void SyncData::Impl::installSnapshotState(SnapshotManifestData const& manifest, std::vector<RowChange> rows) {
         if (!this->mCore.config.repair.installSnapshot)
             return;
         auto dataset = this->mCore.runtime.dataset(manifest.dataset);
@@ -1600,7 +1728,7 @@ namespace LOICollection::data::sync::service_detail {
         this->markDirtyDataset(dataset->name);
     }
 
-    void SyncData::trimJournals(std::int64_t now) {
+    void SyncData::Impl::trimJournals(std::int64_t now) {
         auto wallNow = this->mCore.clock().wallMs();
         std::unordered_map<OriginId, Seq> advice;
         if (this->mControl)
@@ -1657,4 +1785,96 @@ namespace LOICollection::data::sync::service_detail {
         }
         (void)now;
     }
+
+    SyncData::SyncData(SyncCore& core) : mImpl(makeOwned<Impl>(core)) {}
+    SyncData::~SyncData() = default;
+
+    void SyncData::bind(SyncLink& link, SyncControl& control) {
+        this->mImpl->bind(link, control);
+    }
+
+    void SyncData::markDirtyDataset(std::string_view name) {
+        this->mImpl->markDirtyDataset(name);
+    }
+
+    void SyncData::markDirtyConnection(NodeId id) {
+        this->mImpl->markDirtyConnection(id);
+    }
+
+    void SyncData::onLocalChange(std::string_view dataset, ChangeSet const& changeSet) {
+        this->mImpl->onLocalChange(dataset, changeSet);
+    }
+
+    void SyncData::sendSchemas(std::shared_ptr<Connection> const& conn) {
+        this->mImpl->sendSchemas(conn);
+    }
+
+    void SyncData::sendAllVectors(std::shared_ptr<Connection> const& conn) {
+        this->mImpl->sendAllVectors(conn);
+    }
+
+    void SyncData::sendVectors(std::shared_ptr<Connection> const& conn, DatasetState& dataset) {
+        this->mImpl->sendVectors(conn, dataset);
+    }
+
+    void SyncData::sendAck(std::shared_ptr<Connection> const& conn, DatasetState& dataset) {
+        this->mImpl->sendAck(conn, dataset);
+    }
+
+    void SyncData::handleSchemaList(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleSchemaList(conn, message);
+    }
+
+    void SyncData::handleVectors(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleVectors(conn, message);
+    }
+
+    void SyncData::handleAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleAck(conn, message);
+    }
+
+    void SyncData::handleChangeBatch(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleChangeBatch(conn, message);
+    }
+
+    void SyncData::handleRequestRange(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleRequestRange(conn, message);
+    }
+
+    void SyncData::handlePack(std::shared_ptr<Connection> const& conn, std::string const& payload) {
+        this->mImpl->handlePack(conn, payload);
+    }
+
+    void SyncData::handleSnapshotManifestRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleSnapshotManifestRequest(conn, message);
+    }
+
+    void SyncData::handleSnapshotManifest(std::shared_ptr<Connection> const& arg0, SyncMessage const& message) {
+        this->mImpl->handleSnapshotManifest(arg0, message);
+    }
+
+    void SyncData::handleSnapshotPageRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleSnapshotPageRequest(conn, message);
+    }
+
+    void SyncData::handleSnapshotPage(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleSnapshotPage(conn, message);
+    }
+
+    void SyncData::handleDigestSummary(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        this->mImpl->handleDigestSummary(conn, message);
+    }
+
+    void SyncData::tick(std::int64_t now) {
+        this->mImpl->tick(now);
+    }
+
+    void SyncData::trimJournals(std::int64_t now) {
+        this->mImpl->trimJournals(now);
+    }
+
+    void SyncData::pushDigests(std::int64_t now) {
+        this->mImpl->pushDigests(now);
+    }
+
 }
