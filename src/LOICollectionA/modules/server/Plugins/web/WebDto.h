@@ -31,7 +31,7 @@ class WebBindRequest : public oatpp::DTO {
 class WebBindData : public oatpp::DTO {
     DTO_INIT(WebBindData, DTO)
     DTO_FIELD(Object<WebPlayer>, player);
-    DTO_FIELD(Int64, expiresAt) = 0;
+    DTO_FIELD(Int64, expiresAt);
 };
 
 class WebBindResponse : public oatpp::DTO {
@@ -61,21 +61,21 @@ class WebModules : public oatpp::DTO {
 
 class WebConfigData : public oatpp::DTO {
     DTO_INIT(WebConfigData, DTO)
-    DTO_FIELD(Int64, transferMinAmount) = 0;
-    DTO_FIELD(Float64, exchangeRate) = 0.0;
-    DTO_FIELD(Int64, transferConfirmThreshold) = 0;
-    DTO_FIELD(Int64, transferCooldownSeconds) = 0;
-    DTO_FIELD(Int64, transferDailyLimit) = 0;
-    DTO_FIELD(Int64, bankMinDeposit) = 0;
-    DTO_FIELD(Float64, bankDailyRate) = 0.0;
-    DTO_FIELD(Int64, chatMaxLength) = 0;
+    DTO_FIELD(Int64, transferMinAmount);
+    DTO_FIELD(Float64, exchangeRate);
+    DTO_FIELD(Int64, transferConfirmThreshold);
+    DTO_FIELD(Int64, transferCooldownSeconds);
+    DTO_FIELD(Int64, transferDailyLimit);
+    DTO_FIELD(Int64, bankMinDeposit);
+    DTO_FIELD(Float64, bankDailyRate);
+    DTO_FIELD(Int64, chatMaxLength);
 };
 
 class WebSessionData : public oatpp::DTO {
     DTO_INIT(WebSessionData, DTO)
     DTO_FIELD(Object<WebPlayer>, player);
     DTO_FIELD(Boolean, online) = false;
-    DTO_FIELD(Int64, expiresAt) = 0;
+    DTO_FIELD(Int64, expiresAt);
     DTO_FIELD(Object<WebModules>, modules);
     DTO_FIELD(Object<WebConfigData>, config);
 };
@@ -88,8 +88,8 @@ class WebSessionResponse : public oatpp::DTO {
 
 class WebBankData : public oatpp::DTO {
     DTO_INIT(WebBankData, DTO)
-    DTO_FIELD(Int64, principal) = 0;
-    DTO_FIELD(Int64, interest) = 0;
+    DTO_FIELD(Int64, principal);
+    DTO_FIELD(Int64, interest);
 };
 
 class WebBankResponse : public oatpp::DTO {
@@ -106,9 +106,9 @@ class WebLedgerEntry : public oatpp::DTO {
     DTO_FIELD(String, toUuid);
     DTO_FIELD(String, toName);
     DTO_FIELD(String, type);
-    DTO_FIELD(Int64, amount) = 0;
-    DTO_FIELD(Int64, fee) = 0;
-    DTO_FIELD(Int64, time) = 0;
+    DTO_FIELD(Int64, amount);
+    DTO_FIELD(Int64, fee);
+    DTO_FIELD(Int64, time);
     DTO_FIELD(String, direction);
 };
 
@@ -128,17 +128,17 @@ class WebLedgerPageResponse : public oatpp::DTO {
 class WebTransferRequest : public oatpp::DTO {
     DTO_INIT(WebTransferRequest, DTO)
     DTO_FIELD(String, target);
-    DTO_FIELD(Int64, amount) = 0;
+    DTO_FIELD(Int64, amount);
     DTO_FIELD(String, note);
     DTO_FIELD(Boolean, confirmed) = false;
 };
 
 class WebTransferData : public oatpp::DTO {
     DTO_INIT(WebTransferData, DTO)
-    DTO_FIELD(Int64, amount) = 0;
-    DTO_FIELD(Int64, fee) = 0;
-    DTO_FIELD(Int64, received) = 0;
-    DTO_FIELD(Int64, balance) = 0;
+    DTO_FIELD(Int64, amount);
+    DTO_FIELD(Int64, fee);
+    DTO_FIELD(Int64, received);
+    DTO_FIELD(Int64, balance);
     DTO_FIELD(String, target);
     DTO_FIELD(String, targetName);
 };
@@ -151,12 +151,12 @@ class WebTransferResponse : public oatpp::DTO {
 
 class WebBankDepositRequest : public oatpp::DTO {
     DTO_INIT(WebBankDepositRequest, DTO)
-    DTO_FIELD(Int64, amount) = 0;
+    DTO_FIELD(Int64, amount);
 };
 
 class WebBankActionData : public oatpp::DTO {
     DTO_INIT(WebBankActionData, DTO)
-    DTO_FIELD(Int64, balance) = 0;
+    DTO_FIELD(Int64, balance);
 };
 
 class WebBankActionResponse : public oatpp::DTO {
@@ -173,10 +173,10 @@ class WebMarketItem : public oatpp::DTO {
     DTO_FIELD(String, introduce);
     DTO_FIELD(String, seller);
     DTO_FIELD(String, sellerUuid);
-    DTO_FIELD(Int64, quantity) = 0;
-    DTO_FIELD(Int64, price) = 0;
-    DTO_FIELD(Float64, unitPrice) = 0.0;
-    DTO_FIELD(Int64, time) = 0;
+    DTO_FIELD(Int64, quantity);
+    DTO_FIELD(Int64, price);
+    DTO_FIELD(Float64, unitPrice);
+    DTO_FIELD(Int64, time);
 };
 
 class WebMarketItemsData : public oatpp::DTO {
@@ -196,8 +196,8 @@ class WebPurchaseData : public oatpp::DTO {
     DTO_INIT(WebPurchaseData, DTO)
     DTO_FIELD(String, deliveryId);
     DTO_FIELD(String, itemName);
-    DTO_FIELD(Int64, price) = 0;
-    DTO_FIELD(Int64, balance) = 0;
+    DTO_FIELD(Int64, price);
+    DTO_FIELD(Int64, balance);
     DTO_FIELD(Boolean, queued) = true;
 };
 
@@ -239,7 +239,7 @@ class WebChatMessageDto : public oatpp::DTO {
     DTO_FIELD(String, name);
     DTO_FIELD(String, content);
     DTO_FIELD(String, formatted);
-    DTO_FIELD(Int64, time) = 0;
+    DTO_FIELD(Int64, time);
 };
 
 class WebChatHistoryData : public oatpp::DTO {
@@ -267,9 +267,9 @@ class WebChatSendResponse : public oatpp::DTO {
 
 class WebWealthRankEntry : public oatpp::DTO {
     DTO_INIT(WebWealthRankEntry, DTO)
-    DTO_FIELD(Int32, rank) = 0;
+    DTO_FIELD(Int32, rank);
     DTO_FIELD(String, name);
-    DTO_FIELD(Int64, balance) = 0;
+    DTO_FIELD(Int64, balance);
 };
 
 class WebWealthRankingData : public oatpp::DTO {
@@ -285,7 +285,7 @@ class WebWealthRankingResponse : public oatpp::DTO {
 
 class WebStoreRankEntry : public oatpp::DTO {
     DTO_INIT(WebStoreRankEntry, DTO)
-    DTO_FIELD(Int32, rank) = 0;
+    DTO_FIELD(Int32, rank);
     DTO_FIELD(String, id);
     DTO_FIELD(String, name);
     DTO_FIELD(String, icon);
@@ -306,11 +306,11 @@ class WebStoreRankingResponse : public oatpp::DTO {
 
 class WebOverviewData : public oatpp::DTO {
     DTO_INIT(WebOverviewData, DTO)
-    DTO_FIELD(Int64, balance) = 0;
+    DTO_FIELD(Int64, balance);
     DTO_FIELD(Object<WebBankData>, bank);
-    DTO_FIELD(Int32, rank) = 0;
-    DTO_FIELD(Int32, rankTotal) = 0;
-    DTO_FIELD(Int32, online) = 0;
+    DTO_FIELD(Int32, rank);
+    DTO_FIELD(Int32, rankTotal);
+    DTO_FIELD(Int32, online);
     DTO_FIELD(List<Object<WebLedgerEntry>>, recentLedger);
 };
 
