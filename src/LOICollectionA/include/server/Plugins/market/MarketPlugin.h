@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -112,6 +113,8 @@ namespace LOICollection::server::Plugins {
 
         LOICOLLECTION_A_NDAPI ll::Expected<bool> buyItem(Player& player, const std::string& id);
         LOICOLLECTION_A_NDAPI ll::Expected<bool> offshelfItem(Player& player, const std::string& id, bool returnItem = false);
+        LOICOLLECTION_A_NDAPI ll::Expected<ListingPurchase> buyListingHeadless(const std::string& buyerUuid, const std::string& buyerName, const std::string& id);
+        LOICOLLECTION_A_NDAPI ll::Expected<ListingPage> getListingsPage(const std::string& query, const std::string& sort, const std::string& before, int limit);
         LOICOLLECTION_A_NDAPI ll::Expected<bool> sellItem(Player& player, int slot, const std::string& name, const std::string& icon, const std::string& intr, int score);
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> addBlacklist(Player& player, Player& target);
@@ -232,6 +235,8 @@ namespace LOICollection::server::Plugins {
         void registeryCommand();
         void listenEvent();
         void unlistenEvent();
+
+        ll::Expected<ListingPurchase> purchaseListingData(const std::string& id, const std::string& buyerUuid, const std::string& buyerName, const std::function<ll::Expected<void>(long long)>& debit, const std::function<ll::Expected<void>(long long)>& credit);
 
         struct TradeEntry;
         struct StoreRankData;

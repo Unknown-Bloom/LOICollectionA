@@ -688,5 +688,7 @@
     "statistics.gui.specific.line": "{0}. {1} -> {2}",
     "commands.web.description": "§e§lLOICollection -> §bWeb Console",
     "commands.web.bind.code": "§aBind code: §e{0}§a, valid for §e{1} §aseconds, do not share it",
-    "commands.web.bind.failed": "§cFailed to create bind code, please try again"
+    "commands.web.bind.failed": "§cFailed to create bind code, please try again",
+    "web.delivery.received": "§aWeb purchase delivered: {0}",
+    "web.delivery.full": "§cInventory is full, web purchases will be delivered when space is available"
 }

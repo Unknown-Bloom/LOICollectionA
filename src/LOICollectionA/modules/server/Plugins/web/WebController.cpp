@@ -10,6 +10,8 @@
 #include <ll/api/io/Logger.h>
 #include <ll/api/service/Bedrock.h>
 
+#include <sodium.h>
+
 #include <mc/world/level/Level.h>
 #include <mc/world/actor/player/Player.h>
 
@@ -106,6 +108,52 @@ namespace LOICollection::server::Plugins {
                     return { 403, "module_disabled", "Chat module is disabled" };
             }
             return { 500, "internal_error", "Internal error" };
+        }
+
+        ErrorInfo marketErrorInfo(const ll::Error& error) {
+            if (error.isA<ll::ErrorCodeError>()) {
+                auto ec = error.as<ll::ErrorCodeError>().ec;
+                if (ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::Invalid)
+                    || ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::Invalid))
+                    return { 403, "module_disabled", "Market module is disabled" };
+                if (ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::ItemNotFound))
+                    return { 404, "not_found", "Listing not found" };
+                if (ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::InsufficientBalance))
+                    return { 409, "insufficient_balance", "Insufficient balance" };
+                if (ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::InvalidArgument))
+                    return { 400, "invalid_argument", "Invalid argument" };
+            }
+            return { 500, "internal_error", "Internal error" };
+        }
+
+        WebDispatchOutcome marketErrorOutcome(const ll::Error& error, observer<WebPlugin> plugin) {
+            auto info = marketErrorInfo(error);
+            if (info.status == 500 && plugin && plugin->getLogger())
+                error.log(*plugin->getLogger());
+
+            WebDispatchOutcome outcome;
+            outcome.ok = false;
+            outcome.status = info.status;
+            outcome.code = info.code;
+            outcome.message = info.message;
+            return outcome;
+        }
+
+        std::string randomDeliveryId() {
+            static bool initialized = sodium_init() >= 0;
+            static_cast<void>(initialized);
+
+            unsigned char bytes[8];
+            randombytes_buf(bytes, sizeof(bytes));
+
+            static const char* digits = "0123456789abcdef";
+            std::string id;
+            id.reserve(16);
+            for (unsigned char byte : bytes) {
+                id.push_back(digits[(byte >> 4) & 0x0F]);
+                id.push_back(digits[byte & 0x0F]);
+            }
+            return id;
         }
 
         std::string jsonEscape(const std::string& text) {
@@ -1047,6 +1095,271 @@ namespace LOICollection::server::Plugins {
             return response;
         }
 
+        std::shared_ptr<OutgoingResponse> handleMarketItems(const std::shared_ptr<IncomingRequest>& request) const {
+            auto auth = this->authenticate(request);
+            if (!auth.has_value())
+                return this->failAuth(auth.error());
+
+            const auto& options = this->mRuntime.config.ServerConfig.Plugins.Web;
+            auto market = MarketPlugin::getShared();
+            if (!market->isValid() || !options.AllowMarket)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Market is disabled");
+
+            std::string query = WebAuth::sanitizeText(WebControllerDetail::queryOf(request, "q"), 64);
+            std::string sort = WebControllerDetail::queryOf(request, "sort", "new");
+            std::string before = WebControllerDetail::queryOf(request, "before");
+            int limit = std::clamp(SystemUtils::toInt(WebControllerDetail::queryOf(request, "limit", "20"), 20), 1, 50);
+
+            auto page = market->getListingsPage(query, sort, before, limit);
+            if (!page.has_value()) {
+                auto info = WebControllerDetail::marketErrorInfo(page.error());
+                if (info.status == 500 && this->mRuntime.plugin && this->mRuntime.plugin->getLogger())
+                    page.error().log(*this->mRuntime.plugin->getLogger());
+                return this->fail(oatpp::web::protocol::http::Status(info.status, "Error"), info.code, info.message);
+            }
+
+            auto items = oatpp::List<oatpp::Object<WebMarketItem>>::createShared();
+            for (const auto& entry : page.value().items) {
+                auto item = WebMarketItem::createShared();
+                item->id = entry.id.c_str();
+                item->name = entry.name.c_str();
+                item->icon = entry.icon.c_str();
+                item->introduce = entry.introduce.c_str();
+                item->seller = entry.sellerName.c_str();
+                item->sellerUuid = entry.sellerUuid.c_str();
+                item->quantity = entry.quantity;
+                item->price = entry.price;
+                item->unitPrice = entry.quantity > 0 ? static_cast<double>(entry.price) / static_cast<double>(entry.quantity) : static_cast<double>(entry.price);
+                item->time = entry.timeNs / 1000000000LL;
+                items->push_back(item);
+            }
+
+            auto data = WebMarketItemsData::createShared();
+            data->items = items;
+            data->nextCursor = page.value().nextCursor.c_str();
+            data->hasMore = page.value().hasMore;
+
+            auto dto = WebMarketItemsResponse::createShared();
+            dto->ok = true;
+            dto->data = data;
+            return this->ok(dto);
+        }
+
+        std::shared_ptr<OutgoingResponse> startMarketBuy(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
+            auto auth = this->authenticate(request);
+            if (!auth.has_value())
+                return this->failAuth(auth.error());
+
+            const auto& options = this->mRuntime.config.ServerConfig.Plugins.Web;
+            auto market = MarketPlugin::getShared();
+            if (!market->isValid() || !options.AllowMarket)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Market is disabled");
+
+            std::string id = WebControllerDetail::toStd(request->getPathVariable("id"));
+            if (!WebAuth::isValidListingId(id))
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid listing id");
+
+            std::string clientKey = WebControllerDetail::headerOf(request, "Idempotency-Key");
+            if (!WebAuth::isValidIdempotencyKey(clientKey))
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid Idempotency-Key");
+
+            const auto& session = auth.value().session;
+            if (this->mRuntime.limiter && !this->mRuntime.limiter->allow("buy", session.tokenHash, 2.0, 2.0))
+                return this->fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+
+            long long now = SystemUtils::getEpochSeconds();
+            std::string key = session.uuid + ":market_buy:" + clientKey;
+
+            auto begun = this->mRuntime.store->beginIdempotency(key, session.uuid, "market_buy", now, now + 600);
+            if (!begun.has_value())
+                return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+
+            if (begun->state == WebIdempotencyState::Completed)
+                return this->rawJson(200, begun->response);
+
+            if (begun->state == WebIdempotencyState::Pending) {
+                auto response = this->fail(oatpp::web::protocol::http::Status::CODE_409, "idempotency_conflict", "Request is still processing");
+                return this->withHeader(response, "Retry-After", "1");
+            }
+
+            auto runtime = this->mRuntime;
+            auto mapper = this->mMapper;
+            std::string uuid = session.uuid;
+            std::string name = session.name;
+            slot = runtime.dispatch->submit([runtime, mapper, uuid, name, id, key, now]() -> WebDispatchOutcome {
+                auto market = MarketPlugin::getShared();
+                auto wallet = WalletPlugin::getShared();
+                if (!market->isValid() || !wallet->isValid()) {
+                    if (runtime.store)
+                        runtime.store->failIdempotency(key).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
+                    WebDispatchOutcome outcome;
+                    outcome.ok = false;
+                    outcome.status = 403;
+                    outcome.code = "module_disabled";
+                    outcome.message = "Market module is disabled";
+                    return outcome;
+                }
+
+                auto purchased = market->buyListingHeadless(uuid, name, id);
+                if (!purchased.has_value()) {
+                    if (runtime.store)
+                        runtime.store->failIdempotency(key).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
+                    return WebControllerDetail::marketErrorOutcome(purchased.error(), runtime.plugin);
+                }
+
+                const auto& purchase = purchased.value();
+                std::string deliveryId = WebControllerDetail::randomDeliveryId();
+                WebDelivery delivery;
+                delivery.id = deliveryId;
+                delivery.uuid = uuid;
+                delivery.name = name;
+                delivery.itemData = purchase.itemData;
+                delivery.source = id;
+                delivery.createdAt = now;
+
+                if (runtime.store) {
+                    auto queued = runtime.store->enqueueDelivery(delivery);
+                    if (!queued.has_value()) {
+                        if (runtime.plugin && runtime.plugin->getLogger())
+                            queued.error().log(*runtime.plugin->getLogger());
+                        runtime.store->failIdempotency(key).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
+                        WebDispatchOutcome outcome;
+                        outcome.ok = false;
+                        outcome.status = 500;
+                        outcome.code = "internal_error";
+                        outcome.message = "Internal error";
+                        return outcome;
+                    }
+                }
+
+                long long balance = 0;
+                if (auto value = wallet->getBalance(uuid); value.has_value())
+                    balance = value.value();
+
+                auto data = WebPurchaseData::createShared();
+                data->deliveryId = deliveryId.c_str();
+                data->itemName = purchase.itemName.c_str();
+                data->price = purchase.price;
+                data->balance = balance;
+                data->queued = true;
+
+                auto dto = WebPurchaseResponse::createShared();
+                dto->ok = true;
+                dto->data = data;
+                std::string responseBody = WebControllerDetail::toStd(mapper->writeToString(dto));
+
+                if (runtime.store)
+                    runtime.store->completeIdempotency(key, responseBody).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
+
+                if (runtime.hub) {
+                    std::string eventJson = "{\"deliveryId\":\"" + WebControllerDetail::jsonEscape(deliveryId)
+                        + "\",\"itemName\":\"" + WebControllerDetail::jsonEscape(purchase.itemName)
+                        + "\",\"price\":" + std::to_string(purchase.price)
+                        + ",\"time\":" + std::to_string(now) + "}";
+                    runtime.hub->sendToUuid(uuid, "delivery.queued", eventJson);
+                }
+
+                if (runtime.plugin && runtime.plugin->getLogger())
+                    runtime.plugin->getLogger()->info("Web market purchase: buyer={} listing={} item={} price={} delivery={}",
+                        name, id, purchase.itemName, purchase.price, deliveryId);
+
+                WebDispatchOutcome outcome;
+                outcome.ok = true;
+                outcome.status = 200;
+                outcome.body = std::move(responseBody);
+                return outcome;
+            });
+            return nullptr;
+        }
+
+        std::shared_ptr<OutgoingResponse> finishMarketBuy(const std::shared_ptr<WebDispatchSlot>& slot) const {
+            auto outcome = WebDispatch::take(slot);
+            return this->failDispatch(outcome);
+        }
+
+        std::shared_ptr<OutgoingResponse> handleMarketStores(const std::shared_ptr<IncomingRequest>& request) const {
+            auto auth = this->authenticate(request);
+            if (!auth.has_value())
+                return this->failAuth(auth.error());
+
+            const auto& options = this->mRuntime.config.ServerConfig.Plugins.Web;
+            if (!MarketPlugin::getShared()->isValid() || !options.AllowMarket)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Market is disabled");
+
+            auto stores = this->mRuntime.plugin ? this->mRuntime.plugin->getStoreRankingSnapshot() : std::vector<WebStoreSnapshot>{};
+            auto list = oatpp::List<oatpp::Object<WebStoreInfo>>::createShared();
+            for (const auto& entry : stores) {
+                auto store = WebStoreInfo::createShared();
+                store->id = entry.id.c_str();
+                store->name = entry.name.c_str();
+                store->icon = entry.icon.c_str();
+                store->owner = entry.owner.c_str();
+                store->introduce = entry.introduce.c_str();
+                list->push_back(store);
+            }
+
+            auto data = WebStoresData::createShared();
+            data->stores = list;
+
+            auto dto = WebStoresResponse::createShared();
+            dto->ok = true;
+            dto->data = data;
+            return this->ok(dto);
+        }
+
+        std::shared_ptr<OutgoingResponse> handleWealthRanking(const std::shared_ptr<IncomingRequest>& request) const {
+            auto auth = this->authenticate(request);
+            if (!auth.has_value())
+                return this->failAuth(auth.error());
+
+            auto ranking = this->mRuntime.plugin ? this->mRuntime.plugin->getWealthRankingSnapshot() : std::vector<std::pair<std::string, long long>>{};
+            auto list = oatpp::List<oatpp::Object<WebWealthRankEntry>>::createShared();
+            int rank = 1;
+            for (const auto& [name, balance] : ranking) {
+                auto entry = WebWealthRankEntry::createShared();
+                entry->rank = rank++;
+                entry->name = name.c_str();
+                entry->balance = balance;
+                list->push_back(entry);
+            }
+
+            auto data = WebWealthRankingData::createShared();
+            data->entries = list;
+
+            auto dto = WebWealthRankingResponse::createShared();
+            dto->ok = true;
+            dto->data = data;
+            return this->ok(dto);
+        }
+
+        std::shared_ptr<OutgoingResponse> handleStoreRanking(const std::shared_ptr<IncomingRequest>& request) const {
+            auto auth = this->authenticate(request);
+            if (!auth.has_value())
+                return this->failAuth(auth.error());
+
+            auto stores = this->mRuntime.plugin ? this->mRuntime.plugin->getStoreRankingSnapshot() : std::vector<WebStoreSnapshot>{};
+            auto list = oatpp::List<oatpp::Object<WebStoreRankEntry>>::createShared();
+            int rank = 1;
+            for (const auto& entry : stores) {
+                auto item = WebStoreRankEntry::createShared();
+                item->rank = rank++;
+                item->id = entry.id.c_str();
+                item->name = entry.name.c_str();
+                item->icon = entry.icon.c_str();
+                item->owner = entry.owner.c_str();
+                item->introduce = entry.introduce.c_str();
+                list->push_back(item);
+            }
+
+            auto data = WebStoreRankingData::createShared();
+            data->stores = list;
+
+            auto dto = WebStoreRankingResponse::createShared();
+            dto->ok = true;
+            dto->data = data;
+            return this->ok(dto);
+        }
+
     public:
 #include OATPP_CODEGEN_BEGIN(ApiController)
 
@@ -1209,6 +1522,56 @@ namespace LOICollection::server::Plugins {
 
             Action act() override {
                 return _return(controller->handleWsUpgrade(request));
+            }
+        };
+
+        ENDPOINT_ASYNC("GET", "/api/market/items", MarketItems) {
+            ENDPOINT_ASYNC_INIT(MarketItems)
+
+            Action act() override {
+                return _return(controller->handleMarketItems(request));
+            }
+        };
+
+        ENDPOINT_ASYNC("POST", "/api/market/items/{id}/buy", MarketBuy) {
+            ENDPOINT_ASYNC_INIT(MarketBuy)
+
+            std::shared_ptr<WebDispatchSlot> mSlot;
+
+            Action act() override {
+                if (auto immediate = controller->startMarketBuy(request, mSlot))
+                    return _return(immediate);
+                return yieldTo(&MarketBuy::awaitResult);
+            }
+
+            Action awaitResult() {
+                if (!WebDispatch::done(mSlot))
+                    return WebDispatch::waitAsync(mSlot);
+                return _return(controller->finishMarketBuy(mSlot));
+            }
+        };
+
+        ENDPOINT_ASYNC("GET", "/api/market/stores", MarketStores) {
+            ENDPOINT_ASYNC_INIT(MarketStores)
+
+            Action act() override {
+                return _return(controller->handleMarketStores(request));
+            }
+        };
+
+        ENDPOINT_ASYNC("GET", "/api/ranking/wealth", WealthRanking) {
+            ENDPOINT_ASYNC_INIT(WealthRanking)
+
+            Action act() override {
+                return _return(controller->handleWealthRanking(request));
+            }
+        };
+
+        ENDPOINT_ASYNC("GET", "/api/ranking/stores", StoreRanking) {
+            ENDPOINT_ASYNC_INIT(StoreRanking)
+
+            Action act() override {
+                return _return(controller->handleStoreRanking(request));
             }
         };
 

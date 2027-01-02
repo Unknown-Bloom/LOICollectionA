@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <mutex>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -69,6 +70,7 @@
 #include "LOICollectionA/include/form/GUIManager.h"
 
 #include "LOICollectionA/include/server/Plugins/market/MarketPlugin.h"
+#include "LOICollectionA/include/server/Plugins/wallet/WalletPlugin.h"
 #include "LOICollectionA/include/server/Plugins/market/MarketGui.h"
 #include "LOICollectionA/include/server/Plugins/market/MarketStore.h"
 #include "LOICollectionA/include/server/Plugins/market/MarketQuote.h"
@@ -80,6 +82,57 @@ using I18nUtilsTools::tr;
 
 namespace LOICollection::server::Plugins {
     using LOICollection::data::FindMode;
+
+    namespace MarketPluginDetail {
+        std::string fieldOf(const std::unordered_map<std::string, std::string>& row, const char* key, const char* fallback = "") {
+            auto it = row.find(key);
+            return it == row.end() ? std::string(fallback) : it->second;
+        }
+
+        std::string toLowerAscii(std::string text) {
+            for (char& c : text) {
+                if (c >= 'A' && c <= 'Z')
+                    c = static_cast<char>(c - 'A' + 'a');
+            }
+            return text;
+        }
+
+        bool containsIgnoreCase(const std::string& text, const std::string& query) {
+            if (query.empty())
+                return true;
+            return toLowerAscii(text).find(toLowerAscii(query)) != std::string::npos;
+        }
+
+        int parseQuantity(const std::string& snbt) {
+            size_t position = snbt.find("Count");
+            if (position == std::string::npos)
+                return 1;
+
+            size_t colon = snbt.find(':', position + 5);
+            if (colon == std::string::npos)
+                return 1;
+
+            size_t index = colon + 1;
+            while (index < snbt.size() && (snbt[index] == ' ' || snbt[index] == '\t'))
+                ++index;
+
+            long long value = 0;
+            bool digits = false;
+            while (index < snbt.size() && snbt[index] >= '0' && snbt[index] <= '9') {
+                value = value * 10 + (snbt[index] - '0');
+                digits = true;
+                ++index;
+            }
+
+            if (!digits || value <= 0)
+                return 1;
+            return static_cast<int>(std::min<long long>(value, 64));
+        }
+
+        std::string encodeCursor(long long timeNs, const std::string& id) {
+            return std::to_string(timeNs) + ":" + id;
+        }
+    }
 
     struct MarketPlugin::TradeEntry {
         std::string source;
@@ -387,74 +440,251 @@ namespace LOICollection::server::Plugins {
         this->mImpl->mSettling.clear();
     }
 
+    ll::Expected<ListingPurchase> MarketPlugin::purchaseListingData(const std::string& id, const std::string& buyerUuid, const std::string& buyerName, const std::function<ll::Expected<void>(long long)>& debit, const std::function<ll::Expected<void>(long long)>& credit) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
+
+        auto row = this->getItemData(id);
+        if (!row.has_value())
+            return ll::Unexpected(row.error());
+        if (row->empty())
+            return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::ItemNotFound));
+
+        const auto& data = row.value();
+        for (const char* column : { "score", "data", "name", "player_uuid" }) {
+            if (data.contains(column))
+                continue;
+
+            return ll::makeStringError(fmt::format("listing {} has no {} column", id, column));
+        }
+
+        long long price = SystemUtils::toLongLong(data.at("score"), 0);
+        if (price <= 0)
+            return ll::makeStringError("listing has an invalid price");
+
+        std::string sellerUuid = data.at("player_uuid");
+        if (sellerUuid.empty())
+            return ll::makeStringError("listing has no seller");
+        std::string sellerName = MarketPluginDetail::fieldOf(data, "player_name", "Unknown");
+
+        auto debited = debit(price);
+        if (!debited.has_value())
+            return ll::Unexpected(debited.error());
+
+        auto removed = this->delItem(id);
+        if (!removed.has_value()) {
+            if (credit)
+                credit(price).or_else(modules::defaultErrorHandler<MarketPlugin>);
+            return ll::Unexpected(removed.error());
+        }
+
+        auto creditSeller = [this, sellerUuid, sellerName, price]() -> ll::Expected<void> {
+            auto level = ll::service::getLevel();
+            if (level) {
+                if (auto seller = level->getPlayer(mce::UUID::fromString(sellerUuid))) {
+                    ScoreboardUtils::addScore(*seller, this->mImpl->options.TargetScoreboard, static_cast<int>(std::min<long long>(price, std::numeric_limits<int>::max())));
+                    auto wallet = WalletPlugin::getShared();
+                    if (wallet->isValid()) {
+                        wallet->updateBalanceSnapshot(sellerUuid, ScoreboardUtils::getScore(*seller, this->mImpl->options.TargetScoreboard))
+                            .or_else(modules::defaultErrorHandler<MarketPlugin>);
+                    }
+                    return {};
+                }
+            }
+
+            auto current = this->mImpl->market->get<long long>(sellerUuid, "score", 0);
+            if (!current.has_value())
+                return ll::Unexpected(current.error());
+
+            auto tx = this->mImpl->market->tx();
+            if (!tx.has_value())
+                return ll::Unexpected(tx.error());
+
+            return tx->set(sellerUuid, "score", current.value() + price)
+                .and_then([&tx, &sellerUuid, &sellerName]() -> ll::Expected<void> {
+                    return tx->set(sellerUuid, "name", sellerName);
+                })
+                .and_then([&tx]() -> ll::Expected<void> {
+                    return tx->commit().transform([](bool) -> void {});
+                });
+        };
+
+        auto credited = creditSeller();
+        if (!credited.has_value()) {
+            auto restored = this->mImpl->item->setRow(id, data);
+            if (!restored.has_value() && this->getLogger())
+                restored.error().log(*this->getLogger());
+            if (credit)
+                credit(price).or_else(modules::defaultErrorHandler<MarketPlugin>);
+            if (this->getLogger())
+                credited.error().log(*this->getLogger());
+            return ll::Unexpected(credited.error());
+        }
+
+        long long timeNs = SystemUtils::toLongLong(SystemUtils::getCurrentTimestamp(), 0);
+        int score = static_cast<int>(std::min<long long>(price, std::numeric_limits<int>::max()));
+        ll::event::EventBus::getInstance().publish(LOICollection::server::Events::MarketItemSoldEvent(
+            data.at("name"), score, 0, buyerUuid, sellerUuid, timeNs
+        ));
+
+        if (this->getLogger())
+            this->getLogger()->info(fmt::runtime(tr({}, "market.log2")), buyerName, data.at("name"));
+
+        return ListingPurchase{ id, data.at("name"), data.at("data"), sellerUuid, sellerName, price };
+    }
+
+    ll::Expected<ListingPurchase> MarketPlugin::buyListingHeadless(const std::string& buyerUuid, const std::string& buyerName, const std::string& id) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
+
+        auto wallet = WalletPlugin::getShared();
+        if (!wallet->isValid())
+            return ll::makeErrorCodeError(WalletPlugin::makeErrorCode(WalletPluginErrorCode::Invalid));
+
+        auto debit = [wallet, buyerUuid](long long price) -> ll::Expected<void> {
+            return wallet->debit(buyerUuid, price);
+        };
+        auto credit = [wallet, buyerUuid](long long price) -> ll::Expected<void> {
+            return wallet->credit(buyerUuid, price);
+        };
+
+        return this->purchaseListingData(id, buyerUuid, buyerName, debit, credit);
+    }
+
+    ll::Expected<ListingPage> MarketPlugin::getListingsPage(const std::string& query, const std::string& sort, const std::string& before, int limit) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
+
+        auto rows = this->mImpl->item->getRows();
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
+
+        std::vector<ListingSummary> items;
+        items.reserve(rows->size());
+        for (const auto& [id, row] : rows.value()) {
+            ListingSummary item;
+            item.id = id;
+            item.name = MarketPluginDetail::fieldOf(row, "name");
+            item.icon = MarketPluginDetail::fieldOf(row, "icon");
+            item.introduce = MarketPluginDetail::fieldOf(row, "introduce");
+            item.sellerUuid = MarketPluginDetail::fieldOf(row, "player_uuid");
+            item.sellerName = MarketPluginDetail::fieldOf(row, "player_name", "Unknown");
+            item.price = SystemUtils::toLongLong(MarketPluginDetail::fieldOf(row, "score", "0"), 0);
+            item.quantity = MarketPluginDetail::parseQuantity(MarketPluginDetail::fieldOf(row, "data"));
+            item.timeNs = SystemUtils::toLongLong(id, 0);
+
+            if (!query.empty()
+                && !MarketPluginDetail::containsIgnoreCase(item.name, query)
+                && !MarketPluginDetail::containsIgnoreCase(item.introduce, query))
+                continue;
+
+            items.push_back(std::move(item));
+        }
+
+        bool hasCursor = false;
+        long long cursorTime = 0;
+        std::string cursorId;
+        if (!before.empty()) {
+            size_t separator = before.find(':');
+            if (separator != std::string::npos) {
+                cursorTime = SystemUtils::toLongLong(before.substr(0, separator), -1);
+                if (cursorTime >= 0) {
+                    cursorId = before.substr(separator + 1);
+                    hasCursor = true;
+                }
+            }
+        }
+
+        if (hasCursor) {
+            std::vector<ListingSummary> filtered;
+            filtered.reserve(items.size());
+            for (auto& item : items) {
+                if (item.timeNs < cursorTime || (item.timeNs == cursorTime && item.id < cursorId))
+                    filtered.push_back(std::move(item));
+            }
+            items = std::move(filtered);
+        }
+
+        std::string order = sort.empty() ? std::string("new") : MarketPluginDetail::toLowerAscii(sort);
+        std::sort(items.begin(), items.end(), [&order](const ListingSummary& left, const ListingSummary& right) {
+            if (order == "price_asc") {
+                if (left.price != right.price)
+                    return left.price < right.price;
+            } else if (order == "price_desc") {
+                if (left.price != right.price)
+                    return left.price > right.price;
+            } else if (order == "name") {
+                std::string leftName = MarketPluginDetail::toLowerAscii(left.name);
+                std::string rightName = MarketPluginDetail::toLowerAscii(right.name);
+                if (leftName != rightName)
+                    return leftName < rightName;
+            }
+
+            if (left.timeNs != right.timeNs)
+                return left.timeNs > right.timeNs;
+            return left.id > right.id;
+        });
+
+        int maxItems = std::clamp(limit <= 0 ? 20 : limit, 1, 50);
+        size_t take = std::min(items.size(), static_cast<size_t>(maxItems));
+
+        ListingPage page;
+        page.items.assign(items.begin(), items.begin() + static_cast<std::ptrdiff_t>(take));
+        page.hasMore = items.size() > take;
+        if (page.hasMore && !page.items.empty()) {
+            const auto& last = page.items.back();
+            page.nextCursor = MarketPluginDetail::encodeCursor(last.timeNs, last.id);
+        }
+        return page;
+    }
+
     ll::Expected<bool> MarketPlugin::buyItem(Player& player, const std::string& id) {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
 
-        return this->getItemData(id)
-            .and_then([this, id, &player](std::unordered_map<std::string, std::string> data) -> ll::Expected<bool> {
-                if (data.empty())
+        std::string buyerUuid = player.getUuid().asString();
+        std::string buyerName = player.getRealName();
+        std::string scoreboard = this->mImpl->options.TargetScoreboard;
+
+        auto debit = [&player, scoreboard](long long price) -> ll::Expected<void> {
+            if (ScoreboardUtils::getScore(player, scoreboard) < price)
+                return ll::makeErrorCodeError(WalletPlugin::makeErrorCode(WalletPluginErrorCode::InsufficientBalance));
+
+            ScoreboardUtils::reduceScore(player, scoreboard, static_cast<int>(std::min<long long>(price, std::numeric_limits<int>::max())));
+            return {};
+        };
+        auto credit = [&player, scoreboard](long long price) -> ll::Expected<void> {
+            ScoreboardUtils::addScore(player, scoreboard, static_cast<int>(std::min<long long>(price, std::numeric_limits<int>::max())));
+            return {};
+        };
+
+        auto purchased = this->purchaseListingData(id, buyerUuid, buyerName, debit, credit);
+        if (!purchased.has_value()) {
+            if (purchased.error().isA<ll::ErrorCodeError>()) {
+                auto ec = purchased.error().as<ll::ErrorCodeError>().ec;
+                if (ec == makeErrorCode(MarketPluginErrorCode::ItemNotFound)
+                    || ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::InsufficientBalance))
                     return false;
+            }
 
-                for (const char* mColumn : { "score", "data", "name", "player_uuid" }) {
-                    if (data.contains(mColumn))
-                        continue;
+            return ll::Unexpected(purchased.error());
+        }
 
-                    std::string mKeys;
-                    for (const auto& it : data) {
-                        if (!mKeys.empty())
-                            mKeys += ", ";
+        const auto& data = purchased.value();
+        ItemStack itemStack = ItemStack::fromTag(CompoundTag::fromSnbt(data.itemData)->mTags);
+        InventoryUtils::giveItem(player, itemStack, static_cast<int>(itemStack.mCount));
+        player.refreshInventory();
 
-                        mKeys += it.first;
-                    }
+        if (auto seller = ll::service::getLevel()->getPlayer(mce::UUID::fromString(data.sellerUuid))) {
+            LanguagePlugin::getShared()->getLanguage(*seller)
+                .transform([&data, seller](const std::string& language) -> bool {
+                    seller->sendMessage(fmt::format(fmt::runtime(tr(language, "market.gui.sell.sellItem.tips1")), data.itemName));
+                    return true;
+                })
+                .or_else(modules::defaultErrorHandler<MarketPlugin>);
+        }
 
-                    return ll::makeStringError(fmt::format("listing {} has no {} column (present: {})", id, mColumn, mKeys));
-                }
-
-                long long mScore = SystemUtils::toLongLong(data.at("score"), 0);
-                std::string mScoreboard = this->mImpl->options.TargetScoreboard;
-
-                if (ScoreboardUtils::getScore(player, mScoreboard) < mScore) {
-                    return LanguagePlugin::getShared()->getLanguage(player)
-                        .transform([&player](const std::string& language) -> bool {
-                            player.sendMessage(tr(language, "market.gui.sell.sellItem.tips3"));
-
-                            return false;
-                        });
-                }
-
-                return this->delItem(id)
-                    .and_then([this, id, data, mScore, mScoreboard, &player]() -> ll::Expected<bool> {
-                        ScoreboardUtils::reduceScore(player, mScoreboard, static_cast<int>(mScore));
-
-                        ItemStack mItemStack = ItemStack::fromTag(CompoundTag::fromSnbt(data.at("data"))->mTags);
-                        InventoryUtils::giveItem(player, mItemStack, static_cast<int>(mItemStack.mCount));
-
-                        player.refreshInventory();
-
-                        this->getLogger()->info(fmt::runtime(LOICollectionAPI::CallbackUtils::getInstance().translate(tr({}, "market.log2"), player)), data.at("name"));
-
-                        std::string mObject = data.at("player_uuid");
-                        if (Player* mPlayer = ll::service::getLevel()->getPlayer(mce::UUID::fromString(mObject)); mPlayer) {
-                            return LanguagePlugin::getShared()->getLanguage(*mPlayer)
-                                .transform([mScoreboard, mScore, data, mPlayer](const std::string& language) -> bool {
-                                    mPlayer->sendMessage(fmt::format(fmt::runtime(tr(language, "market.gui.sell.sellItem.tips1")), data.at("name")));
-
-                                    ScoreboardUtils::addScore(*mPlayer, mScoreboard, static_cast<int>(mScore));
-
-                                    return true;
-                                });
-                        }
-
-                        return this->mImpl->market->get<long long>(mObject, "score", 0)
-                            .and_then([this, mScore, mObject](long long mMarketScore) -> ll::Expected<bool> {
-                                return this->mImpl->market->set(mObject, "score", mMarketScore + mScore)
-                                    .transform([]() -> bool {
-                                        return true;
-                                    });
-                            });
-                    });
-            });
+        return true;
     }
 
     ll::Expected<bool> MarketPlugin::offshelfItem(Player& player, const std::string& id, bool returnItem) {

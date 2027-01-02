@@ -25,8 +25,13 @@
 #include <ll/api/event/player/PlayerJoinEvent.h>
 #include <ll/api/event/player/PlayerDisconnectEvent.h>
 
+#include <mc/deps/nbt/CompoundTag.h>
+
 #include <mc/world/level/Level.h>
 #include <mc/world/actor/player/Player.h>
+#include <mc/world/actor/player/PlayerInventory.h>
+#include <mc/world/actor/player/Inventory.h>
+#include <mc/world/item/ItemStack.h>
 
 #include <mc/server/commands/CommandOrigin.h>
 #include <mc/server/commands/CommandOutput.h>
@@ -42,6 +47,7 @@
 
 #include "LOICollectionA/utils/I18nUtils.h"
 #include "LOICollectionA/utils/core/SystemUtils.h"
+#include "LOICollectionA/utils/mc-server/InventoryUtils.h"
 
 #include "LOICollectionA/data/sqlite/block/BlockRepository.h"
 
@@ -50,6 +56,7 @@
 #include "LOICollectionA/include/server/Plugins/market/MarketPlugin.h"
 #include "LOICollectionA/include/server/Events/modules/ChatBroadcastEvent.h"
 #include "LOICollectionA/include/server/Events/modules/WalletTransferEvent.h"
+#include "LOICollectionA/include/server/Events/modules/MarketItemSoldEvent.h"
 
 #include "LOICollectionA/modules/server/Plugins/web/WebAuth.h"
 #include "LOICollectionA/modules/server/Plugins/web/WebDispatch.h"
@@ -82,6 +89,7 @@ namespace LOICollection::server::Plugins {
         ll::event::ListenerPtr PlayerDisconnectEventListener;
         ll::event::ListenerPtr ChatBroadcastEventListener;
         ll::event::ListenerPtr WalletTransferEventListener;
+        ll::event::ListenerPtr MarketItemSoldEventListener;
 
         mutable std::shared_mutex mSnapshotMutex;
         std::vector<std::string> mOnlineNames;
@@ -254,6 +262,57 @@ namespace LOICollection::server::Plugins {
             }
             return out;
         }
+
+        bool hasEmptySlot(Player& player) {
+            auto& inventory = player.mInventory->mInventory;
+            for (int slot = 0; slot < inventory->getContainerSize(); ++slot) {
+                ItemStack item = inventory->getItem(slot);
+                if (!item || item.isNull())
+                    return true;
+            }
+            return false;
+        }
+
+        void processDeliveries(WebStore& store, Player& player, observer<ll::io::Logger> logger) {
+            std::string uuid = player.getUuid().asString();
+            auto deliveries = store.listDeliveries(uuid);
+            if (!deliveries.has_value()) {
+                if (logger)
+                    deliveries.error().log(*logger);
+                return;
+            }
+
+            for (const auto& delivery : deliveries.value()) {
+                auto tag = CompoundTag::fromSnbt(delivery.itemData);
+                if (!tag) {
+                    if (logger)
+                        logger->error("Web delivery {} has invalid item data", delivery.id);
+                    static_cast<void>(store.deleteDelivery(delivery.id));
+                    continue;
+                }
+
+                ItemStack itemStack = ItemStack::fromTag(tag->mTags);
+                if (!itemStack || itemStack.isNull()) {
+                    if (logger)
+                        logger->error("Web delivery {} could not build item", delivery.id);
+                    static_cast<void>(store.deleteDelivery(delivery.id));
+                    continue;
+                }
+
+                if (!hasEmptySlot(player)) {
+                    player.sendMessage(tr({}, "web.delivery.full"));
+                    break;
+                }
+
+                InventoryUtils::giveItem(player, itemStack, static_cast<int>(itemStack.mCount));
+                player.refreshInventory();
+                static_cast<void>(store.deleteDelivery(delivery.id));
+                player.sendMessage(fmt::format(fmt::runtime(tr({}, "web.delivery.received")), delivery.name));
+
+                if (logger)
+                    logger->info("Web delivery {} delivered to {}", delivery.id, delivery.name);
+            }
+        }
     }
 
     void WebPlugin::broadcastPresence() {
@@ -283,6 +342,8 @@ namespace LOICollection::server::Plugins {
                 return;
             this->refreshSnapshots();
             this->broadcastPresence();
+            if (this->mImpl->mStore)
+                WebPluginDetail::processDeliveries(*this->mImpl->mStore, event.self(), this->mImpl->logger.get());
         });
         this->mImpl->PlayerDisconnectEventListener = eventBus.emplaceListener<ll::event::PlayerDisconnectEvent>([this](ll::event::PlayerDisconnectEvent& event) mutable -> void {
             if (event.self().isSimulatedPlayer())
@@ -330,6 +391,22 @@ namespace LOICollection::server::Plugins {
             if (event.getToUuid() != event.getFromUuid())
                 this->mImpl->mHub->sendToUuid(event.getToUuid(), "wallet.transfer", data);
         });
+        this->mImpl->MarketItemSoldEventListener = eventBus.emplaceListener<LOICollection::server::Events::MarketItemSoldEvent>([this](LOICollection::server::Events::MarketItemSoldEvent& event) mutable -> void {
+            if (!this->mImpl->mHub)
+                return;
+
+            long long time = event.getTime() / 1000000000LL;
+            std::string data = "{\"itemName\":\"" + WebPluginDetail::jsonEscape(event.getItemName())
+                + "\",\"price\":" + std::to_string(event.getPrice())
+                + ",\"tax\":" + std::to_string(event.getTax())
+                + ",\"buyerUuid\":\"" + WebPluginDetail::jsonEscape(event.getBuyerUuid())
+                + "\",\"sellerUuid\":\"" + WebPluginDetail::jsonEscape(event.getSellerUuid())
+                + "\",\"time\":" + std::to_string(time)
+                + "}";
+            this->mImpl->mHub->sendToUuid(event.getBuyerUuid(), "market.sold", data);
+            if (event.getSellerUuid() != event.getBuyerUuid())
+                this->mImpl->mHub->sendToUuid(event.getSellerUuid(), "market.sold", data);
+        });
     }
 
     void WebPlugin::unlistenEvent() {
@@ -342,10 +419,13 @@ namespace LOICollection::server::Plugins {
             eventBus.removeListener(this->mImpl->ChatBroadcastEventListener);
         if (this->mImpl->WalletTransferEventListener)
             eventBus.removeListener(this->mImpl->WalletTransferEventListener);
+        if (this->mImpl->MarketItemSoldEventListener)
+            eventBus.removeListener(this->mImpl->MarketItemSoldEventListener);
         this->mImpl->PlayerJoinEventListener = nullptr;
         this->mImpl->PlayerDisconnectEventListener = nullptr;
         this->mImpl->ChatBroadcastEventListener = nullptr;
         this->mImpl->WalletTransferEventListener = nullptr;
+        this->mImpl->MarketItemSoldEventListener = nullptr;
     }
 
     std::string WebPlugin::getName() {

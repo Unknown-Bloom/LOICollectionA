@@ -1,5 +1,8 @@
 #pragma once
 
+#include <string>
+#include <vector>
+
 namespace LOICollection::server::Plugins {
     enum class MarketTradeType {
         sell,
@@ -22,5 +25,32 @@ namespace LOICollection::server::Plugins {
         int badReviews30 = 0;
         int reviews30 = 0;
         double globalApprovedAverage = 0.0;
+    };
+
+    struct ListingSummary {
+        std::string id;
+        std::string name;
+        std::string icon;
+        std::string introduce;
+        std::string sellerUuid;
+        std::string sellerName;
+        long long price = 0;
+        int quantity = 1;
+        long long timeNs = 0;
+    };
+
+    struct ListingPage {
+        std::vector<ListingSummary> items;
+        std::string nextCursor;
+        bool hasMore = false;
+    };
+
+    struct ListingPurchase {
+        std::string id;
+        std::string itemName;
+        std::string itemData;
+        std::string sellerUuid;
+        std::string sellerName;
+        long long price = 0;
     };
 }
