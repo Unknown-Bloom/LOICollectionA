@@ -26,7 +26,7 @@ Browser ──HTTP/WS──► WebServer (oatpp 1.4.0 + oatpp-websocket 1.4.0)
 - Write paths (transfer, bank, market purchase, chat) are dispatched through `WebDispatch` to the game thread; coroutines suspend with `oatpp::async::Lock::waitAsync()` without occupying a thread. Timeouts return `504 request_timeout`, while the game thread still writes the idempotency terminal state when it finishes.
 - Static assets are loaded from `<modDir>/web` into memory at startup and served with ETag. When the module is disabled, no port is opened, no `web.db` is created, and no command or event listener is registered.
 - Controllers and the support layer hide implementation details with pimpl (`struct Impl` + `std::unique_ptr<Impl>`). DTOs are split by domain into `include/server/Plugins/web/dto/WebDto*.h` and aggregated by `WebDto.h`. oatpp headers appear only in `modules/server/Plugins/web/**.cpp`, internal `detail/` headers and `dto/` headers, while public module headers (`WebPlugin.h`, `WebSchema.h`) and `Global.h` do not include oatpp.
-- oatpp 1.4.0 and oatpp-websocket 1.4.0 are pinned by source commit and SHA-256 through the project-local package repository `third_party/xmake-repo`.
+- oatpp 1.4.0 and oatpp-websocket 1.4.0 are pinned by source commit and SHA-256 through the project-local package repository `scripts/third_party/xmake-repo`.
 
 ## Configuration
 

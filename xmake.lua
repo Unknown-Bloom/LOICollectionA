@@ -1,7 +1,7 @@
 add_rules("mode.debug", "mode.release")
 
 add_repositories("liteldev-repo https://github.com/LiteLDev/xmake-repo.git")
-add_repositories("loicollection-repo third_party/xmake-repo")
+add_repositories("loicollection-repo scripts/third_party/xmake-repo")
 
 package("libsodium")
     set_homepage("https://libsodium.org")

@@ -26,7 +26,7 @@
 - 写路径（转账、银行存取、市场购买、聊天发送）通过 `WebDispatch` 投递到游戏线程，协程以 `oatpp::async::Lock::waitAsync()` 挂起而不占用线程；超时返回 `504 request_timeout`，游戏线程稍后完成时仍会写回幂等终态。
 - 浏览器静态资源从插件目录 `web/` 在启动时读入内存，带 ETag 直出；未启用模块时不监听端口、不创建 `web.db`、不注册命令与事件监听。
 - 控制器与支持层均使用 pimpl（`struct Impl` + `std::unique_ptr<Impl>`）隐藏实现细节；DTO 按领域拆分为 `include/server/Plugins/web/dto/WebDto*.h`，由 `WebDto.h` 汇总。oatpp 头文件仅出现在 `modules/server/Plugins/web/**.cpp`、内部 `detail/` 头与 `dto/` 头，公共模块头（`WebPlugin.h`、`WebSchema.h`）与 `Global.h` 不包含 oatpp。
-- oatpp 1.4.0 与 oatpp-websocket 1.4.0 通过项目内本地包仓库 `third_party/xmake-repo` 固定源码提交与 SHA-256。
+- oatpp 1.4.0 与 oatpp-websocket 1.4.0 通过项目内本地包仓库 `scripts/third_party/xmake-repo` 固定源码提交与 SHA-256。
 
 ## 配置
 
