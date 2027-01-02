@@ -69,12 +69,12 @@ namespace LOICollection::server::Plugins {
         std::shared_ptr<BlockRepository> db;
         std::shared_ptr<ll::io::Logger> logger;
 
-        std::unique_ptr<WebStore> mStore;
-        std::unique_ptr<WebAuth> mAuth;
+        std::shared_ptr<WebStore> mStore;
+        std::shared_ptr<WebAuth> mAuth;
         std::shared_ptr<WebHub> mHub;
-        std::unique_ptr<WebDispatch> mDispatch;
-        std::unique_ptr<WebRateLimiter> mLimiter;
-        std::unique_ptr<WebServer> mServer;
+        std::shared_ptr<WebDispatch> mDispatch;
+        std::shared_ptr<WebRateLimiter> mLimiter;
+        std::shared_ptr<WebServer> mServer;
 
         ll::event::ListenerPtr PlayerJoinEventListener;
         ll::event::ListenerPtr PlayerDisconnectEventListener;
@@ -269,11 +269,11 @@ namespace LOICollection::server::Plugins {
         this->mImpl->logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
         this->mImpl->options = ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get().ServerConfig.Plugins.Web;
 
-        this->mImpl->mStore = std::make_unique<WebStore>(this->mImpl->db, this->mImpl->logger);
-        this->mImpl->mAuth = std::make_unique<WebAuth>(this->mImpl->mStore.get(), this->mImpl->options, this->mImpl->logger);
+        this->mImpl->mStore = std::make_shared<WebStore>(this->mImpl->db, this->mImpl->logger);
+        this->mImpl->mAuth = std::make_shared<WebAuth>(this->mImpl->mStore.get(), this->mImpl->options, this->mImpl->logger);
         this->mImpl->mHub = std::make_shared<WebHub>(static_cast<std::size_t>(std::max(1, this->mImpl->options.ChatHistorySize)));
-        this->mImpl->mDispatch = std::make_unique<WebDispatch>(this->mImpl->options.DispatchTimeoutMs);
-        this->mImpl->mLimiter = std::make_unique<WebRateLimiter>(1024);
+        this->mImpl->mDispatch = std::make_shared<WebDispatch>(this->mImpl->options.DispatchTimeoutMs);
+        this->mImpl->mLimiter = std::make_shared<WebRateLimiter>(1024);
         this->mImpl->mLoaded.store(true, std::memory_order_release);
 
         return true;
@@ -290,16 +290,16 @@ namespace LOICollection::server::Plugins {
         auto config = ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get();
 
         WebRuntime runtime;
-        runtime.store = this->mImpl->mStore.get();
-        runtime.auth = this->mImpl->mAuth.get();
-        runtime.hub = this->mImpl->mHub.get();
-        runtime.dispatch = this->mImpl->mDispatch.get();
-        runtime.limiter = this->mImpl->mLimiter.get();
+        runtime.store = this->mImpl->mStore;
+        runtime.auth = this->mImpl->mAuth;
+        runtime.hub = this->mImpl->mHub;
+        runtime.dispatch = this->mImpl->mDispatch;
+        runtime.limiter = this->mImpl->mLimiter;
         runtime.plugin = this;
         runtime.config = config;
         runtime.webRoot = std::filesystem::path(LOICollection::A::getInstance().getSelf().getModDir()) / "web";
 
-        this->mImpl->mServer = std::make_unique<WebServer>(std::move(runtime));
+        this->mImpl->mServer = std::make_shared<WebServer>(std::move(runtime));
         if (!this->mImpl->mServer->start())
             return ll::makeStringError("failed to start web server");
 

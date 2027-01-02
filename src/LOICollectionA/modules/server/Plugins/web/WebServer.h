@@ -78,11 +78,11 @@ namespace LOICollection::server::Plugins {
     };
 
     struct WebRuntime {
-        observer<WebStore> store = nullptr;
-        observer<WebAuth> auth = nullptr;
-        observer<WebHub> hub = nullptr;
-        observer<WebDispatch> dispatch = nullptr;
-        observer<WebRateLimiter> limiter = nullptr;
+        std::shared_ptr<WebStore> store;
+        std::shared_ptr<WebAuth> auth;
+        std::shared_ptr<WebHub> hub;
+        std::shared_ptr<WebDispatch> dispatch;
+        std::shared_ptr<WebRateLimiter> limiter;
         observer<WebPlugin> plugin = nullptr;
         observer<const WebAssetStore> assets = nullptr;
         Config::C_Config config;

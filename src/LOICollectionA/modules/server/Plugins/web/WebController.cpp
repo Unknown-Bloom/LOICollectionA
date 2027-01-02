@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <any>
 #include <memory>
 #include <optional>
 #include <string>
@@ -7,6 +8,7 @@
 
 #include <ll/api/Expected.h>
 #include <ll/api/io/Logger.h>
+#include <ll/api/service/Bedrock.h>
 
 #include <mc/world/level/Level.h>
 #include <mc/world/actor/player/Player.h>
@@ -63,6 +65,130 @@ namespace LOICollection::server::Plugins {
             WebSession session;
             std::string token;
         };
+
+        struct ErrorInfo {
+            int status = 500;
+            std::string code = "internal_error";
+            std::string message = "Internal error";
+        };
+
+        struct OverviewPayload {
+            long long balance = 0;
+            long long principal = 0;
+            long long interest = 0;
+            int rank = 0;
+            int rankTotal = 0;
+            int online = 0;
+            std::vector<WalletLedgerEntry> recent;
+        };
+
+        struct BankPayload {
+            long long balance = 0;
+        };
+
+        std::string jsonEscape(const std::string& text) {
+            std::string out;
+            out.reserve(text.size() + 8);
+            for (unsigned char c : text) {
+                switch (c) {
+                    case '"': out += "\\\""; break;
+                    case '\\': out += "\\\\"; break;
+                    case '\b': out += "\\b"; break;
+                    case '\f': out += "\\f"; break;
+                    case '\n': out += "\\n"; break;
+                    case '\r': out += "\\r"; break;
+                    case '\t': out += "\\t"; break;
+                    default:
+                        if (c < 0x20) {
+                            static const char* digits = "0123456789abcdef";
+                            out += "\\u00";
+                            out.push_back(digits[(c >> 4) & 0x0F]);
+                            out.push_back(digits[c & 0x0F]);
+                        } else {
+                            out.push_back(static_cast<char>(c));
+                        }
+                }
+            }
+            return out;
+        }
+
+        ErrorInfo walletErrorInfo(const ll::Error& error) {
+            if (error.isA<ll::ErrorCodeError>()) {
+                auto ec = error.as<ll::ErrorCodeError>().ec;
+                if (ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::Invalid))
+                    return { 403, "module_disabled", "Wallet module is disabled" };
+                if (ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::NotFound))
+                    return { 404, "not_found", "Target player not found" };
+                if (ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::BelowMinimum))
+                    return { 409, "below_minimum", "Transfer amount below minimum" };
+                if (ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::DailyLimitExceeded))
+                    return { 429, "daily_limit_exceeded", "Daily transfer limit exceeded" };
+                if (ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::CooldownActive))
+                    return { 429, "cooldown_active", "Transfer cooldown is active" };
+                if (ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::ConfirmRequired))
+                    return { 409, "confirm_required", "Large transfer requires confirmation" };
+                if (ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::BankEmpty))
+                    return { 404, "not_found", "No bank deposit found" };
+                if (ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::BelowMinDeposit))
+                    return { 409, "below_min_deposit", "Deposit below the minimum amount" };
+                if (ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::InsufficientBalance))
+                    return { 409, "insufficient_balance", "Insufficient balance" };
+                if (ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::InvalidArgument))
+                    return { 400, "invalid_argument", "Invalid argument" };
+            }
+            return { 500, "internal_error", "Internal error" };
+        }
+
+        WebDispatchOutcome walletErrorOutcome(const ll::Error& error, observer<WebPlugin> plugin) {
+            auto info = walletErrorInfo(error);
+            if (info.status == 500 && plugin && plugin->getLogger())
+                error.log(*plugin->getLogger());
+
+            WebDispatchOutcome outcome;
+            outcome.ok = false;
+            outcome.status = info.status;
+            outcome.code = info.code;
+            outcome.message = info.message;
+            return outcome;
+        }
+
+        std::string resolvePlayerUuid(const std::string& name) {
+            if (name.empty())
+                return {};
+
+            auto level = ll::service::getLevel();
+            if (!level)
+                return {};
+
+            if (auto player = level->getPlayer(name))
+                return player->getUuid().asString();
+
+            auto wallet = WalletPlugin::getShared();
+            if (!wallet->isValid())
+                return {};
+
+            auto info = wallet->getPlayerInfo();
+            if (!info.has_value())
+                return {};
+
+            for (const auto& [uuid, playerName] : info.value()) {
+                if (playerName == name)
+                    return uuid;
+            }
+            return {};
+        }
+
+        std::string transferEventJson(const WalletTransferResult& result, const std::string& fromUuid, const std::string& fromName, long long time) {
+            return std::string("{\"fromUuid\":\"") + jsonEscape(fromUuid)
+                + "\",\"fromName\":\"" + jsonEscape(fromName)
+                + "\",\"toUuid\":\"" + jsonEscape(result.targetUuid)
+                + "\",\"toName\":\"" + jsonEscape(result.targetName)
+                + "\",\"amount\":" + std::to_string(result.amount)
+                + ",\"fee\":" + std::to_string(result.fee)
+                + ",\"received\":" + std::to_string(result.received)
+                + ",\"time\":" + std::to_string(time)
+                + "}";
+        }
     }
 
     class WebController final : public oatpp::web::server::api::ApiController {
@@ -281,6 +407,456 @@ namespace LOICollection::server::Plugins {
             return response;
         }
 
+        std::shared_ptr<OutgoingResponse> rawJson(int statusCode, const std::string& body) const {
+            auto response = this->createResponse(oatpp::web::protocol::http::Status(statusCode, "OK"), oatpp::String(body));
+            response->putHeader("Content-Type", "application/json; charset=utf-8");
+            return response;
+        }
+
+        std::shared_ptr<OutgoingResponse> withHeader(std::shared_ptr<OutgoingResponse> response, const char* name, const std::string& value) const {
+            response->putHeader(name, value.c_str());
+            return response;
+        }
+
+        std::string serialize(const oatpp::Void& dto) const {
+            return WebControllerDetail::toStd(this->mMapper->writeToString(dto));
+        }
+
+        std::shared_ptr<OutgoingResponse> failWallet(const ll::Error& error) const {
+            auto info = WebControllerDetail::walletErrorInfo(error);
+            if (info.status == 500 && this->mRuntime.plugin && this->mRuntime.plugin->getLogger())
+                error.log(*this->mRuntime.plugin->getLogger());
+            return this->fail(oatpp::web::protocol::http::Status(info.status, "Error"), info.code, info.message);
+        }
+
+        std::shared_ptr<OutgoingResponse> failDispatch(const WebDispatchOutcome& outcome) const {
+            if (!outcome.body.empty())
+                return this->rawJson(outcome.status > 0 ? outcome.status : 200, outcome.body);
+
+            int status = outcome.status > 0 ? outcome.status : 500;
+            std::string code = outcome.code.empty() ? "internal_error" : outcome.code;
+            std::string message = outcome.message.empty() ? code : outcome.message;
+            return this->fail(oatpp::web::protocol::http::Status(status, "Error"), code, message);
+        }
+
+        std::shared_ptr<OutgoingResponse> startOverview(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
+            auto auth = this->authenticate(request);
+            if (!auth.has_value())
+                return this->failAuth(auth.error());
+
+            auto runtime = this->mRuntime;
+            std::string uuid = auth.value().session.uuid;
+            slot = runtime.dispatch->submit([runtime, uuid]() -> WebDispatchOutcome {
+                WebControllerDetail::OverviewPayload payload;
+                auto wallet = WalletPlugin::getShared();
+                if (wallet->isValid()) {
+                    if (auto value = wallet->getBalance(uuid); value.has_value())
+                        payload.balance = value.value();
+                    if (auto value = wallet->getBank(uuid); value.has_value()) {
+                        payload.principal = value->principal;
+                        payload.interest = value->interest;
+                    }
+                    if (auto value = wallet->getWealthRank(uuid); value.has_value())
+                        payload.rank = value->first;
+                    if (auto value = wallet->getWealthRanking(0); value.has_value())
+                        payload.rankTotal = static_cast<int>(value->size());
+                    if (auto value = wallet->getLedgerPage(uuid, "", 5); value.has_value())
+                        payload.recent = std::move(value->entries);
+                }
+                if (runtime.plugin)
+                    payload.online = runtime.plugin->getOnlineCount();
+
+                WebDispatchOutcome outcome;
+                outcome.ok = true;
+                outcome.status = 200;
+                outcome.payload = std::move(payload);
+                return outcome;
+            });
+            return nullptr;
+        }
+
+        std::shared_ptr<OutgoingResponse> finishOverview(const std::shared_ptr<WebDispatchSlot>& slot) const {
+            auto outcome = WebDispatch::take(slot);
+            if (!outcome.ok)
+                return this->failDispatch(outcome);
+
+            auto payload = std::any_cast<WebControllerDetail::OverviewPayload>(outcome.payload);
+
+            auto bank = WebBankData::createShared();
+            bank->principal = payload.principal;
+            bank->interest = payload.interest;
+
+            auto recent = oatpp::List<oatpp::Object<WebLedgerEntry>>::createShared();
+            for (const auto& entry : payload.recent) {
+                auto item = WebLedgerEntry::createShared();
+                item->id = entry.id.c_str();
+                item->fromUuid = entry.fromUuid.c_str();
+                item->fromName = entry.fromName.c_str();
+                item->toUuid = entry.toUuid.c_str();
+                item->toName = entry.toName.c_str();
+                item->type = entry.type.c_str();
+                item->amount = entry.amount;
+                item->fee = entry.fee;
+                item->time = entry.timeNs / 1000000000LL;
+                item->direction = entry.outgoing ? "out" : "in";
+                recent->push_back(item);
+            }
+
+            auto data = WebOverviewData::createShared();
+            data->balance = payload.balance;
+            data->bank = bank;
+            data->rank = payload.rank;
+            data->rankTotal = payload.rankTotal;
+            data->online = payload.online;
+            data->recentLedger = recent;
+
+            auto dto = WebOverviewResponse::createShared();
+            dto->ok = true;
+            dto->data = data;
+            return this->ok(dto);
+        }
+
+        std::shared_ptr<OutgoingResponse> handleLedger(const std::shared_ptr<IncomingRequest>& request) const {
+            auto auth = this->authenticate(request);
+            if (!auth.has_value())
+                return this->failAuth(auth.error());
+
+            auto wallet = WalletPlugin::getShared();
+            if (!wallet->isValid())
+                return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Wallet module is disabled");
+
+            std::string before = WebControllerDetail::queryOf(request, "before");
+            int limit = SystemUtils::toInt(WebControllerDetail::queryOf(request, "limit", "20"), 20);
+
+            auto page = wallet->getLedgerPage(auth.value().session.uuid, before, limit);
+            if (!page.has_value())
+                return this->failWallet(page.error());
+
+            auto entries = oatpp::List<oatpp::Object<WebLedgerEntry>>::createShared();
+            for (const auto& entry : page.value().entries) {
+                auto item = WebLedgerEntry::createShared();
+                item->id = entry.id.c_str();
+                item->fromUuid = entry.fromUuid.c_str();
+                item->fromName = entry.fromName.c_str();
+                item->toUuid = entry.toUuid.c_str();
+                item->toName = entry.toName.c_str();
+                item->type = entry.type.c_str();
+                item->amount = entry.amount;
+                item->fee = entry.fee;
+                item->time = entry.timeNs / 1000000000LL;
+                item->direction = entry.outgoing ? "out" : "in";
+                entries->push_back(item);
+            }
+
+            auto data = WebLedgerPageData::createShared();
+            data->entries = entries;
+            data->nextCursor = page.value().nextCursor.c_str();
+            data->hasMore = page.value().hasMore;
+
+            auto dto = WebLedgerPageResponse::createShared();
+            dto->ok = true;
+            dto->data = data;
+            return this->ok(dto);
+        }
+
+        std::shared_ptr<OutgoingResponse> handleBank(const std::shared_ptr<IncomingRequest>& request) const {
+            auto auth = this->authenticate(request);
+            if (!auth.has_value())
+                return this->failAuth(auth.error());
+
+            auto wallet = WalletPlugin::getShared();
+            if (!wallet->isValid())
+                return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Wallet module is disabled");
+
+            auto bank = wallet->getBank(auth.value().session.uuid);
+            if (!bank.has_value())
+                return this->failWallet(bank.error());
+
+            auto data = WebBankData::createShared();
+            data->principal = bank->principal;
+            data->interest = bank->interest;
+
+            auto dto = WebBankResponse::createShared();
+            dto->ok = true;
+            dto->data = data;
+            return this->ok(dto);
+        }
+
+        std::shared_ptr<OutgoingResponse> startTransfer(const std::shared_ptr<IncomingRequest>& request, const oatpp::String& body, std::shared_ptr<WebDispatchSlot>& slot) {
+            auto auth = this->authenticate(request);
+            if (!auth.has_value())
+                return this->failAuth(auth.error());
+
+            const auto& options = this->mRuntime.config.ServerConfig.Plugins.Web;
+            auto wallet = WalletPlugin::getShared();
+            if (!wallet->isValid() || !options.AllowTransfer)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Transfer is disabled");
+
+            if (body && body->size() > 64 * 1024)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large");
+
+            oatpp::Object<WebTransferRequest> dto;
+            try {
+                dto = this->mMapper->readFromString<oatpp::Object<WebTransferRequest>>(body ? body : oatpp::String("{}"));
+            } catch (...) {
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+            }
+
+            if (!dto)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+
+            std::string target = WebControllerDetail::toStd(dto->target);
+            if (!WebAuth::isValidPlayerName(target))
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid target player name");
+
+            long long amount = dto->amount ? static_cast<long long>(*dto->amount) : 0;
+            if (!WebAuth::isValidAmount(amount))
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid amount");
+
+            bool confirmed = dto->confirmed ? static_cast<bool>(*dto->confirmed) : false;
+            std::string note = WebAuth::sanitizeText(WebControllerDetail::toStd(dto->note), 64);
+
+            std::string clientKey = WebControllerDetail::headerOf(request, "Idempotency-Key");
+            if (!WebAuth::isValidIdempotencyKey(clientKey))
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid Idempotency-Key");
+
+            const auto& session = auth.value().session;
+            if (this->mRuntime.limiter) {
+                if (!this->mRuntime.limiter->allow("transfer_fast", session.tokenHash, 1.0, 0.5)
+                    || !this->mRuntime.limiter->allow("transfer_min", session.tokenHash, 20.0, 20.0 / 60.0))
+                    return this->fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+            }
+
+            long long now = SystemUtils::getEpochSeconds();
+            std::string key = session.uuid + ":transfer:" + clientKey;
+
+            auto begun = this->mRuntime.store->beginIdempotency(key, session.uuid, "transfer", now, now + 600);
+            if (!begun.has_value())
+                return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+
+            if (begun->state == WebIdempotencyState::Completed)
+                return this->rawJson(200, begun->response);
+
+            if (begun->state == WebIdempotencyState::Pending) {
+                auto response = this->fail(oatpp::web::protocol::http::Status::CODE_409, "idempotency_conflict", "Request is still processing");
+                return this->withHeader(response, "Retry-After", "1");
+            }
+
+            auto runtime = this->mRuntime;
+            auto mapper = this->mMapper;
+            std::string uuid = session.uuid;
+            std::string name = session.name;
+            slot = runtime.dispatch->submit([runtime, mapper, uuid, name, target, amount, confirmed, note, key, now]() -> WebDispatchOutcome {
+                auto wallet = WalletPlugin::getShared();
+                if (!wallet->isValid()) {
+                    if (runtime.store)
+                        runtime.store->failIdempotency(key).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
+                    WebDispatchOutcome outcome;
+                    outcome.ok = false;
+                    outcome.status = 403;
+                    outcome.code = "module_disabled";
+                    outcome.message = "Wallet module is disabled";
+                    return outcome;
+                }
+
+                std::string targetUuid = WebControllerDetail::resolvePlayerUuid(target);
+                if (targetUuid.empty()) {
+                    if (runtime.store)
+                        runtime.store->failIdempotency(key).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
+                    WebDispatchOutcome outcome;
+                    outcome.ok = false;
+                    outcome.status = 404;
+                    outcome.code = "not_found";
+                    outcome.message = "Target player not found";
+                    return outcome;
+                }
+
+                auto transferred = wallet->transferFrom(uuid, name, targetUuid, amount, confirmed);
+                if (!transferred.has_value()) {
+                    if (runtime.store)
+                        runtime.store->failIdempotency(key).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
+                    return WebControllerDetail::walletErrorOutcome(transferred.error(), runtime.plugin);
+                }
+
+                const auto& result = transferred.value();
+
+                auto data = WebTransferData::createShared();
+                data->amount = result.amount;
+                data->fee = result.fee;
+                data->received = result.received;
+                data->balance = result.balance;
+                data->target = result.targetUuid.c_str();
+                data->targetName = result.targetName.c_str();
+
+                auto dto = WebTransferResponse::createShared();
+                dto->ok = true;
+                dto->data = data;
+                std::string responseBody = WebControllerDetail::toStd(mapper->writeToString(dto));
+
+                if (runtime.store)
+                    runtime.store->completeIdempotency(key, responseBody).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
+
+                if (runtime.hub) {
+                    std::string eventJson = WebControllerDetail::transferEventJson(result, uuid, name, now);
+                    runtime.hub->sendToUuid(uuid, "wallet.transfer", eventJson);
+                    runtime.hub->sendToUuid(result.targetUuid, "wallet.transfer", eventJson);
+                }
+
+                if (runtime.plugin && runtime.plugin->getLogger()) {
+                    runtime.plugin->getLogger()->info("Web transfer: from={} to={} amount={} fee={} confirmed={} note={}",
+                        name, result.targetName, result.amount, result.fee, confirmed, note);
+                }
+
+                WebDispatchOutcome outcome;
+                outcome.ok = true;
+                outcome.status = 200;
+                outcome.body = std::move(responseBody);
+                return outcome;
+            });
+            return nullptr;
+        }
+
+        std::shared_ptr<OutgoingResponse> finishTransfer(const std::shared_ptr<WebDispatchSlot>& slot) const {
+            auto outcome = WebDispatch::take(slot);
+            return this->failDispatch(outcome);
+        }
+
+        std::shared_ptr<OutgoingResponse> startBankDeposit(const std::shared_ptr<IncomingRequest>& request, const oatpp::String& body, std::shared_ptr<WebDispatchSlot>& slot) {
+            auto auth = this->authenticate(request);
+            if (!auth.has_value())
+                return this->failAuth(auth.error());
+
+            const auto& options = this->mRuntime.config.ServerConfig.Plugins.Web;
+            auto wallet = WalletPlugin::getShared();
+            if (!wallet->isValid() || !options.AllowBank)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Bank is disabled");
+
+            if (body && body->size() > 64 * 1024)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large");
+
+            oatpp::Object<WebBankDepositRequest> dto;
+            try {
+                dto = this->mMapper->readFromString<oatpp::Object<WebBankDepositRequest>>(body ? body : oatpp::String("{}"));
+            } catch (...) {
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+            }
+
+            if (!dto)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+
+            long long amount = dto->amount ? static_cast<long long>(*dto->amount) : 0;
+            if (!WebAuth::isValidAmount(amount))
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid amount");
+
+            auto runtime = this->mRuntime;
+            std::string uuid = auth.value().session.uuid;
+            slot = runtime.dispatch->submit([runtime, uuid, amount]() -> WebDispatchOutcome {
+                auto level = ll::service::getLevel();
+                if (!level) {
+                    WebDispatchOutcome outcome;
+                    outcome.ok = false;
+                    outcome.status = 500;
+                    outcome.code = "internal_error";
+                    outcome.message = "Internal error";
+                    return outcome;
+                }
+
+                auto player = level->getPlayer(mce::UUID::fromString(uuid));
+                if (!player) {
+                    WebDispatchOutcome outcome;
+                    outcome.ok = false;
+                    outcome.status = 409;
+                    outcome.code = "player_offline";
+                    outcome.message = "Player must be online for bank operations";
+                    return outcome;
+                }
+
+                auto wallet = WalletPlugin::getShared();
+                auto deposited = wallet->bankDeposit(*player, amount);
+                if (!deposited.has_value())
+                    return WebControllerDetail::walletErrorOutcome(deposited.error(), runtime.plugin);
+
+                auto balance = wallet->getBalance(uuid);
+                if (!balance.has_value())
+                    return WebControllerDetail::walletErrorOutcome(balance.error(), runtime.plugin);
+
+                WebControllerDetail::BankPayload payload{ balance.value() };
+                WebDispatchOutcome outcome;
+                outcome.ok = true;
+                outcome.status = 200;
+                outcome.payload = payload;
+                return outcome;
+            });
+            return nullptr;
+        }
+
+        std::shared_ptr<OutgoingResponse> startBankWithdraw(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
+            auto auth = this->authenticate(request);
+            if (!auth.has_value())
+                return this->failAuth(auth.error());
+
+            const auto& options = this->mRuntime.config.ServerConfig.Plugins.Web;
+            auto wallet = WalletPlugin::getShared();
+            if (!wallet->isValid() || !options.AllowBank)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Bank is disabled");
+
+            auto runtime = this->mRuntime;
+            std::string uuid = auth.value().session.uuid;
+            slot = runtime.dispatch->submit([runtime, uuid]() -> WebDispatchOutcome {
+                auto level = ll::service::getLevel();
+                if (!level) {
+                    WebDispatchOutcome outcome;
+                    outcome.ok = false;
+                    outcome.status = 500;
+                    outcome.code = "internal_error";
+                    outcome.message = "Internal error";
+                    return outcome;
+                }
+
+                auto player = level->getPlayer(mce::UUID::fromString(uuid));
+                if (!player) {
+                    WebDispatchOutcome outcome;
+                    outcome.ok = false;
+                    outcome.status = 409;
+                    outcome.code = "player_offline";
+                    outcome.message = "Player must be online for bank operations";
+                    return outcome;
+                }
+
+                auto wallet = WalletPlugin::getShared();
+                auto withdrawn = wallet->bankWithdraw(*player);
+                if (!withdrawn.has_value())
+                    return WebControllerDetail::walletErrorOutcome(withdrawn.error(), runtime.plugin);
+
+                auto balance = wallet->getBalance(uuid);
+                if (!balance.has_value())
+                    return WebControllerDetail::walletErrorOutcome(balance.error(), runtime.plugin);
+
+                WebControllerDetail::BankPayload payload{ balance.value() };
+                WebDispatchOutcome outcome;
+                outcome.ok = true;
+                outcome.status = 200;
+                outcome.payload = payload;
+                return outcome;
+            });
+            return nullptr;
+        }
+
+        std::shared_ptr<OutgoingResponse> finishBank(const std::shared_ptr<WebDispatchSlot>& slot) const {
+            auto outcome = WebDispatch::take(slot);
+            if (!outcome.ok)
+                return this->failDispatch(outcome);
+
+            auto payload = std::any_cast<WebControllerDetail::BankPayload>(outcome.payload);
+            auto data = WebBankActionData::createShared();
+            data->balance = payload.balance;
+
+            auto dto = WebBankActionResponse::createShared();
+            dto->ok = true;
+            dto->data = data;
+            return this->ok(dto);
+        }
+
     public:
 #include OATPP_CODEGEN_BEGIN(ApiController)
 
@@ -309,6 +885,102 @@ namespace LOICollection::server::Plugins {
 
             Action act() override {
                 return _return(controller->handleSession(request));
+            }
+        };
+
+        ENDPOINT_ASYNC("GET", "/api/overview", Overview) {
+            ENDPOINT_ASYNC_INIT(Overview)
+
+            std::shared_ptr<WebDispatchSlot> mSlot;
+
+            Action act() override {
+                if (auto immediate = controller->startOverview(request, mSlot))
+                    return _return(immediate);
+                return yieldTo(&Overview::awaitResult);
+            }
+
+            Action awaitResult() {
+                if (!WebDispatch::done(mSlot))
+                    return WebDispatch::waitAsync(mSlot);
+                return _return(controller->finishOverview(mSlot));
+            }
+        };
+
+        ENDPOINT_ASYNC("GET", "/api/wallet/ledger", Ledger) {
+            ENDPOINT_ASYNC_INIT(Ledger)
+
+            Action act() override {
+                return _return(controller->handleLedger(request));
+            }
+        };
+
+        ENDPOINT_ASYNC("POST", "/api/wallet/transfer", Transfer) {
+            ENDPOINT_ASYNC_INIT(Transfer)
+
+            std::shared_ptr<WebDispatchSlot> mSlot;
+
+            Action act() override {
+                return request->readBodyToStringAsync().callbackTo(&Transfer::onBody);
+            }
+
+            Action onBody(const oatpp::String& body) {
+                if (auto immediate = controller->startTransfer(request, body, mSlot))
+                    return _return(immediate);
+                return yieldTo(&Transfer::awaitResult);
+            }
+
+            Action awaitResult() {
+                if (!WebDispatch::done(mSlot))
+                    return WebDispatch::waitAsync(mSlot);
+                return _return(controller->finishTransfer(mSlot));
+            }
+        };
+
+        ENDPOINT_ASYNC("GET", "/api/wallet/bank", Bank) {
+            ENDPOINT_ASYNC_INIT(Bank)
+
+            Action act() override {
+                return _return(controller->handleBank(request));
+            }
+        };
+
+        ENDPOINT_ASYNC("POST", "/api/wallet/bank/deposit", BankDeposit) {
+            ENDPOINT_ASYNC_INIT(BankDeposit)
+
+            std::shared_ptr<WebDispatchSlot> mSlot;
+
+            Action act() override {
+                return request->readBodyToStringAsync().callbackTo(&BankDeposit::onBody);
+            }
+
+            Action onBody(const oatpp::String& body) {
+                if (auto immediate = controller->startBankDeposit(request, body, mSlot))
+                    return _return(immediate);
+                return yieldTo(&BankDeposit::awaitResult);
+            }
+
+            Action awaitResult() {
+                if (!WebDispatch::done(mSlot))
+                    return WebDispatch::waitAsync(mSlot);
+                return _return(controller->finishBank(mSlot));
+            }
+        };
+
+        ENDPOINT_ASYNC("POST", "/api/wallet/bank/withdraw", BankWithdraw) {
+            ENDPOINT_ASYNC_INIT(BankWithdraw)
+
+            std::shared_ptr<WebDispatchSlot> mSlot;
+
+            Action act() override {
+                if (auto immediate = controller->startBankWithdraw(request, mSlot))
+                    return _return(immediate);
+                return yieldTo(&BankWithdraw::awaitResult);
+            }
+
+            Action awaitResult() {
+                if (!WebDispatch::done(mSlot))
+                    return WebDispatch::waitAsync(mSlot);
+                return _return(controller->finishBank(mSlot));
             }
         };
 
