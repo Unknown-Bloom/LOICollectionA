@@ -17,7 +17,7 @@
 #include "LOICollectionA/include/server/Plugins/web/detail/WebSupport.h"
 
 namespace LOICollection::server::Plugins::WebDetail {
-    ErrorInfo chatErrorInfo(ll::Error error) {
+    ErrorInfo chatErrorInfo(ll::Error& error) {
         if (error.isA<ll::ErrorCodeError>()) {
             auto ec = error.as<ll::ErrorCodeError>().ec;
             if (ec == ChatPlugin::makeErrorCode(ChatPluginErrorCode::Muted))
@@ -28,7 +28,7 @@ namespace LOICollection::server::Plugins::WebDetail {
         return { 500, "internal_error", "Internal error" };
     }
 
-    ErrorInfo marketErrorInfo(ll::Error error) {
+    ErrorInfo marketErrorInfo(ll::Error& error) {
         if (error.isA<ll::ErrorCodeError>()) {
             auto ec = error.as<ll::ErrorCodeError>().ec;
             if (ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::Invalid)
@@ -68,14 +68,14 @@ namespace LOICollection::server::Plugins::WebDetail {
         return { 500, "internal_error", "Internal error" };
     }
 
-    WebDispatchOutcome marketErrorOutcome(ll::Error error, observer<WebPlugin> plugin) {
+    WebDispatchOutcome marketErrorOutcome(ll::Error& error, observer<WebPlugin> plugin) {
         auto info = marketErrorInfo(error);
         if (info.status == 500 && plugin && plugin->getLogger())
             error.log(*plugin->getLogger());
         return dispatchError(info.status, info.code, info.message);
     }
 
-    WebDispatchOutcome marketActionResult(const ll::Expected<bool>& result, observer<WebPlugin> plugin) {
+    WebDispatchOutcome marketActionResult(ll::Expected<bool> result, observer<WebPlugin> plugin) {
         if (!result.has_value())
             return marketErrorOutcome(result.error(), plugin);
         if (!result.value())
@@ -83,7 +83,7 @@ namespace LOICollection::server::Plugins::WebDetail {
         return dispatchOk();
     }
 
-    ErrorInfo walletErrorInfo(ll::Error error) {
+    ErrorInfo walletErrorInfo(ll::Error& error) {
         if (error.isA<ll::ErrorCodeError>()) {
             auto ec = error.as<ll::ErrorCodeError>().ec;
             if (ec == WalletPlugin::makeErrorCode(WalletPluginErrorCode::Invalid))
@@ -110,14 +110,14 @@ namespace LOICollection::server::Plugins::WebDetail {
         return { 500, "internal_error", "Internal error" };
     }
 
-    WebDispatchOutcome walletErrorOutcome(ll::Error error, observer<WebPlugin> plugin) {
+    WebDispatchOutcome walletErrorOutcome(ll::Error& error, observer<WebPlugin> plugin) {
         auto info = walletErrorInfo(error);
         if (info.status == 500 && plugin && plugin->getLogger())
             error.log(*plugin->getLogger());
         return dispatchError(info.status, info.code, info.message);
     }
 
-    WebDispatchOutcome chatErrorOutcome(ll::Error error, observer<WebPlugin> plugin) {
+    WebDispatchOutcome chatErrorOutcome(ll::Error& error, observer<WebPlugin> plugin) {
         auto info = chatErrorInfo(error);
         if (info.status == 500 && plugin && plugin->getLogger())
             error.log(*plugin->getLogger());
