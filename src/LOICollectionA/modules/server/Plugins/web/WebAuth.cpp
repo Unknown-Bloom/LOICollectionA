@@ -22,7 +22,6 @@
 namespace LOICollection::server::Plugins {
     namespace WebAuthDetail {
         constexpr const char* kBindAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-        constexpr const char* kBase64UrlAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
         void ensureSodium() {
             static bool initialized = []() -> bool {
@@ -146,10 +145,13 @@ namespace LOICollection::server::Plugins {
     std::string WebAuth::generateBindCode() {
         WebAuthDetail::ensureSodium();
 
+        unsigned char bytes[6];
+        randombytes_buf(bytes, sizeof(bytes));
+
         std::string code;
         code.reserve(6);
-        for (int i = 0; i < 6; ++i)
-            code.push_back(WebAuthDetail::kBindAlphabet[randombytes_uniform(32)]);
+        for (unsigned char byte : bytes)
+            code.push_back(WebAuthDetail::kBindAlphabet[byte & 31]);
 
         return code;
     }
@@ -160,28 +162,9 @@ namespace LOICollection::server::Plugins {
         unsigned char bytes[32];
         randombytes_buf(bytes, sizeof(bytes));
 
-        std::string token;
-        token.reserve(43);
-
-        size_t index = 0;
-        while (index + 3 <= sizeof(bytes)) {
-            std::uint32_t chunk = (static_cast<std::uint32_t>(bytes[index]) << 16)
-                | (static_cast<std::uint32_t>(bytes[index + 1]) << 8)
-                | static_cast<std::uint32_t>(bytes[index + 2]);
-            token.push_back(WebAuthDetail::kBase64UrlAlphabet[(chunk >> 18) & 0x3F]);
-            token.push_back(WebAuthDetail::kBase64UrlAlphabet[(chunk >> 12) & 0x3F]);
-            token.push_back(WebAuthDetail::kBase64UrlAlphabet[(chunk >> 6) & 0x3F]);
-            token.push_back(WebAuthDetail::kBase64UrlAlphabet[chunk & 0x3F]);
-            index += 3;
-        }
-
-        std::uint32_t tail = (static_cast<std::uint32_t>(bytes[30]) << 16)
-            | (static_cast<std::uint32_t>(bytes[31]) << 8);
-        token.push_back(WebAuthDetail::kBase64UrlAlphabet[(tail >> 18) & 0x3F]);
-        token.push_back(WebAuthDetail::kBase64UrlAlphabet[(tail >> 12) & 0x3F]);
-        token.push_back(WebAuthDetail::kBase64UrlAlphabet[(tail >> 6) & 0x3F]);
-
-        return token;
+        char encoded[sodium_base64_ENCODED_LEN(32, sodium_base64_VARIANT_URLSAFE_NO_PADDING)];
+        sodium_bin2base64(encoded, sizeof(encoded), bytes, sizeof(bytes), sodium_base64_VARIANT_URLSAFE_NO_PADDING);
+        return encoded;
     }
 
     std::string WebAuth::hashSecret(const std::string& secret) {
@@ -251,6 +234,9 @@ namespace LOICollection::server::Plugins {
     }
 
     std::string WebAuth::sanitizeText(const std::string& text, int maxCodepoints) {
+        if (maxCodepoints <= 0)
+            return {};
+
         auto codepoints = WebAuthDetail::decodeUtf8(text);
         if (!codepoints.has_value())
             return {};
@@ -260,7 +246,7 @@ namespace LOICollection::server::Plugins {
 
         int count = 0;
         for (std::uint32_t codepoint : codepoints.value()) {
-            if (maxCodepoints > 0 && count >= maxCodepoints)
+            if (count >= maxCodepoints)
                 break;
             if (WebAuthDetail::isControl(codepoint))
                 continue;
@@ -318,18 +304,6 @@ namespace LOICollection::server::Plugins {
         WebBindCode record = stored.value().value();
         if (record.expireAt > 0 && record.expireAt <= now) {
             static_cast<void>(this->mImpl->store->deleteBindCode(codeHash));
-            return ll::makeErrorCodeError(makeErrorCode(WebAuthErrorCode::Unauthorized));
-        }
-
-        if (this->mImpl->options.BindCodeMaxAttempts > 0 && record.attempts >= this->mImpl->options.BindCodeMaxAttempts) {
-            static_cast<void>(this->mImpl->store->deleteBindCode(codeHash));
-            return ll::makeErrorCodeError(makeErrorCode(WebAuthErrorCode::Unauthorized));
-        }
-
-        bool matches = record.codeHash.size() == codeHash.size()
-            && sodium_memcmp(record.codeHash.data(), codeHash.data(), codeHash.size()) == 0;
-        if (!matches) {
-            static_cast<void>(this->mImpl->store->incrementBindAttempt(codeHash, this->mImpl->options.BindCodeMaxAttempts));
             return ll::makeErrorCodeError(makeErrorCode(WebAuthErrorCode::Unauthorized));
         }
 

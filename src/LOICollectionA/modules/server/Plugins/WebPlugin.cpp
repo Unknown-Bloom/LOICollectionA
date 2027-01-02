@@ -12,6 +12,8 @@
 
 #include <fmt/core.h>
 
+#include <nlohmann/json.hpp>
+
 #include <ll/api/Expected.h>
 #include <ll/api/io/Logger.h>
 #include <ll/api/io/LoggerRegistry.h>
@@ -97,6 +99,8 @@ namespace LOICollection::server::Plugins {
         std::vector<std::pair<std::string, long long>> mWealthRanking;
         std::vector<WebStoreSnapshot> mStoreRanking;
         std::string mLastPresence;
+        std::atomic<bool> mRankingsDirty{ true };
+        std::atomic<long long> mLastRankingRefresh{ 0 };
 
         Impl() : mTimerManager(std::make_shared<TimerManager>(ll::thread::ServerThreadExecutor::getDefault())) {}
     };
@@ -154,7 +158,7 @@ namespace LOICollection::server::Plugins {
         return this->mImpl->mStoreRanking;
     }
 
-    void WebPlugin::refreshSnapshots() {
+    void WebPlugin::refreshPresence() {
         if (!this->mImpl->mLoaded.load(std::memory_order_acquire))
             return;
 
@@ -170,6 +174,27 @@ namespace LOICollection::server::Plugins {
                 return true;
             });
         }
+
+        std::string presenceKey;
+        {
+            std::unique_lock lock(this->mImpl->mSnapshotMutex);
+            this->mImpl->mOnlineNames = std::move(names);
+            this->mImpl->mOnlineUuids = std::move(uuids);
+
+            presenceKey = std::to_string(this->mImpl->mOnlineNames.size());
+            for (const auto& name : this->mImpl->mOnlineNames)
+                presenceKey += "|" + name;
+        }
+
+        if (presenceKey != this->mImpl->mLastPresence) {
+            this->mImpl->mLastPresence = presenceKey;
+            this->broadcastPresence();
+        }
+    }
+
+    void WebPlugin::refreshRankings() {
+        if (!this->mImpl->mLoaded.load(std::memory_order_acquire))
+            return;
 
         std::vector<std::pair<std::string, long long>> wealth;
         if (auto wallet = WalletPlugin::getShared(); wallet->isValid()) {
@@ -202,23 +227,17 @@ namespace LOICollection::server::Plugins {
             }
         }
 
-        std::string presenceKey;
         {
             std::unique_lock lock(this->mImpl->mSnapshotMutex);
-            this->mImpl->mOnlineNames = std::move(names);
-            this->mImpl->mOnlineUuids = std::move(uuids);
             this->mImpl->mWealthRanking = std::move(wealth);
             this->mImpl->mStoreRanking = std::move(stores);
-
-            presenceKey = std::to_string(this->mImpl->mOnlineNames.size());
-            for (const auto& name : this->mImpl->mOnlineNames)
-                presenceKey += "|" + name;
         }
+        this->mImpl->mLastRankingRefresh.store(SystemUtils::getEpochSeconds(), std::memory_order_relaxed);
+    }
 
-        if (presenceKey != this->mImpl->mLastPresence) {
-            this->mImpl->mLastPresence = presenceKey;
-            this->broadcastPresence();
-        }
+    void WebPlugin::refreshSnapshots() {
+        this->refreshPresence();
+        this->refreshRankings();
     }
 
     void WebPlugin::registeryCommand() {
@@ -250,32 +269,6 @@ namespace LOICollection::server::Plugins {
     }
 
     namespace WebPluginDetail {
-        std::string jsonEscape(const std::string& text) {
-            std::string out;
-            out.reserve(text.size() + 8);
-            for (unsigned char c : text) {
-                switch (c) {
-                    case '"': out += "\\\""; break;
-                    case '\\': out += "\\\\"; break;
-                    case '\b': out += "\\b"; break;
-                    case '\f': out += "\\f"; break;
-                    case '\n': out += "\\n"; break;
-                    case '\r': out += "\\r"; break;
-                    case '\t': out += "\\t"; break;
-                    default:
-                        if (c < 0x20) {
-                            static const char* digits = "0123456789abcdef";
-                            out += "\\u00";
-                            out.push_back(digits[(c >> 4) & 0x0F]);
-                            out.push_back(digits[c & 0x0F]);
-                        } else {
-                            out.push_back(static_cast<char>(c));
-                        }
-                }
-            }
-            return out;
-        }
-
         bool hasEmptySlot(Player& player) {
             auto& inventory = player.mInventory->mInventory;
             for (int slot = 0; slot < inventory->getContainerSize(); ++slot) {
@@ -295,6 +288,7 @@ namespace LOICollection::server::Plugins {
                 return;
             }
 
+            bool delivered = false;
             for (const auto& delivery : deliveries.value()) {
                 auto tag = CompoundTag::fromSnbt(delivery.itemData);
                 if (!tag) {
@@ -318,29 +312,26 @@ namespace LOICollection::server::Plugins {
                 }
 
                 InventoryUtils::giveItem(player, itemStack, static_cast<int>(itemStack.mCount));
-                player.refreshInventory();
+                delivered = true;
                 static_cast<void>(store.deleteDelivery(delivery.id));
                 player.sendMessage(fmt::format(fmt::runtime(tr({}, "web.delivery.received")), delivery.name));
 
                 if (logger)
                     logger->info("Web delivery {} delivered to {}", delivery.id, delivery.name);
             }
+
+            if (delivered)
+                player.refreshInventory();
         }
     }
 
     std::string WebPlugin::buildPresenceJson() const {
-        std::string namesJson;
-        int count = 0;
+        std::vector<std::string> names;
         {
             std::shared_lock lock(this->mImpl->mSnapshotMutex);
-            count = static_cast<int>(this->mImpl->mOnlineNames.size());
-            for (const auto& name : this->mImpl->mOnlineNames) {
-                if (!namesJson.empty())
-                    namesJson += ",";
-                namesJson += "\"" + WebPluginDetail::jsonEscape(name) + "\"";
-            }
+            names = this->mImpl->mOnlineNames;
         }
-        return "{\"online\":" + std::to_string(count) + ",\"players\":[" + namesJson + "]}";
+        return nlohmann::json{ { "online", static_cast<int>(names.size()) }, { "players", names } }.dump();
     }
 
     void WebPlugin::broadcastPresence() {
@@ -354,14 +345,16 @@ namespace LOICollection::server::Plugins {
         this->mImpl->PlayerJoinEventListener = eventBus.emplaceListener<ll::event::PlayerJoinEvent>([this](ll::event::PlayerJoinEvent& event) mutable -> void {
             if (event.self().isSimulatedPlayer())
                 return;
-            this->refreshSnapshots();
+            this->mImpl->mRankingsDirty.store(true, std::memory_order_relaxed);
+            this->refreshPresence();
             if (this->mImpl->mStore)
                 WebPluginDetail::processDeliveries(*this->mImpl->mStore, event.self(), this->mImpl->logger.get());
         });
         this->mImpl->PlayerDisconnectEventListener = eventBus.emplaceListener<ll::event::PlayerDisconnectEvent>([this](ll::event::PlayerDisconnectEvent& event) mutable -> void {
             if (event.self().isSimulatedPlayer())
                 return;
-            this->refreshSnapshots();
+            this->mImpl->mRankingsDirty.store(true, std::memory_order_relaxed);
+            this->refreshPresence();
         });
         this->mImpl->ChatBroadcastEventListener = eventBus.emplaceListener<LOICollection::server::Events::ChatBroadcastEvent>([this](LOICollection::server::Events::ChatBroadcastEvent& event) mutable -> void {
             if (!this->mImpl->mHub)
@@ -374,47 +367,42 @@ namespace LOICollection::server::Plugins {
             message.content = event.getContent();
             message.formatted = event.getName() + ": " + event.getContent();
             message.time = event.getTime();
-            this->mImpl->mHub->appendChat(message);
-
-            std::string data = "{\"id\":\"" + WebPluginDetail::jsonEscape(message.id)
-                + "\",\"uuid\":\"" + WebPluginDetail::jsonEscape(message.uuid)
-                + "\",\"name\":\"" + WebPluginDetail::jsonEscape(message.name)
-                + "\",\"content\":\"" + WebPluginDetail::jsonEscape(message.content)
-                + "\",\"formatted\":\"" + WebPluginDetail::jsonEscape(message.formatted)
-                + "\",\"time\":" + std::to_string(message.time)
-                + "}";
-            this->mImpl->mHub->broadcast("chat.message", data);
+            this->mImpl->mHub->publishChat(std::move(message));
         });
         this->mImpl->WalletTransferEventListener = eventBus.emplaceListener<LOICollection::server::Events::WalletTransferEvent>([this](LOICollection::server::Events::WalletTransferEvent& event) mutable -> void {
+            this->mImpl->mRankingsDirty.store(true, std::memory_order_relaxed);
             if (!this->mImpl->mHub)
                 return;
 
-            long long time = event.getTime() / 1000000000LL;
-            std::string data = "{\"fromUuid\":\"" + WebPluginDetail::jsonEscape(event.getFromUuid())
-                + "\",\"fromName\":\"" + WebPluginDetail::jsonEscape(event.getFromName())
-                + "\",\"toUuid\":\"" + WebPluginDetail::jsonEscape(event.getToUuid())
-                + "\",\"toName\":\"" + WebPluginDetail::jsonEscape(event.getToName())
-                + "\",\"amount\":" + std::to_string(event.getAmount())
-                + ",\"fee\":" + std::to_string(event.getFee())
-                + ",\"type\":\"" + WebPluginDetail::jsonEscape(event.getType())
-                + "\",\"time\":" + std::to_string(time)
-                + "}";
+            nlohmann::json payload{
+                { "fromUuid", event.getFromUuid() },
+                { "fromName", event.getFromName() },
+                { "toUuid", event.getToUuid() },
+                { "toName", event.getToName() },
+                { "amount", event.getAmount() },
+                { "fee", event.getFee() },
+                { "type", event.getType() },
+                { "time", event.getTime() / 1000000000LL },
+            };
+            std::string data = payload.dump();
             this->mImpl->mHub->sendToUuid(event.getFromUuid(), "wallet.transfer", data);
             if (event.getToUuid() != event.getFromUuid())
                 this->mImpl->mHub->sendToUuid(event.getToUuid(), "wallet.transfer", data);
         });
         this->mImpl->MarketItemSoldEventListener = eventBus.emplaceListener<LOICollection::server::Events::MarketItemSoldEvent>([this](LOICollection::server::Events::MarketItemSoldEvent& event) mutable -> void {
+            this->mImpl->mRankingsDirty.store(true, std::memory_order_relaxed);
             if (!this->mImpl->mHub)
                 return;
 
-            long long time = event.getTime() / 1000000000LL;
-            std::string data = "{\"itemName\":\"" + WebPluginDetail::jsonEscape(event.getItemName())
-                + "\",\"price\":" + std::to_string(event.getPrice())
-                + ",\"tax\":" + std::to_string(event.getTax())
-                + ",\"buyerUuid\":\"" + WebPluginDetail::jsonEscape(event.getBuyerUuid())
-                + "\",\"sellerUuid\":\"" + WebPluginDetail::jsonEscape(event.getSellerUuid())
-                + "\",\"time\":" + std::to_string(time)
-                + "}";
+            nlohmann::json payload{
+                { "itemName", event.getItemName() },
+                { "price", event.getPrice() },
+                { "tax", event.getTax() },
+                { "buyerUuid", event.getBuyerUuid() },
+                { "sellerUuid", event.getSellerUuid() },
+                { "time", event.getTime() / 1000000000LL },
+            };
+            std::string data = payload.dump();
             this->mImpl->mHub->sendToUuid(event.getBuyerUuid(), "market.sold", data);
             if (event.getSellerUuid() != event.getBuyerUuid())
                 this->mImpl->mHub->sendToUuid(event.getSellerUuid(), "market.sold", data);
@@ -466,6 +454,9 @@ namespace LOICollection::server::Plugins {
         this->mImpl->mHub = std::make_shared<WebHub>(static_cast<std::size_t>(std::max(1, this->mImpl->options.ChatHistorySize)));
         this->mImpl->mDispatch = std::make_shared<WebDispatch>(this->mImpl->options.DispatchTimeoutMs);
         this->mImpl->mLimiter = std::make_shared<WebRateLimiter>(1024);
+        this->mImpl->mRankingsDirty.store(true, std::memory_order_relaxed);
+        this->mImpl->mLastRankingRefresh.store(0, std::memory_order_relaxed);
+        this->mImpl->mLastPresence.clear();
         this->mImpl->mLoaded.store(true, std::memory_order_release);
 
         return true;
@@ -509,9 +500,15 @@ namespace LOICollection::server::Plugins {
         this->registeryCommand();
         this->listenEvent();
         this->refreshSnapshots();
+        this->mImpl->mRankingsDirty.store(false, std::memory_order_relaxed);
 
         this->mImpl->mTimerManager->loopSchedule("web_snapshot_refresh", std::chrono::seconds(2), [this]() -> void {
-            this->refreshSnapshots();
+            this->refreshPresence();
+            long long now = SystemUtils::getEpochSeconds();
+            long long last = this->mImpl->mLastRankingRefresh.load(std::memory_order_relaxed);
+            bool dirty = this->mImpl->mRankingsDirty.exchange(false, std::memory_order_acq_rel);
+            if (dirty || now - last >= 15)
+                this->refreshRankings();
         });
         this->mImpl->mTimerManager->loopSchedule("web_cleanup", std::chrono::minutes(5), [this]() -> void {
             if (!this->mImpl->mStore)
@@ -572,6 +569,9 @@ namespace LOICollection::server::Plugins {
         this->mImpl->db.reset();
         this->mImpl->logger.reset();
         this->mImpl->options = {};
+        this->mImpl->mRankingsDirty.store(true, std::memory_order_relaxed);
+        this->mImpl->mLastRankingRefresh.store(0, std::memory_order_relaxed);
+        this->mImpl->mLastPresence.clear();
 
         return true;
     }

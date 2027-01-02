@@ -79,6 +79,8 @@ TEST_F(WebAuthTest, ValidationHelpers) {
     EXPECT_EQ(WebAuth::sanitizeText("a\x01" "b\nc", 3), "abc");
     EXPECT_EQ(WebAuth::sanitizeText("你好世界", 2), "你好");
     EXPECT_EQ(WebAuth::sanitizeText("a你好b", 3), "a你好");
+    EXPECT_EQ(WebAuth::sanitizeText("abc", 0), "");
+    EXPECT_EQ(WebAuth::sanitizeText("abc", -1), "");
 
     std::string code = WebAuth::generateBindCode();
     EXPECT_EQ(code.size(), 6u);
@@ -141,9 +143,11 @@ TEST_F(WebAuthTest, HostAndOriginChecks) {
     EXPECT_EQ(WebServer::originHost("https://example.com:443"), "example.com");
     EXPECT_EQ(WebServer::originHost("http://127.0.0.1:8130/path"), "127.0.0.1:8130");
     EXPECT_EQ(WebServer::originHost("ftp://example.com"), "");
+    EXPECT_EQ(WebServer::originHost("http://bad host"), "");
 
     EXPECT_TRUE(WebServer::originMatchesHost("http://127.0.0.1:8130", "127.0.0.1:8130"));
     EXPECT_TRUE(WebServer::originMatchesHost("https://example.com", "example.com:443"));
+    EXPECT_TRUE(WebServer::originMatchesHost("https://example.com:443", "example.com"));
     EXPECT_FALSE(WebServer::originMatchesHost("https://evil.com", "example.com"));
     EXPECT_FALSE(WebServer::originMatchesHost("", "example.com"));
 

@@ -23,6 +23,8 @@
 #include <oatpp-websocket/AsyncConnectionHandler.hpp>
 #include <oatpp-websocket/Handshaker.hpp>
 
+#include <nlohmann/json.hpp>
+
 #include "LOICollectionA/utils/core/SystemUtils.h"
 
 #include "LOICollectionA/include/server/Plugins/WebPlugin.h"
@@ -63,6 +65,60 @@ namespace LOICollection::server::Plugins {
                 return fallback;
             oatpp::String value = request->getQueryParameter(name);
             return value ? toStd(value) : std::string(fallback);
+        }
+
+        bool hasRequestBody(const std::shared_ptr<oatpp::web::protocol::http::incoming::Request>& request) {
+            return headerOf(request, "Content-Length").find_first_not_of("0 \t") != std::string::npos;
+        }
+
+        template <typename T>
+        std::optional<oatpp::Object<T>> parseJson(const std::shared_ptr<oatpp::data::mapping::ObjectMapper>& mapper, const oatpp::String& body) {
+            if (!mapper)
+                return std::nullopt;
+            try {
+                auto dto = mapper->readFromString<oatpp::Object<T>>(body ? body : oatpp::String("{}"));
+                if (!dto)
+                    return std::nullopt;
+                return dto;
+            } catch (...) {
+                return std::nullopt;
+            }
+        }
+
+        WebDispatchOutcome dispatchError(int status, std::string code, std::string message) {
+            WebDispatchOutcome outcome;
+            outcome.ok = false;
+            outcome.status = status;
+            outcome.code = std::move(code);
+            outcome.message = std::move(message);
+            return outcome;
+        }
+
+        WebDispatchOutcome dispatchBody(std::string body) {
+            WebDispatchOutcome outcome;
+            outcome.ok = true;
+            outcome.status = 200;
+            outcome.body = std::move(body);
+            return outcome;
+        }
+
+        template <typename T>
+        WebDispatchOutcome dispatchPayload(T payload) {
+            WebDispatchOutcome outcome;
+            outcome.ok = true;
+            outcome.status = 200;
+            outcome.payload = std::move(payload);
+            return outcome;
+        }
+
+        void discardIdempotency(observer<WebStore> store, const std::string& key) {
+            if (store)
+                store->failIdempotency(key).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
+        }
+
+        void saveIdempotencyResponse(observer<WebStore> store, const std::string& key, const std::string& response) {
+            if (store)
+                store->completeIdempotency(key, response).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
         }
 
         struct AuthContext {
@@ -130,13 +186,7 @@ namespace LOICollection::server::Plugins {
             auto info = marketErrorInfo(error);
             if (info.status == 500 && plugin && plugin->getLogger())
                 error.log(*plugin->getLogger());
-
-            WebDispatchOutcome outcome;
-            outcome.ok = false;
-            outcome.status = info.status;
-            outcome.code = info.code;
-            outcome.message = info.message;
-            return outcome;
+            return dispatchError(info.status, info.code, info.message);
         }
 
         std::string randomDeliveryId() {
@@ -154,32 +204,6 @@ namespace LOICollection::server::Plugins {
                 id.push_back(digits[byte & 0x0F]);
             }
             return id;
-        }
-
-        std::string jsonEscape(const std::string& text) {
-            std::string out;
-            out.reserve(text.size() + 8);
-            for (unsigned char c : text) {
-                switch (c) {
-                    case '"': out += "\\\""; break;
-                    case '\\': out += "\\\\"; break;
-                    case '\b': out += "\\b"; break;
-                    case '\f': out += "\\f"; break;
-                    case '\n': out += "\\n"; break;
-                    case '\r': out += "\\r"; break;
-                    case '\t': out += "\\t"; break;
-                    default:
-                        if (c < 0x20) {
-                            static const char* digits = "0123456789abcdef";
-                            out += "\\u00";
-                            out.push_back(digits[(c >> 4) & 0x0F]);
-                            out.push_back(digits[c & 0x0F]);
-                        } else {
-                            out.push_back(static_cast<char>(c));
-                        }
-                }
-            }
-            return out;
         }
 
         ErrorInfo walletErrorInfo(const ll::Error& error) {
@@ -213,13 +237,29 @@ namespace LOICollection::server::Plugins {
             auto info = walletErrorInfo(error);
             if (info.status == 500 && plugin && plugin->getLogger())
                 error.log(*plugin->getLogger());
+            return dispatchError(info.status, info.code, info.message);
+        }
 
-            WebDispatchOutcome outcome;
-            outcome.ok = false;
-            outcome.status = info.status;
-            outcome.code = info.code;
-            outcome.message = info.message;
-            return outcome;
+        WebDispatchOutcome chatErrorOutcome(const ll::Error& error, observer<WebPlugin> plugin) {
+            auto info = chatErrorInfo(error);
+            if (info.status == 500 && plugin && plugin->getLogger())
+                error.log(*plugin->getLogger());
+            return dispatchError(info.status, info.code, info.message);
+        }
+
+        oatpp::Object<WebLedgerEntry> ledgerEntryDto(const WalletLedgerEntry& entry) {
+            auto item = WebLedgerEntry::createShared();
+            item->id = entry.id.c_str();
+            item->fromUuid = entry.fromUuid.c_str();
+            item->fromName = entry.fromName.c_str();
+            item->toUuid = entry.toUuid.c_str();
+            item->toName = entry.toName.c_str();
+            item->type = entry.type.c_str();
+            item->amount = entry.amount;
+            item->fee = entry.fee;
+            item->time = entry.timeNs / 1000000000LL;
+            item->direction = entry.outgoing ? "out" : "in";
+            return item;
         }
 
         std::string resolvePlayerUuid(const std::string& name) {
@@ -246,18 +286,6 @@ namespace LOICollection::server::Plugins {
                     return uuid;
             }
             return {};
-        }
-
-        std::string transferEventJson(const WalletTransferResult& result, const std::string& fromUuid, const std::string& fromName, long long time) {
-            return std::string("{\"fromUuid\":\"") + jsonEscape(fromUuid)
-                + "\",\"fromName\":\"" + jsonEscape(fromName)
-                + "\",\"toUuid\":\"" + jsonEscape(result.targetUuid)
-                + "\",\"toName\":\"" + jsonEscape(result.targetName)
-                + "\",\"amount\":" + std::to_string(result.amount)
-                + ",\"fee\":" + std::to_string(result.fee)
-                + ",\"received\":" + std::to_string(result.received)
-                + ",\"time\":" + std::to_string(time)
-                + "}";
         }
     }
 
@@ -324,23 +352,24 @@ namespace LOICollection::server::Plugins {
         }
 
         std::shared_ptr<OutgoingResponse> handleBind(const std::shared_ptr<oatpp::web::protocol::http::incoming::Request>& request, const oatpp::String& body) {
-            if (body && body->size() > 64 * 1024)
-                return this->fail(oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large");
-
-            oatpp::Object<WebBindRequest> dto;
-            try {
-                dto = this->mMapper->readFromString<oatpp::Object<WebBindRequest>>(body ? body : oatpp::String("{}"));
-            } catch (...) {
-                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
-            }
-
-            if (!dto || !dto->code || this->mRuntime.config.ServerConfig.Plugins.Web.BindCodeTtlSeconds <= 0)
-                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Missing bind code");
-
             const Config::C_Web& options = this->mRuntime.config.ServerConfig.Plugins.Web;
             std::string ip = WebServer::clientIp(request, options);
-            if (this->mRuntime.limiter && !this->mRuntime.limiter->allow("bind", ip, 5.0, 5.0 / 60.0))
-                return this->fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+            if (this->mRuntime.limiter) {
+                int capacity = std::clamp(options.BindCodeMaxAttempts, 1, 100);
+                if (!this->mRuntime.limiter->allow("bind", ip, static_cast<double>(capacity), static_cast<double>(capacity) / 60.0))
+                    return this->fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
+            }
+
+            auto parsed = WebControllerDetail::parseJson<WebBindRequest>(this->mMapper, body);
+            if (!parsed.has_value())
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+
+            auto dto = parsed.value();
+            if (!dto->code || options.BindCodeTtlSeconds <= 0)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Missing bind code");
+
+            if (!this->mRuntime.auth)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
 
             std::string code = WebControllerDetail::toStd(dto->code);
             long long now = SystemUtils::getEpochSeconds();
@@ -436,7 +465,7 @@ namespace LOICollection::server::Plugins {
             webConfig->transferDailyLimit = config.Wallet.TransferDailyLimit;
             webConfig->bankMinDeposit = config.Wallet.WalletBankMinDeposit;
             webConfig->bankDailyRate = config.Wallet.WalletBankDailyRate;
-            webConfig->chatMaxLength = config.Web.ChatMaxLength;
+            webConfig->chatMaxLength = std::clamp(config.Web.ChatMaxLength, 1, 1024);
 
             auto data = WebSessionData::createShared();
             data->player = player;
@@ -512,6 +541,21 @@ namespace LOICollection::server::Plugins {
             return this->fail(oatpp::web::protocol::http::Status(status, "Error"), code, message);
         }
 
+        std::shared_ptr<OutgoingResponse> handleIdempotencyResult(const ll::Expected<WebIdempotencyResult>& begun) const {
+            if (!begun.has_value())
+                return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+
+            if (begun->state == WebIdempotencyState::Completed)
+                return this->rawJson(200, begun->response);
+
+            if (begun->state == WebIdempotencyState::Pending) {
+                auto response = this->fail(oatpp::web::protocol::http::Status::CODE_409, "idempotency_conflict", "Request is still processing");
+                return this->withHeader(response, "Retry-After", "1");
+            }
+
+            return nullptr;
+        }
+
         std::shared_ptr<OutgoingResponse> startOverview(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
             auto auth = this->authenticate(request);
             if (!auth.has_value())
@@ -539,11 +583,7 @@ namespace LOICollection::server::Plugins {
                 if (runtime.plugin)
                     payload.online = runtime.plugin->getOnlineCount();
 
-                WebDispatchOutcome outcome;
-                outcome.ok = true;
-                outcome.status = 200;
-                outcome.payload = std::move(payload);
-                return outcome;
+                return WebControllerDetail::dispatchPayload(std::move(payload));
             });
             return nullptr;
         }
@@ -560,20 +600,8 @@ namespace LOICollection::server::Plugins {
             bank->interest = payload.interest;
 
             auto recent = oatpp::List<oatpp::Object<WebLedgerEntry>>::createShared();
-            for (const auto& entry : payload.recent) {
-                auto item = WebLedgerEntry::createShared();
-                item->id = entry.id.c_str();
-                item->fromUuid = entry.fromUuid.c_str();
-                item->fromName = entry.fromName.c_str();
-                item->toUuid = entry.toUuid.c_str();
-                item->toName = entry.toName.c_str();
-                item->type = entry.type.c_str();
-                item->amount = entry.amount;
-                item->fee = entry.fee;
-                item->time = entry.timeNs / 1000000000LL;
-                item->direction = entry.outgoing ? "out" : "in";
-                recent->push_back(item);
-            }
+            for (const auto& entry : payload.recent)
+                recent->push_back(WebControllerDetail::ledgerEntryDto(entry));
 
             auto data = WebOverviewData::createShared();
             data->balance = payload.balance;
@@ -606,20 +634,8 @@ namespace LOICollection::server::Plugins {
                 return this->failWallet(page.error());
 
             auto entries = oatpp::List<oatpp::Object<WebLedgerEntry>>::createShared();
-            for (const auto& entry : page.value().entries) {
-                auto item = WebLedgerEntry::createShared();
-                item->id = entry.id.c_str();
-                item->fromUuid = entry.fromUuid.c_str();
-                item->fromName = entry.fromName.c_str();
-                item->toUuid = entry.toUuid.c_str();
-                item->toName = entry.toName.c_str();
-                item->type = entry.type.c_str();
-                item->amount = entry.amount;
-                item->fee = entry.fee;
-                item->time = entry.timeNs / 1000000000LL;
-                item->direction = entry.outgoing ? "out" : "in";
-                entries->push_back(item);
-            }
+            for (const auto& entry : page.value().entries)
+                entries->push_back(WebControllerDetail::ledgerEntryDto(entry));
 
             auto data = WebLedgerPageData::createShared();
             data->entries = entries;
@@ -665,19 +681,11 @@ namespace LOICollection::server::Plugins {
             if (!wallet->isValid() || !options.AllowTransfer)
                 return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Transfer is disabled");
 
-            if (body && body->size() > 64 * 1024)
-                return this->fail(oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large");
-
-            oatpp::Object<WebTransferRequest> dto;
-            try {
-                dto = this->mMapper->readFromString<oatpp::Object<WebTransferRequest>>(body ? body : oatpp::String("{}"));
-            } catch (...) {
-                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
-            }
-
-            if (!dto)
+            auto parsed = WebControllerDetail::parseJson<WebTransferRequest>(this->mMapper, body);
+            if (!parsed.has_value())
                 return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
 
+            auto dto = parsed.value();
             std::string target = WebControllerDetail::toStd(dto->target);
             if (!WebAuth::isValidPlayerName(target))
                 return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid target player name");
@@ -700,54 +708,36 @@ namespace LOICollection::server::Plugins {
                     return this->fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
             }
 
+            if (!this->mRuntime.store || !this->mRuntime.dispatch)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+
             long long now = SystemUtils::getEpochSeconds();
             std::string key = session.uuid + ":transfer:" + clientKey;
 
             auto begun = this->mRuntime.store->beginIdempotency(key, session.uuid, "transfer", now, now + 600);
-            if (!begun.has_value())
-                return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
-
-            if (begun->state == WebIdempotencyState::Completed)
-                return this->rawJson(200, begun->response);
-
-            if (begun->state == WebIdempotencyState::Pending) {
-                auto response = this->fail(oatpp::web::protocol::http::Status::CODE_409, "idempotency_conflict", "Request is still processing");
-                return this->withHeader(response, "Retry-After", "1");
-            }
+            if (auto early = this->handleIdempotencyResult(begun))
+                return early;
 
             auto runtime = this->mRuntime;
             auto mapper = this->mMapper;
             std::string uuid = session.uuid;
             std::string name = session.name;
-            slot = runtime.dispatch->submit([runtime, mapper, uuid, name, target, amount, confirmed, note, key, now]() -> WebDispatchOutcome {
+            slot = runtime.dispatch->submit([runtime, mapper, uuid, name, target, amount, confirmed, note, key]() -> WebDispatchOutcome {
                 auto wallet = WalletPlugin::getShared();
                 if (!wallet->isValid()) {
-                    if (runtime.store)
-                        runtime.store->failIdempotency(key).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
-                    WebDispatchOutcome outcome;
-                    outcome.ok = false;
-                    outcome.status = 403;
-                    outcome.code = "module_disabled";
-                    outcome.message = "Wallet module is disabled";
-                    return outcome;
+                    WebControllerDetail::discardIdempotency(runtime.store.get(), key);
+                    return WebControllerDetail::dispatchError(403, "module_disabled", "Wallet module is disabled");
                 }
 
                 std::string targetUuid = WebControllerDetail::resolvePlayerUuid(target);
                 if (targetUuid.empty()) {
-                    if (runtime.store)
-                        runtime.store->failIdempotency(key).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
-                    WebDispatchOutcome outcome;
-                    outcome.ok = false;
-                    outcome.status = 404;
-                    outcome.code = "not_found";
-                    outcome.message = "Target player not found";
-                    return outcome;
+                    WebControllerDetail::discardIdempotency(runtime.store.get(), key);
+                    return WebControllerDetail::dispatchError(404, "not_found", "Target player not found");
                 }
 
                 auto transferred = wallet->transferFrom(uuid, name, targetUuid, amount, confirmed);
                 if (!transferred.has_value()) {
-                    if (runtime.store)
-                        runtime.store->failIdempotency(key).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
+                    WebControllerDetail::discardIdempotency(runtime.store.get(), key);
                     return WebControllerDetail::walletErrorOutcome(transferred.error(), runtime.plugin);
                 }
 
@@ -761,24 +751,19 @@ namespace LOICollection::server::Plugins {
                 data->target = result.targetUuid.c_str();
                 data->targetName = result.targetName.c_str();
 
-                auto dto = WebTransferResponse::createShared();
-                dto->ok = true;
-                dto->data = data;
-                std::string responseBody = WebControllerDetail::toStd(mapper->writeToString(dto));
+                auto response = WebTransferResponse::createShared();
+                response->ok = true;
+                response->data = data;
+                std::string responseBody = WebControllerDetail::toStd(mapper->writeToString(response));
 
-                if (runtime.store)
-                    runtime.store->completeIdempotency(key, responseBody).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
+                WebControllerDetail::saveIdempotencyResponse(runtime.store.get(), key, responseBody);
 
                 if (runtime.plugin && runtime.plugin->getLogger()) {
                     runtime.plugin->getLogger()->info("Web transfer: from={} to={} amount={} fee={} confirmed={} note={}",
                         name, result.targetName, result.amount, result.fee, confirmed, note);
                 }
 
-                WebDispatchOutcome outcome;
-                outcome.ok = true;
-                outcome.status = 200;
-                outcome.body = std::move(responseBody);
-                return outcome;
+                return WebControllerDetail::dispatchBody(std::move(responseBody));
             });
             return nullptr;
         }
@@ -788,7 +773,7 @@ namespace LOICollection::server::Plugins {
             return this->failDispatch(outcome);
         }
 
-        std::shared_ptr<OutgoingResponse> startBankDeposit(const std::shared_ptr<IncomingRequest>& request, const oatpp::String& body, std::shared_ptr<WebDispatchSlot>& slot) {
+        std::shared_ptr<OutgoingResponse> startBankAction(const std::shared_ptr<IncomingRequest>& request, const oatpp::String& body, std::shared_ptr<WebDispatchSlot>& slot, bool deposit) {
             auto auth = this->authenticate(request);
             if (!auth.has_value())
                 return this->failAuth(auth.error());
@@ -798,115 +783,61 @@ namespace LOICollection::server::Plugins {
             if (!wallet->isValid() || !options.AllowBank)
                 return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Bank is disabled");
 
-            if (body && body->size() > 64 * 1024)
-                return this->fail(oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large");
+            const auto& session = auth.value().session;
+            if (this->mRuntime.limiter && !this->mRuntime.limiter->allow("bank", session.tokenHash, 10.0, 10.0 / 60.0))
+                return this->fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
 
-            oatpp::Object<WebBankDepositRequest> dto;
-            try {
-                dto = this->mMapper->readFromString<oatpp::Object<WebBankDepositRequest>>(body ? body : oatpp::String("{}"));
-            } catch (...) {
-                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+            long long amount = 0;
+            if (deposit) {
+                auto parsed = WebControllerDetail::parseJson<WebBankDepositRequest>(this->mMapper, body);
+                if (!parsed.has_value())
+                    return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
+
+                amount = parsed.value()->amount ? static_cast<long long>(*parsed.value()->amount) : 0;
+                if (!WebAuth::isValidAmount(amount))
+                    return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid amount");
             }
 
-            if (!dto)
-                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
-
-            long long amount = dto->amount ? static_cast<long long>(*dto->amount) : 0;
-            if (!WebAuth::isValidAmount(amount))
-                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid amount");
+            if (!this->mRuntime.dispatch)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
 
             auto runtime = this->mRuntime;
-            std::string uuid = auth.value().session.uuid;
-            slot = runtime.dispatch->submit([runtime, uuid, amount]() -> WebDispatchOutcome {
+            std::string uuid = session.uuid;
+            slot = runtime.dispatch->submit([runtime, uuid, amount, deposit]() -> WebDispatchOutcome {
                 auto level = ll::service::getLevel();
-                if (!level) {
-                    WebDispatchOutcome outcome;
-                    outcome.ok = false;
-                    outcome.status = 500;
-                    outcome.code = "internal_error";
-                    outcome.message = "Internal error";
-                    return outcome;
-                }
+                if (!level)
+                    return WebControllerDetail::dispatchError(500, "internal_error", "Internal error");
 
                 auto player = level->getPlayer(mce::UUID::fromString(uuid));
-                if (!player) {
-                    WebDispatchOutcome outcome;
-                    outcome.ok = false;
-                    outcome.status = 409;
-                    outcome.code = "player_offline";
-                    outcome.message = "Player must be online for bank operations";
-                    return outcome;
-                }
+                if (!player)
+                    return WebControllerDetail::dispatchError(409, "player_offline", "Player must be online for bank operations");
 
                 auto wallet = WalletPlugin::getShared();
-                auto deposited = wallet->bankDeposit(*player, amount);
-                if (!deposited.has_value())
-                    return WebControllerDetail::walletErrorOutcome(deposited.error(), runtime.plugin);
+                if (deposit) {
+                    auto deposited = wallet->bankDeposit(*player, amount);
+                    if (!deposited.has_value())
+                        return WebControllerDetail::walletErrorOutcome(deposited.error(), runtime.plugin);
+                } else {
+                    auto withdrawn = wallet->bankWithdraw(*player);
+                    if (!withdrawn.has_value())
+                        return WebControllerDetail::walletErrorOutcome(withdrawn.error(), runtime.plugin);
+                }
 
                 auto balance = wallet->getBalance(uuid);
                 if (!balance.has_value())
                     return WebControllerDetail::walletErrorOutcome(balance.error(), runtime.plugin);
 
-                WebControllerDetail::BankPayload payload{ balance.value() };
-                WebDispatchOutcome outcome;
-                outcome.ok = true;
-                outcome.status = 200;
-                outcome.payload = payload;
-                return outcome;
+                return WebControllerDetail::dispatchPayload(WebControllerDetail::BankPayload{ balance.value() });
             });
             return nullptr;
         }
 
+        std::shared_ptr<OutgoingResponse> startBankDeposit(const std::shared_ptr<IncomingRequest>& request, const oatpp::String& body, std::shared_ptr<WebDispatchSlot>& slot) {
+            return this->startBankAction(request, body, slot, true);
+        }
+
         std::shared_ptr<OutgoingResponse> startBankWithdraw(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
-            auto auth = this->authenticate(request);
-            if (!auth.has_value())
-                return this->failAuth(auth.error());
-
-            const auto& options = this->mRuntime.config.ServerConfig.Plugins.Web;
-            auto wallet = WalletPlugin::getShared();
-            if (!wallet->isValid() || !options.AllowBank)
-                return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Bank is disabled");
-
-            auto runtime = this->mRuntime;
-            std::string uuid = auth.value().session.uuid;
-            slot = runtime.dispatch->submit([runtime, uuid]() -> WebDispatchOutcome {
-                auto level = ll::service::getLevel();
-                if (!level) {
-                    WebDispatchOutcome outcome;
-                    outcome.ok = false;
-                    outcome.status = 500;
-                    outcome.code = "internal_error";
-                    outcome.message = "Internal error";
-                    return outcome;
-                }
-
-                auto player = level->getPlayer(mce::UUID::fromString(uuid));
-                if (!player) {
-                    WebDispatchOutcome outcome;
-                    outcome.ok = false;
-                    outcome.status = 409;
-                    outcome.code = "player_offline";
-                    outcome.message = "Player must be online for bank operations";
-                    return outcome;
-                }
-
-                auto wallet = WalletPlugin::getShared();
-                auto withdrawn = wallet->bankWithdraw(*player);
-                if (!withdrawn.has_value())
-                    return WebControllerDetail::walletErrorOutcome(withdrawn.error(), runtime.plugin);
-
-                auto balance = wallet->getBalance(uuid);
-                if (!balance.has_value())
-                    return WebControllerDetail::walletErrorOutcome(balance.error(), runtime.plugin);
-
-                WebControllerDetail::BankPayload payload{ balance.value() };
-                WebDispatchOutcome outcome;
-                outcome.ok = true;
-                outcome.status = 200;
-                outcome.payload = payload;
-                return outcome;
-            });
-            return nullptr;
+            return this->startBankAction(request, nullptr, slot, false);
         }
 
         std::shared_ptr<OutgoingResponse> finishBank(const std::shared_ptr<WebDispatchSlot>& slot) const {
@@ -975,20 +906,12 @@ namespace LOICollection::server::Plugins {
             if (!ChatPlugin::getShared()->isValid() || !options.AllowChat)
                 return this->fail(oatpp::web::protocol::http::Status::CODE_403, "module_disabled", "Chat is disabled");
 
-            if (body && body->size() > 64 * 1024)
-                return this->fail(oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large");
-
-            oatpp::Object<WebChatRequest> dto;
-            try {
-                dto = this->mMapper->readFromString<oatpp::Object<WebChatRequest>>(body ? body : oatpp::String("{}"));
-            } catch (...) {
-                return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
-            }
-
-            if (!dto)
+            auto parsed = WebControllerDetail::parseJson<WebChatRequest>(this->mMapper, body);
+            if (!parsed.has_value())
                 return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid request body");
 
-            std::string content = WebAuth::sanitizeText(WebControllerDetail::toStd(dto->content), options.ChatMaxLength);
+            int maxLength = std::clamp(options.ChatMaxLength, 1, 1024);
+            std::string content = WebAuth::sanitizeText(WebControllerDetail::toStd(parsed.value()->content), maxLength);
             if (content.empty())
                 return this->fail(oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Message content is empty");
 
@@ -1000,24 +923,17 @@ namespace LOICollection::server::Plugins {
                     return this->fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
             }
 
+            if (!this->mRuntime.dispatch)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+
             auto runtime = this->mRuntime;
             std::string uuid = session.uuid;
             std::string name = session.name;
             slot = runtime.dispatch->submit([runtime, uuid, name, content]() -> WebDispatchOutcome {
                 auto chat = ChatPlugin::getShared();
                 auto result = chat->broadcastHeadless(uuid, name, content, "web");
-                if (!result.has_value()) {
-                    auto info = WebControllerDetail::chatErrorInfo(result.error());
-                    if (info.status == 500 && runtime.plugin && runtime.plugin->getLogger())
-                        result.error().log(*runtime.plugin->getLogger());
-
-                    WebDispatchOutcome outcome;
-                    outcome.ok = false;
-                    outcome.status = info.status;
-                    outcome.code = info.code;
-                    outcome.message = info.message;
-                    return outcome;
-                }
+                if (!result.has_value())
+                    return WebControllerDetail::chatErrorOutcome(result.error(), runtime.plugin);
 
                 WebControllerDetail::ChatPayload payload;
                 payload.id = std::to_string(result->time) + "_" + uuid;
@@ -1026,12 +942,7 @@ namespace LOICollection::server::Plugins {
                 payload.content = result->content;
                 payload.formatted = result->formatted;
                 payload.time = result->time;
-
-                WebDispatchOutcome outcome;
-                outcome.ok = true;
-                outcome.status = 200;
-                outcome.payload = std::move(payload);
-                return outcome;
+                return WebControllerDetail::dispatchPayload(std::move(payload));
             });
             return nullptr;
         }
@@ -1171,20 +1082,15 @@ namespace LOICollection::server::Plugins {
             if (this->mRuntime.limiter && !this->mRuntime.limiter->allow("buy", session.tokenHash, 2.0, 2.0))
                 return this->fail(oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
 
+            if (!this->mRuntime.store || !this->mRuntime.dispatch)
+                return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
+
             long long now = SystemUtils::getEpochSeconds();
             std::string key = session.uuid + ":market_buy:" + clientKey;
 
             auto begun = this->mRuntime.store->beginIdempotency(key, session.uuid, "market_buy", now, now + 600);
-            if (!begun.has_value())
-                return this->fail(oatpp::web::protocol::http::Status::CODE_500, "internal_error", "Internal error");
-
-            if (begun->state == WebIdempotencyState::Completed)
-                return this->rawJson(200, begun->response);
-
-            if (begun->state == WebIdempotencyState::Pending) {
-                auto response = this->fail(oatpp::web::protocol::http::Status::CODE_409, "idempotency_conflict", "Request is still processing");
-                return this->withHeader(response, "Retry-After", "1");
-            }
+            if (auto early = this->handleIdempotencyResult(begun))
+                return early;
 
             auto runtime = this->mRuntime;
             auto mapper = this->mMapper;
@@ -1194,20 +1100,13 @@ namespace LOICollection::server::Plugins {
                 auto market = MarketPlugin::getShared();
                 auto wallet = WalletPlugin::getShared();
                 if (!market->isValid() || !wallet->isValid()) {
-                    if (runtime.store)
-                        runtime.store->failIdempotency(key).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
-                    WebDispatchOutcome outcome;
-                    outcome.ok = false;
-                    outcome.status = 403;
-                    outcome.code = "module_disabled";
-                    outcome.message = "Market module is disabled";
-                    return outcome;
+                    WebControllerDetail::discardIdempotency(runtime.store.get(), key);
+                    return WebControllerDetail::dispatchError(403, "module_disabled", "Market module is disabled");
                 }
 
                 auto purchased = market->buyListingHeadless(uuid, name, id);
                 if (!purchased.has_value()) {
-                    if (runtime.store)
-                        runtime.store->failIdempotency(key).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
+                    WebControllerDetail::discardIdempotency(runtime.store.get(), key);
                     return WebControllerDetail::marketErrorOutcome(purchased.error(), runtime.plugin);
                 }
 
@@ -1226,13 +1125,8 @@ namespace LOICollection::server::Plugins {
                     if (!queued.has_value()) {
                         if (runtime.plugin && runtime.plugin->getLogger())
                             queued.error().log(*runtime.plugin->getLogger());
-                        runtime.store->failIdempotency(key).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
-                        WebDispatchOutcome outcome;
-                        outcome.ok = false;
-                        outcome.status = 500;
-                        outcome.code = "internal_error";
-                        outcome.message = "Internal error";
-                        return outcome;
+                        WebControllerDetail::discardIdempotency(runtime.store.get(), key);
+                        return WebControllerDetail::dispatchError(500, "internal_error", "Internal error");
                     }
                 }
 
@@ -1247,31 +1141,28 @@ namespace LOICollection::server::Plugins {
                 data->balance = balance;
                 data->queued = true;
 
-                auto dto = WebPurchaseResponse::createShared();
-                dto->ok = true;
-                dto->data = data;
-                std::string responseBody = WebControllerDetail::toStd(mapper->writeToString(dto));
+                auto response = WebPurchaseResponse::createShared();
+                response->ok = true;
+                response->data = data;
+                std::string responseBody = WebControllerDetail::toStd(mapper->writeToString(response));
 
-                if (runtime.store)
-                    runtime.store->completeIdempotency(key, responseBody).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
+                WebControllerDetail::saveIdempotencyResponse(runtime.store.get(), key, responseBody);
 
                 if (runtime.hub) {
-                    std::string eventJson = "{\"deliveryId\":\"" + WebControllerDetail::jsonEscape(deliveryId)
-                        + "\",\"itemName\":\"" + WebControllerDetail::jsonEscape(purchase.itemName)
-                        + "\",\"price\":" + std::to_string(purchase.price)
-                        + ",\"time\":" + std::to_string(now) + "}";
-                    runtime.hub->sendToUuid(uuid, "delivery.queued", eventJson);
+                    nlohmann::json event{
+                        { "deliveryId", deliveryId },
+                        { "itemName", purchase.itemName },
+                        { "price", purchase.price },
+                        { "time", now },
+                    };
+                    runtime.hub->sendToUuid(uuid, "delivery.queued", event.dump());
                 }
 
                 if (runtime.plugin && runtime.plugin->getLogger())
                     runtime.plugin->getLogger()->info("Web market purchase: buyer={} listing={} item={} price={} delivery={}",
                         name, id, purchase.itemName, purchase.price, deliveryId);
 
-                WebDispatchOutcome outcome;
-                outcome.ok = true;
-                outcome.status = 200;
-                outcome.body = std::move(responseBody);
-                return outcome;
+                return WebControllerDetail::dispatchBody(std::move(responseBody));
             });
             return nullptr;
         }
@@ -1371,6 +1262,8 @@ namespace LOICollection::server::Plugins {
             ENDPOINT_ASYNC_INIT(Bind)
 
             Action act() override {
+                if (!WebControllerDetail::hasRequestBody(request))
+                    return onBody(oatpp::String());
                 return request->readBodyToStringAsync().callbackTo(&Bind::onBody);
             }
 
@@ -1383,12 +1276,12 @@ namespace LOICollection::server::Plugins {
             ENDPOINT_ASYNC_INIT(Logout)
 
             Action act() override {
+                if (!WebControllerDetail::hasRequestBody(request))
+                    return onBody(oatpp::String());
                 return request->readBodyToStringAsync().callbackTo(&Logout::onBody);
             }
 
-            Action onBody(const oatpp::String& body) {
-                if (body && body->size() > 64 * 1024)
-                    return _return(controller->fail(oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large"));
+            Action onBody(const oatpp::String&) {
                 return _return(controller->handleLogout(request));
             }
         };
@@ -1433,6 +1326,8 @@ namespace LOICollection::server::Plugins {
             std::shared_ptr<WebDispatchSlot> mSlot;
 
             Action act() override {
+                if (!WebControllerDetail::hasRequestBody(request))
+                    return onBody(oatpp::String());
                 return request->readBodyToStringAsync().callbackTo(&Transfer::onBody);
             }
 
@@ -1463,6 +1358,8 @@ namespace LOICollection::server::Plugins {
             std::shared_ptr<WebDispatchSlot> mSlot;
 
             Action act() override {
+                if (!WebControllerDetail::hasRequestBody(request))
+                    return onBody(oatpp::String());
                 return request->readBodyToStringAsync().callbackTo(&BankDeposit::onBody);
             }
 
@@ -1485,12 +1382,12 @@ namespace LOICollection::server::Plugins {
             std::shared_ptr<WebDispatchSlot> mSlot;
 
             Action act() override {
+                if (!WebControllerDetail::hasRequestBody(request))
+                    return onBody(oatpp::String());
                 return request->readBodyToStringAsync().callbackTo(&BankWithdraw::onBody);
             }
 
-            Action onBody(const oatpp::String& body) {
-                if (body && body->size() > 64 * 1024)
-                    return _return(controller->fail(oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large"));
+            Action onBody(const oatpp::String&) {
                 if (auto immediate = controller->startBankWithdraw(request, mSlot))
                     return _return(immediate);
                 return yieldTo(&BankWithdraw::awaitResult);
@@ -1517,6 +1414,8 @@ namespace LOICollection::server::Plugins {
             std::shared_ptr<WebDispatchSlot> mSlot;
 
             Action act() override {
+                if (!WebControllerDetail::hasRequestBody(request))
+                    return onBody(oatpp::String());
                 return request->readBodyToStringAsync().callbackTo(&ChatSend::onBody);
             }
 
@@ -1555,12 +1454,12 @@ namespace LOICollection::server::Plugins {
             std::shared_ptr<WebDispatchSlot> mSlot;
 
             Action act() override {
+                if (!WebControllerDetail::hasRequestBody(request))
+                    return onBody(oatpp::String());
                 return request->readBodyToStringAsync().callbackTo(&MarketBuy::onBody);
             }
 
-            Action onBody(const oatpp::String& body) {
-                if (body && body->size() > 64 * 1024)
-                    return _return(controller->fail(oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large"));
+            Action onBody(const oatpp::String&) {
                 if (auto immediate = controller->startMarketBuy(request, mSlot))
                     return _return(immediate);
                 return yieldTo(&MarketBuy::awaitResult);

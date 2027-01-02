@@ -53,7 +53,6 @@ TEST_F(WebStoreTest, BindCodeLifecycle) {
     EXPECT_EQ(fetched->value().uuid, "u1");
     EXPECT_EQ(fetched->value().name, "alice");
     EXPECT_EQ(fetched->value().expireAt, 1000);
-    EXPECT_EQ(fetched->value().attempts, 0);
 
     auto replaced = this->mStore->createBindCode("hash_b", "u1", "alice", 2000, 150);
     ASSERT_TRUE(replaced.has_value());
@@ -61,15 +60,13 @@ TEST_F(WebStoreTest, BindCodeLifecycle) {
     ASSERT_TRUE(oldCode.has_value());
     EXPECT_FALSE(oldCode->has_value());
 
-    auto kept = this->mStore->incrementBindAttempt("hash_b", 2);
-    ASSERT_TRUE(kept.has_value());
-    EXPECT_TRUE(kept.value());
-    auto removed = this->mStore->incrementBindAttempt("hash_b", 2);
-    ASSERT_TRUE(removed.has_value());
-    EXPECT_FALSE(removed.value());
-    auto gone = this->mStore->getBindCode("hash_b");
-    ASSERT_TRUE(gone.has_value());
-    EXPECT_FALSE(gone->has_value());
+    auto replacedSame = this->mStore->createBindCode("hash_b", "u1", "alice", 3000, 200);
+    ASSERT_TRUE(replacedSame.has_value());
+    auto updated = this->mStore->getBindCode("hash_b");
+    ASSERT_TRUE(updated.has_value());
+    ASSERT_TRUE(updated->has_value());
+    EXPECT_EQ(updated->value().expireAt, 3000);
+    EXPECT_EQ(updated->value().createdAt, 200);
 
     ASSERT_TRUE(this->mStore->createBindCode("hash_c", "u2", "bob", 500, 100).has_value());
     auto purged = this->mStore->purgeExpired(600);
@@ -78,6 +75,53 @@ TEST_F(WebStoreTest, BindCodeLifecycle) {
     auto expired = this->mStore->getBindCode("hash_c");
     ASSERT_TRUE(expired.has_value());
     EXPECT_FALSE(expired->has_value());
+}
+
+TEST_F(WebStoreTest, PurgeExpiredClearsAllTables) {
+    ASSERT_TRUE(this->mStore->createBindCode("bind_expired", "u1", "alice", 50, 10).has_value());
+    ASSERT_TRUE(this->mStore->createBindCode("bind_live", "u2", "bob", 500, 10).has_value());
+
+    WebSession expired;
+    expired.tokenHash = "sess_expired";
+    expired.uuid = "u1";
+    expired.name = "alice";
+    expired.createdAt = 10;
+    expired.expireAt = 50;
+    ASSERT_TRUE(this->mStore->createSession(expired, 5).has_value());
+
+    WebSession live = expired;
+    live.tokenHash = "sess_live";
+    live.expireAt = 500;
+    ASSERT_TRUE(this->mStore->createSession(live, 5).has_value());
+
+    ASSERT_TRUE(this->mStore->beginIdempotency("idem_expired", "u1", "transfer", 10, 50).has_value());
+    ASSERT_TRUE(this->mStore->beginIdempotency("idem_live", "u1", "transfer", 10, 500).has_value());
+
+    auto purged = this->mStore->purgeExpired(100);
+    ASSERT_TRUE(purged.has_value());
+    ASSERT_EQ(purged->size(), 1u);
+    EXPECT_EQ(purged->front(), "sess_expired");
+
+    auto bindExpired = this->mStore->getBindCode("bind_expired");
+    ASSERT_TRUE(bindExpired.has_value());
+    EXPECT_FALSE(bindExpired->has_value());
+    auto bindLive = this->mStore->getBindCode("bind_live");
+    ASSERT_TRUE(bindLive.has_value());
+    EXPECT_TRUE(bindLive->has_value());
+
+    auto sessionExpired = this->mStore->getSession("sess_expired");
+    ASSERT_TRUE(sessionExpired.has_value());
+    EXPECT_FALSE(sessionExpired->has_value());
+    auto sessionLive = this->mStore->getSession("sess_live");
+    ASSERT_TRUE(sessionLive.has_value());
+    EXPECT_TRUE(sessionLive->has_value());
+
+    auto idemExpired = this->mStore->beginIdempotency("idem_expired", "u1", "transfer", 100, 600);
+    ASSERT_TRUE(idemExpired.has_value());
+    EXPECT_EQ(idemExpired->state, WebIdempotencyState::Acquired);
+    auto idemLive = this->mStore->beginIdempotency("idem_live", "u1", "transfer", 100, 600);
+    ASSERT_TRUE(idemLive.has_value());
+    EXPECT_EQ(idemLive->state, WebIdempotencyState::Pending);
 }
 
 TEST_F(WebStoreTest, SessionLifecycleAndEviction) {

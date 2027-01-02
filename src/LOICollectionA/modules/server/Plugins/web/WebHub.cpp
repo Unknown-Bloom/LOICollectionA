@@ -16,6 +16,8 @@
 #include <oatpp-websocket/AsyncConnectionHandler.hpp>
 #include <oatpp-websocket/AsyncWebSocket.hpp>
 
+#include <nlohmann/json.hpp>
+
 #include "LOICollectionA/include/server/Plugins/web/WebHub.h"
 
 namespace LOICollection::server::Plugins {
@@ -24,34 +26,8 @@ namespace LOICollection::server::Plugins {
         constexpr std::size_t kMaxFrameBytes = 4096;
         constexpr long long kIdleSeconds = 90;
 
-        std::string jsonEscape(const std::string& text) {
-            std::string out;
-            out.reserve(text.size() + 8);
-            for (unsigned char c : text) {
-                switch (c) {
-                    case '"': out += "\\\""; break;
-                    case '\\': out += "\\\\"; break;
-                    case '\b': out += "\\b"; break;
-                    case '\f': out += "\\f"; break;
-                    case '\n': out += "\\n"; break;
-                    case '\r': out += "\\r"; break;
-                    case '\t': out += "\\t"; break;
-                    default:
-                        if (c < 0x20) {
-                            static const char* digits = "0123456789abcdef";
-                            out += "\\u00";
-                            out.push_back(digits[(c >> 4) & 0x0F]);
-                            out.push_back(digits[c & 0x0F]);
-                        } else {
-                            out.push_back(static_cast<char>(c));
-                        }
-                }
-            }
-            return out;
-        }
-
         std::string eventEnvelope(const std::string& event, const std::string& dataJson) {
-            return "{\"event\":\"" + jsonEscape(event) + "\",\"data\":" + dataJson + "}";
+            return "{\"event\":" + nlohmann::json(event).dump() + ",\"data\":" + dataJson + "}";
         }
 
         std::string toStd(const oatpp::String& value) {
@@ -72,9 +48,13 @@ namespace LOICollection::server::Plugins {
             auto state = this->mHub->nextOutbound(this->mConnectionId);
             if (state.status == WebHub::OutboundState::Status::Closed)
                 return finish();
-            if (state.status == WebHub::OutboundState::Status::Empty)
-                return Action::createWaitRepeatAction(oatpp::base::Environment::getMicroTickCount() + 20000);
+            if (state.status == WebHub::OutboundState::Status::Empty) {
+                auto delay = this->mIdleDelayMs;
+                this->mIdleDelayMs = std::min<v_int64>(this->mIdleDelayMs * 2, 200);
+                return Action::createWaitRepeatAction(oatpp::base::Environment::getMicroTickCount() + delay * 1000);
+            }
 
+            this->mIdleDelayMs = 20;
             return this->mSocket->sendOneFrameTextAsync(oatpp::String(*state.payload)).next(yieldTo(&WebHubWriter::act));
         }
 
@@ -82,6 +62,7 @@ namespace LOICollection::server::Plugins {
         std::shared_ptr<WebHub> mHub;
         std::string mConnectionId;
         std::shared_ptr<oatpp::websocket::AsyncWebSocket> mSocket;
+        v_int64 mIdleDelayMs = 20;
     };
 
     class WebHubSocketListener final : public oatpp::websocket::AsyncWebSocket::Listener {
@@ -123,8 +104,12 @@ namespace LOICollection::server::Plugins {
             this->mBuffer.clear();
 
             if (auto hub = this->mHub.lock()) {
-                if (message.find("\"type\"") != std::string::npos && message.find("ping") != std::string::npos) {
-                    hub->sendToConnectionPong(this->mConnectionId);
+                hub->touchConnection(this->mConnectionId);
+                auto parsed = nlohmann::json::parse(message, nullptr, false);
+                if (!parsed.is_discarded() && parsed.is_object()) {
+                    auto type = parsed.find("type");
+                    if (type != parsed.end() && type->is_string() && type->get<std::string>() == "ping")
+                        hub->sendToConnectionPong(this->mConnectionId);
                 }
             }
 
@@ -185,13 +170,44 @@ namespace LOICollection::server::Plugins {
         };
 
         std::size_t historySize = 200;
-        mutable std::recursive_mutex mutex;
+        mutable std::mutex mutex;
         std::unordered_map<std::string, std::shared_ptr<Connection>> connections;
         std::deque<WebChatMessage> chat;
         std::shared_ptr<oatpp::async::Executor> executor;
         std::shared_ptr<oatpp::websocket::AsyncConnectionHandler> handler;
         std::function<std::string()> presenceProvider;
         std::atomic<std::uint64_t> connectionSeq{ 0 };
+
+        template <class Match>
+        void sendTo(const std::string& event, const std::string& dataJson, Match&& match) {
+            auto payload = std::make_shared<const std::string>(WebHubDetail::eventEnvelope(event, dataJson));
+            std::vector<std::shared_ptr<oatpp::websocket::AsyncWebSocket>> dropped;
+            {
+                std::lock_guard lock(this->mutex);
+                for (auto it = this->connections.begin(); it != this->connections.end();) {
+                    auto& connection = it->second;
+                    if (connection->closed || !match(*connection)) {
+                        ++it;
+                        continue;
+                    }
+                    if (connection->outbound.size() >= WebHubDetail::kMaxOutboundQueue) {
+                        connection->closed = true;
+                        connection->outbound.clear();
+                        dropped.push_back(connection->socket);
+                        it = this->connections.erase(it);
+                        continue;
+                    }
+                    connection->outbound.push_back(payload);
+                    ++it;
+                }
+            }
+
+            for (auto& socket : dropped) {
+                auto connection = socket->getConnection();
+                if (connection.invalidator)
+                    connection.invalidator->invalidate(connection.object);
+            }
+        }
     };
 
     WebHub::WebHub(std::size_t historySize) : mImpl(std::make_unique<Impl>()) {
@@ -339,6 +355,7 @@ namespace LOICollection::server::Plugins {
                 socket = connection->socket;
                 this->mImpl->connections.erase(it);
             } else {
+                connection->lastActivity = std::chrono::steady_clock::now();
                 connection->outbound.push_back(payload);
             }
         }
@@ -348,6 +365,12 @@ namespace LOICollection::server::Plugins {
             if (connection.invalidator)
                 connection.invalidator->invalidate(connection.object);
         }
+    }
+
+    void WebHub::touchConnection(const std::string& connectionId) {
+        std::lock_guard lock(this->mImpl->mutex);
+        if (auto it = this->mImpl->connections.find(connectionId); it != this->mImpl->connections.end() && !it->second->closed)
+            it->second->lastActivity = std::chrono::steady_clock::now();
     }
 
     WebHub::OutboundState WebHub::nextOutbound(const std::string& connectionId) {
@@ -393,93 +416,19 @@ namespace LOICollection::server::Plugins {
     }
 
     void WebHub::broadcast(const std::string& event, const std::string& dataJson) {
-        auto payload = std::make_shared<const std::string>(WebHubDetail::eventEnvelope(event, dataJson));
-        std::vector<std::shared_ptr<oatpp::websocket::AsyncWebSocket>> dropped;
-        {
-            std::lock_guard lock(this->mImpl->mutex);
-            for (auto it = this->mImpl->connections.begin(); it != this->mImpl->connections.end();) {
-                auto& connection = it->second;
-                if (connection->closed) {
-                    ++it;
-                    continue;
-                }
-                if (connection->outbound.size() >= WebHubDetail::kMaxOutboundQueue) {
-                    connection->closed = true;
-                    connection->outbound.clear();
-                    dropped.push_back(connection->socket);
-                    it = this->mImpl->connections.erase(it);
-                    continue;
-                }
-                connection->outbound.push_back(payload);
-                ++it;
-            }
-        }
-
-        for (auto& socket : dropped) {
-            auto connection = socket->getConnection();
-            if (connection.invalidator)
-                connection.invalidator->invalidate(connection.object);
-        }
+        this->mImpl->sendTo(event, dataJson, [](const Impl::Connection&) -> bool { return true; });
     }
 
     void WebHub::sendToUuid(const std::string& uuid, const std::string& event, const std::string& dataJson) {
-        auto payload = std::make_shared<const std::string>(WebHubDetail::eventEnvelope(event, dataJson));
-        std::vector<std::shared_ptr<oatpp::websocket::AsyncWebSocket>> dropped;
-        {
-            std::lock_guard lock(this->mImpl->mutex);
-            for (auto it = this->mImpl->connections.begin(); it != this->mImpl->connections.end();) {
-                auto& connection = it->second;
-                if (connection->closed || connection->uuid != uuid) {
-                    ++it;
-                    continue;
-                }
-                if (connection->outbound.size() >= WebHubDetail::kMaxOutboundQueue) {
-                    connection->closed = true;
-                    connection->outbound.clear();
-                    dropped.push_back(connection->socket);
-                    it = this->mImpl->connections.erase(it);
-                    continue;
-                }
-                connection->outbound.push_back(payload);
-                ++it;
-            }
-        }
-
-        for (auto& socket : dropped) {
-            auto connection = socket->getConnection();
-            if (connection.invalidator)
-                connection.invalidator->invalidate(connection.object);
-        }
+        this->mImpl->sendTo(event, dataJson, [&uuid](const Impl::Connection& connection) -> bool {
+            return connection.uuid == uuid;
+        });
     }
 
     void WebHub::sendToSession(const std::string& tokenHash, const std::string& event, const std::string& dataJson) {
-        auto payload = std::make_shared<const std::string>(WebHubDetail::eventEnvelope(event, dataJson));
-        std::vector<std::shared_ptr<oatpp::websocket::AsyncWebSocket>> dropped;
-        {
-            std::lock_guard lock(this->mImpl->mutex);
-            for (auto it = this->mImpl->connections.begin(); it != this->mImpl->connections.end();) {
-                auto& connection = it->second;
-                if (connection->closed || connection->tokenHash != tokenHash) {
-                    ++it;
-                    continue;
-                }
-                if (connection->outbound.size() >= WebHubDetail::kMaxOutboundQueue) {
-                    connection->closed = true;
-                    connection->outbound.clear();
-                    dropped.push_back(connection->socket);
-                    it = this->mImpl->connections.erase(it);
-                    continue;
-                }
-                connection->outbound.push_back(payload);
-                ++it;
-            }
-        }
-
-        for (auto& socket : dropped) {
-            auto connection = socket->getConnection();
-            if (connection.invalidator)
-                connection.invalidator->invalidate(connection.object);
-        }
+        this->mImpl->sendTo(event, dataJson, [&tokenHash](const Impl::Connection& connection) -> bool {
+            return connection.tokenHash == tokenHash;
+        });
     }
 
     void WebHub::appendChat(WebChatMessage message) {
@@ -487,6 +436,20 @@ namespace LOICollection::server::Plugins {
         this->mImpl->chat.push_back(std::move(message));
         while (this->mImpl->chat.size() > this->mImpl->historySize)
             this->mImpl->chat.pop_front();
+    }
+
+    void WebHub::publishChat(WebChatMessage message) {
+        nlohmann::json data{
+            { "id", message.id },
+            { "uuid", message.uuid },
+            { "name", message.name },
+            { "content", message.content },
+            { "formatted", message.formatted },
+            { "time", message.time },
+        };
+        std::string json = data.dump();
+        this->appendChat(std::move(message));
+        this->broadcast("chat.message", json);
     }
 
     std::vector<WebChatMessage> WebHub::history(const std::string& before, int limit) const {

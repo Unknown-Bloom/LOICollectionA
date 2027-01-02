@@ -22,7 +22,6 @@ namespace LOICollection::server::Plugins {
         std::string uuid;
         std::string name;
         long long expireAt = 0;
-        long long attempts = 0;
         long long createdAt = 0;
     };
 
@@ -72,8 +71,6 @@ namespace LOICollection::server::Plugins {
         LOICOLLECTION_A_NDAPI ll::Expected<void> createBindCode(const std::string& codeHash, const std::string& uuid, const std::string& name, long long expireAt, long long now);
 
         LOICOLLECTION_A_NDAPI ll::Expected<std::optional<WebBindCode>> getBindCode(const std::string& codeHash);
-
-        LOICOLLECTION_A_NDAPI ll::Expected<bool> incrementBindAttempt(const std::string& codeHash, long long maxAttempts);
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> deleteBindCode(const std::string& codeHash);
 

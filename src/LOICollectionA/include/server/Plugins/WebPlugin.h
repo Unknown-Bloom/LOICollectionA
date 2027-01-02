@@ -97,6 +97,8 @@ namespace LOICollection::server::Plugins {
         void registeryCommand();
         void listenEvent();
         void unlistenEvent();
+        void refreshPresence();
+        void refreshRankings();
         void broadcastPresence();
         std::string buildPresenceJson() const;
 

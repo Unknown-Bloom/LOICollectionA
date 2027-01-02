@@ -36,7 +36,6 @@ namespace LOICollection::server::Plugins {
             record.uuid = fieldOf(row, "uuid");
             record.name = fieldOf(row, "name");
             record.expireAt = longOf(row, "expire_at");
-            record.attempts = longOf(row, "attempts");
             record.createdAt = longOf(row, "created_at");
             return record;
         }
@@ -125,17 +124,19 @@ namespace LOICollection::server::Plugins {
         if (!existing.has_value())
             return ll::Unexpected(existing.error());
 
-        for (const auto& key : existing.value()) {
-            auto removed = this->mImpl->bind->del(key);
-            if (!removed.has_value())
-                return ll::Unexpected(removed.error());
-        }
-
         auto tx = this->mImpl->bind->tx();
         if (!tx.has_value())
             return ll::Unexpected(tx.error());
 
         auto& batch = tx.value();
+        for (const auto& key : existing.value()) {
+            if (key == codeHash)
+                continue;
+            auto removed = batch.del(key);
+            if (!removed.has_value())
+                return ll::Unexpected(removed.error());
+        }
+
         return batch.set(codeHash, WebBindCol::code_hash, codeHash)
             .and_then([&batch, &codeHash, &uuid]() -> ll::Expected<void> { return batch.set(codeHash, WebBindCol::uuid, uuid); })
             .and_then([&batch, &codeHash, &name]() -> ll::Expected<void> { return batch.set(codeHash, WebBindCol::name, name); })
@@ -158,32 +159,6 @@ namespace LOICollection::server::Plugins {
             return std::optional<WebBindCode>{};
 
         return std::optional<WebBindCode>{ WebStoreDetail::toBindCode(codeHash, row.value()) };
-    }
-
-    ll::Expected<bool> WebStore::incrementBindAttempt(const std::string& codeHash, long long maxAttempts) {
-        if (!this->isValid())
-            return ll::makeStringError("web store is not available");
-
-        std::lock_guard lock(this->mImpl->mutex);
-
-        auto row = this->mImpl->bind->getRow(codeHash);
-        if (!row.has_value())
-            return ll::Unexpected(row.error());
-        if (row->empty())
-            return false;
-
-        long long attempts = WebStoreDetail::longOf(row.value(), "attempts") + 1;
-        if (maxAttempts > 0 && attempts >= maxAttempts) {
-            auto removed = this->mImpl->bind->del(codeHash);
-            if (!removed.has_value())
-                return ll::Unexpected(removed.error());
-            return false;
-        }
-
-        auto updated = this->mImpl->bind->set(codeHash, WebBindCol::attempts, attempts);
-        if (!updated.has_value())
-            return ll::Unexpected(updated.error());
-        return true;
     }
 
     ll::Expected<void> WebStore::deleteBindCode(const std::string& codeHash) {
@@ -221,19 +196,22 @@ namespace LOICollection::server::Plugins {
         int limit = maxSessions > 0 ? maxSessions : 1;
         int excess = static_cast<int>(existing.size()) + 1 - limit;
 
-        std::vector<std::string> evicted;
-        for (int i = 0; i < excess && i < static_cast<int>(existing.size()); ++i) {
-            auto removed = this->mImpl->session->del(existing[static_cast<size_t>(i)].second);
-            if (!removed.has_value())
-                return ll::Unexpected(removed.error());
-            evicted.push_back(existing[static_cast<size_t>(i)].second);
-        }
-
         auto tx = this->mImpl->session->tx();
         if (!tx.has_value())
             return ll::Unexpected(tx.error());
 
         auto& batch = tx.value();
+        std::vector<std::string> evicted;
+        for (int i = 0; i < excess && i < static_cast<int>(existing.size()); ++i) {
+            const auto& key = existing[static_cast<size_t>(i)].second;
+            if (key == record.tokenHash)
+                continue;
+            auto removed = batch.del(key);
+            if (!removed.has_value())
+                return ll::Unexpected(removed.error());
+            evicted.push_back(key);
+        }
+
         auto written = batch.set(record.tokenHash, WebSessionCol::token_hash, record.tokenHash)
             .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.tokenHash, WebSessionCol::uuid, record.uuid); })
             .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.tokenHash, WebSessionCol::name, record.name); })
@@ -286,46 +264,44 @@ namespace LOICollection::server::Plugins {
 
         std::lock_guard lock(this->mImpl->mutex);
 
-        std::vector<std::string> expiredSessions;
+        auto deleteRange = [now](auto& table, auto column) -> ll::Expected<std::vector<std::string>> {
+            auto keys = table->range(column, 1LL, now);
+            if (!keys.has_value())
+                return ll::Unexpected(keys.error());
+            if (keys->empty())
+                return std::vector<std::string>{};
 
-        auto binds = this->mImpl->bind->getRows();
-        if (!binds.has_value())
-            return ll::Unexpected(binds.error());
-        for (const auto& [key, row] : binds.value()) {
-            long long expireAt = WebStoreDetail::longOf(row, "expire_at");
-            if (expireAt > 0 && expireAt <= now) {
-                auto removed = this->mImpl->bind->del(key);
+            auto tx = table->tx();
+            if (!tx.has_value())
+                return ll::Unexpected(tx.error());
+
+            auto& batch = tx.value();
+            for (const auto& key : keys.value()) {
+                auto removed = batch.del(key);
                 if (!removed.has_value())
                     return ll::Unexpected(removed.error());
             }
-        }
 
-        auto sessions = this->mImpl->session->getRows();
-        if (!sessions.has_value())
-            return ll::Unexpected(sessions.error());
-        for (const auto& [key, row] : sessions.value()) {
-            long long expireAt = WebStoreDetail::longOf(row, "expire_at");
-            if (expireAt > 0 && expireAt <= now) {
-                auto removed = this->mImpl->session->del(key);
-                if (!removed.has_value())
-                    return ll::Unexpected(removed.error());
-                expiredSessions.push_back(key);
-            }
-        }
+            auto committed = batch.commit();
+            if (!committed.has_value())
+                return ll::Unexpected(committed.error());
 
-        auto idempotencies = this->mImpl->idempotency->getRows();
-        if (!idempotencies.has_value())
-            return ll::Unexpected(idempotencies.error());
-        for (const auto& [key, row] : idempotencies.value()) {
-            long long expireAt = WebStoreDetail::longOf(row, "expire_at");
-            if (expireAt > 0 && expireAt <= now) {
-                auto removed = this->mImpl->idempotency->del(key);
-                if (!removed.has_value())
-                    return ll::Unexpected(removed.error());
-            }
-        }
+            return keys.value();
+        };
 
-        return expiredSessions;
+        auto expiredBinds = deleteRange(this->mImpl->bind, WebBindCol::expire_at);
+        if (!expiredBinds.has_value())
+            return ll::Unexpected(expiredBinds.error());
+
+        auto expiredSessions = deleteRange(this->mImpl->session, WebSessionCol::expire_at);
+        if (!expiredSessions.has_value())
+            return ll::Unexpected(expiredSessions.error());
+
+        auto expiredIdempotency = deleteRange(this->mImpl->idempotency, WebIdempotencyCol::expire_at);
+        if (!expiredIdempotency.has_value())
+            return ll::Unexpected(expiredIdempotency.error());
+
+        return std::move(expiredSessions.value());
     }
 
     ll::Expected<WebIdempotencyResult> WebStore::beginIdempotency(const std::string& key, const std::string& uuid, const std::string& action, long long now, long long expireAt) {
@@ -345,10 +321,6 @@ namespace LOICollection::server::Plugins {
                     return WebIdempotencyResult{ WebIdempotencyState::Completed, WebStoreDetail::fieldOf(row.value(), "response") };
                 return WebIdempotencyResult{ WebIdempotencyState::Pending, {} };
             }
-
-            auto removed = this->mImpl->idempotency->del(key);
-            if (!removed.has_value())
-                return ll::Unexpected(removed.error());
         }
 
         auto tx = this->mImpl->idempotency->tx();

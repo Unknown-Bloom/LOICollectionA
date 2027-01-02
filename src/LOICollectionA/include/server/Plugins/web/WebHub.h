@@ -68,6 +68,8 @@ namespace LOICollection::server::Plugins {
 
         LOICOLLECTION_A_NDAPI void appendChat(WebChatMessage message);
 
+        LOICOLLECTION_A_NDAPI void publishChat(WebChatMessage message);
+
         LOICOLLECTION_A_NDAPI std::vector<WebChatMessage> history(const std::string& before, int limit) const;
 
         LOICOLLECTION_A_NDAPI void sendToConnectionPong(const std::string& connectionId);
@@ -86,7 +88,10 @@ namespace LOICollection::server::Plugins {
 
         void enqueue(const std::string& connectionId, const std::shared_ptr<const std::string>& payload);
 
+        void touchConnection(const std::string& connectionId);
+
         friend class WebHubWriter;
+        friend class WebHubSocketListener;
 
         struct Impl;
         std::unique_ptr<Impl> mImpl;

@@ -264,7 +264,7 @@ When you upgrade the plugin version, newly added configuration items are automat
                 "MaxConnections": 64, // Maximum connections (HTTP and WebSocket)
                 "DispatchTimeoutMs": 3000, // Timeout waiting for the game thread (milliseconds)
                 "BindCodeTtlSeconds": 300, // Bind code lifetime (seconds)
-                "BindCodeMaxAttempts": 5, // Maximum attempts per bind code
+                "BindCodeMaxAttempts": 5, // Per-IP bind request capacity per minute
                 "SessionTtlHours": 72, // Session lifetime (hours)
                 "MaxSessionsPerPlayer": 3, // Maximum active sessions per player, oldest evicted first
                 "CookieSecure": true, // True behind HTTPS reverse proxy; set false for local HTTP debugging

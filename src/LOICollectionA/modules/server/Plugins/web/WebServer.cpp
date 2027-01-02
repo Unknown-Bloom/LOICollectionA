@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
@@ -48,8 +49,6 @@
 
 namespace LOICollection::server::Plugins {
     namespace WebServerDetail {
-        constexpr std::size_t kMaxBodyBytes = 64 * 1024;
-
         std::string toLower(std::string text) {
             for (char& c : text) {
                 if (c >= 'A' && c <= 'Z')
@@ -72,6 +71,14 @@ namespace LOICollection::server::Plugins {
             if (!value)
                 return {};
             return std::string(value->data(), value->size());
+        }
+
+        bool parseContentLength(const std::string& value, long long& length) {
+            if (value.empty())
+                return false;
+
+            auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), length);
+            return ec == std::errc() && ptr == value.data() + value.size() && length >= 0;
         }
 
         std::string contentTypeOf(const std::string& extension) {
@@ -245,13 +252,18 @@ namespace LOICollection::server::Plugins {
             ) : AsyncHttpConnectionHandler(router, executor), mMaxConnections(maxConnections) {}
 
             void handleConnection(const oatpp::provider::ResourceHandle<IOStream>& connection, const std::shared_ptr<const ParameterMap>& params) override {
-                if (this->mMaxConnections > 0 && this->mActive.load(std::memory_order_acquire) >= this->mMaxConnections) {
-                    if (connection.invalidator)
-                        connection.invalidator->invalidate(connection.object);
-                    return;
+                if (this->mMaxConnections > 0) {
+                    auto active = this->mActive.fetch_add(1, std::memory_order_acq_rel);
+                    if (active >= this->mMaxConnections) {
+                        this->mActive.fetch_sub(1, std::memory_order_acq_rel);
+                        if (connection.invalidator)
+                            connection.invalidator->invalidate(connection.object);
+                        return;
+                    }
+                } else {
+                    this->mActive.fetch_add(1, std::memory_order_acq_rel);
                 }
 
-                this->mActive.fetch_add(1, std::memory_order_acq_rel);
                 AsyncHttpConnectionHandler::handleConnection(connection, params);
             }
 
@@ -282,18 +294,6 @@ namespace LOICollection::server::Plugins {
                 if (!WebServer::validHost(host))
                     return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid Host header");
 
-                std::string contentLength = WebServerDetail::toStd(request->getHeader("Content-Length"));
-                if (!contentLength.empty()) {
-                    long long length = 0;
-                    try {
-                        length = std::stoll(contentLength);
-                    } catch (...) {
-                        length = 0;
-                    }
-                    if (length > static_cast<long long>(WebServerDetail::kMaxBodyBytes))
-                        return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large");
-                }
-
                 std::string ip = WebServer::clientIp(request, options);
                 if (this->mRuntime.limiter && !this->mRuntime.limiter->allow("api", ip, 120.0, 2.0))
                     return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_429, "rate_limited", "Too many requests");
@@ -301,6 +301,20 @@ namespace LOICollection::server::Plugins {
                 std::string method = request->getStartingLine().method.std_str();
                 bool write = method == "POST" || method == "DELETE" || method == "PUT" || method == "PATCH";
                 if (write) {
+                    if (request->getHeader("Transfer-Encoding"))
+                        return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Chunked request bodies are not supported");
+                    if (request->getHeader("Content-Encoding"))
+                        return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Content encoding is not supported");
+
+                    std::string contentLength = WebServerDetail::toStd(request->getHeader("Content-Length"));
+                    if (!contentLength.empty()) {
+                        long long length = 0;
+                        if (!WebServerDetail::parseContentLength(WebServerDetail::trim(contentLength), length))
+                            return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_400, "invalid_argument", "Invalid Content-Length");
+                        if (length > static_cast<long long>(WebServer::maxBodyBytes))
+                            return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_413, "payload_too_large", "Request body too large");
+                    }
+
                     std::string client = WebServerDetail::toStd(request->getHeader("X-LOI-Client"));
                     if (WebServerDetail::toLower(client) != "web")
                         return WebServerDetail::makeErrorResponse(this->mMapper, oatpp::web::protocol::http::Status::CODE_403, "forbidden", "Missing client header");
@@ -577,7 +591,7 @@ namespace LOICollection::server::Plugins {
             rest = rest.substr(0, slash);
 
         std::string host = WebServerDetail::toLower(rest);
-        if (host.empty())
+        if (host.empty() || !validHost(host))
             return {};
 
         if (scheme == "http" && host.ends_with(":80"))
@@ -593,18 +607,16 @@ namespace LOICollection::server::Plugins {
         if (originValue.empty())
             return false;
 
-        std::string expected = WebServerDetail::toLower(expectedHost);
-        if (expected.starts_with("http://"))
-            expected = expected.substr(7);
-        else if (expected.starts_with("https://"))
-            expected = expected.substr(8);
-        size_t slash = expected.find('/');
-        if (slash != std::string::npos)
-            expected = expected.substr(0, slash);
-        if (expected.ends_with(":80"))
-            expected.resize(expected.size() - 3);
-        else if (expected.ends_with(":443"))
-            expected.resize(expected.size() - 4);
+        std::string expected = expectedHost;
+        if (expected.find("://") != std::string::npos) {
+            expected = originHost(expected);
+        } else {
+            expected = WebServerDetail::toLower(WebServerDetail::trim(expected));
+            if (origin.starts_with("http://") && expected.ends_with(":80"))
+                expected.resize(expected.size() - 3);
+            else if (origin.starts_with("https://") && expected.ends_with(":443"))
+                expected.resize(expected.size() - 4);
+        }
 
         return originValue == expected;
     }

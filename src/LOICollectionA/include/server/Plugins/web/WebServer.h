@@ -91,6 +91,8 @@ namespace LOICollection::server::Plugins {
 
     class WebServer {
     public:
+        static constexpr std::size_t maxBodyBytes = 64 * 1024;
+
         explicit WebServer(WebRuntime runtime);
 
         ~WebServer();

@@ -99,7 +99,7 @@
 
 | 表 | 说明 |
 | --- | --- |
-| `WebBind` | 一次性绑定码摘要、玩家、过期时间、尝试次数 |
+| `WebBind` | 一次性绑定码摘要、玩家、过期时间 |
 | `WebSession` | 会话令牌摘要、玩家、创建/过期/最后活跃时间 |
 | `WebIdempotency` | 幂等键、动作、状态、缓存响应、TTL |
 | `WebDelivery` | 网页购买待领取物品 |
@@ -110,6 +110,7 @@
 
 - `tests/server/modules/Plugins/WebStoreTest.cpp`：绑定码生命周期、会话淘汰与清理、幂等状态机、待领取队列。
 - `tests/server/modules/Plugins/WebAuthTest.cpp`：校验函数、绑定/会话流程、Host/Origin 判定。
+- `tests/server/modules/Plugins/WebHubTest.cpp`：聊天环形缓冲、游标分页与广播事件。
 - `tests/server/modules/Plugins/WebRateLimiterTest.cpp`：令牌桶阈值、时间窗与 LRU 上限。
 - `tests/server/modules/Plugins/WebDtoTest.cpp`：严格 JSON 字段校验与统一错误包序列化。
 - `tests/server/modules/Plugins/WebDispatchTest.cpp`：游戏线程超时与停止完成结果槽。
