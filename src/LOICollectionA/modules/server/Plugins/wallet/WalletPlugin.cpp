@@ -177,40 +177,236 @@ namespace LOICollection::server::Plugins {
         return this->mImpl->wallet->set(uuid, "balance", balance);
     }
 
-    ll::Expected<bool> WalletPlugin::forTransfer(Player& player, const std::string& target, const std::string& name, long long score, bool confirmed) {
+    observer<Player> WalletPlugin::findOnlinePlayer(const std::string& uuid) {
+        if (!this->isValid() || uuid.empty())
+            return nullptr;
+
+        auto level = ll::service::getLevel();
+        if (!level)
+            return nullptr;
+
+        return level->getPlayer(mce::UUID::fromString(uuid));
+    }
+
+    void WalletPlugin::refreshBalanceSnapshot(const std::string& uuid, observer<Player> player) {
+        if (!this->isValid() || uuid.empty())
+            return;
+
+        long long score = this->mImpl->wallet->get<long long>(uuid, "score", 0).value_or(0);
+        long long total = (player ? static_cast<long long>(ScoreboardUtils::getScore(*player, this->mImpl->options.TargetScoreboard)) : 0) + score;
+        this->updateBalanceSnapshot(uuid, total).or_else(modules::defaultErrorHandler<WalletPlugin>);
+    }
+
+    ll::Expected<long long> WalletPlugin::getBalance(const std::string& uuid) {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::Invalid));
 
-        if (this->mImpl->options.TransferConfirmThreshold > 0 && score > this->mImpl->options.TransferConfirmThreshold && !confirmed)
+        if (auto player = this->findOnlinePlayer(uuid))
+            return static_cast<long long>(ScoreboardUtils::getScore(*player, this->mImpl->options.TargetScoreboard));
+
+        return this->mImpl->wallet->get<long long>(uuid, "balance", 0);
+    }
+
+    ll::Expected<void> WalletPlugin::credit(const std::string& uuid, long long amount) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::Invalid));
+
+        if (amount <= 0)
+            return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::InvalidArgument));
+
+        std::lock_guard<std::recursive_mutex> lock(this->mImpl->mTransferMutex);
+
+        if (auto player = this->findOnlinePlayer(uuid)) {
+            ScoreboardUtils::addScore(*player, this->mImpl->options.TargetScoreboard, detail::toScore(amount));
+            this->refreshBalanceSnapshot(uuid, player);
+            return {};
+        }
+
+        auto walletScore = this->mImpl->wallet->get<long long>(uuid, "score", 0);
+        if (!walletScore.has_value())
+            return ll::Unexpected(walletScore.error());
+
+        auto balance = this->mImpl->wallet->get<long long>(uuid, "balance", 0);
+        if (!balance.has_value())
+            return ll::Unexpected(balance.error());
+
+        auto tx = this->mImpl->wallet->tx();
+        if (!tx.has_value())
+            return ll::Unexpected(tx.error());
+
+        return tx->set(uuid, "score", walletScore.value() + amount)
+            .and_then([&tx, &uuid, amount, balance = balance.value()]() -> ll::Expected<void> {
+                return tx->set(uuid, "balance", balance + amount);
+            })
+            .and_then([&tx]() -> ll::Expected<void> {
+                return tx->commit().transform([](bool) -> void {});
+            });
+    }
+
+    ll::Expected<void> WalletPlugin::debit(const std::string& uuid, long long amount) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::Invalid));
+
+        if (amount <= 0)
+            return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::InvalidArgument));
+
+        std::lock_guard<std::recursive_mutex> lock(this->mImpl->mTransferMutex);
+
+        if (auto player = this->findOnlinePlayer(uuid)) {
+            std::string scoreboard = this->mImpl->options.TargetScoreboard;
+            if (ScoreboardUtils::getScore(*player, scoreboard) < amount)
+                return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::InsufficientBalance));
+
+            ScoreboardUtils::reduceScore(*player, scoreboard, detail::toScore(amount));
+            this->refreshBalanceSnapshot(uuid, player);
+            return {};
+        }
+
+        auto balance = this->mImpl->wallet->get<long long>(uuid, "balance", 0);
+        if (!balance.has_value())
+            return ll::Unexpected(balance.error());
+
+        if (balance.value() < amount)
+            return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::InsufficientBalance));
+
+        auto walletScore = this->mImpl->wallet->get<long long>(uuid, "score", 0);
+        if (!walletScore.has_value())
+            return ll::Unexpected(walletScore.error());
+
+        auto tx = this->mImpl->wallet->tx();
+        if (!tx.has_value())
+            return ll::Unexpected(tx.error());
+
+        return tx->set(uuid, "score", walletScore.value() - amount)
+            .and_then([&tx, &uuid, amount, balance = balance.value()]() -> ll::Expected<void> {
+                return tx->set(uuid, "balance", balance - amount);
+            })
+            .and_then([&tx]() -> ll::Expected<void> {
+                return tx->commit().transform([](bool) -> void {});
+            });
+    }
+
+    ll::Expected<WalletTransferResult> WalletPlugin::transferInternal(const std::string& uuid, const std::string& fromName, const std::string& target, const std::string& targetName, long long amount, bool confirmed) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::Invalid));
+
+        if (amount <= 0)
+            return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::InvalidArgument));
+
+        if (this->mImpl->options.TransferConfirmThreshold > 0 && amount > this->mImpl->options.TransferConfirmThreshold && !confirmed)
             return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::ConfirmRequired));
 
         std::lock_guard<std::recursive_mutex> lock(this->mImpl->mTransferMutex);
 
-        if (auto verification = this->validateTransfer(player.getUuid().asString(), score); !verification.has_value())
+        if (auto verification = this->validateTransfer(uuid, amount); !verification.has_value())
             return ll::Unexpected(verification.error());
 
-        std::string mScoreboard = this->mImpl->options.TargetScoreboard;
-        if (ScoreboardUtils::getScore(player, mScoreboard) < score || score <= 0)
+        if (target.empty())
+            return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::NotFound));
+
+        if (!this->findOnlinePlayer(target)) {
+            auto exists = this->mImpl->wallet->has(target);
+            if (!exists.has_value())
+                return ll::Unexpected(exists.error());
+            if (!exists.value())
+                return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::NotFound));
+        }
+
+        auto balance = this->getBalance(uuid);
+        if (!balance.has_value())
+            return ll::Unexpected(balance.error());
+        if (balance.value() < amount)
+            return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::InsufficientBalance));
+
+        auto debited = this->debit(uuid, amount);
+        if (!debited.has_value())
+            return ll::Unexpected(debited.error());
+
+        long long received = static_cast<long long>(static_cast<double>(amount) * (1.0 - this->mImpl->options.ExchangeRate));
+        if (received < 0)
+            received = 0;
+        long long fee = amount - received;
+
+        auto credited = this->transfer(target, received);
+        if (!credited.has_value()) {
+            this->credit(uuid, amount).or_else(modules::defaultErrorHandler<WalletPlugin>);
+            return ll::Unexpected(credited.error());
+        }
+
+        if (this->getLogger())
+            this->getLogger()->info(fmt::runtime(tr({}, "wallet.log")), fromName, targetName, amount);
+
+        this->updateTransferCooldown(uuid);
+
+        if (fee > 0)
+            this->mImpl->mLedger->accumulateFee(fee).or_else(modules::defaultErrorHandler<WalletPlugin>);
+
+        this->mImpl->mLedger->record(uuid, fromName, target, targetName, received, fee, "transfer");
+
+        auto newBalance = this->getBalance(uuid);
+        if (!newBalance.has_value())
+            return ll::Unexpected(newBalance.error());
+
+        return WalletTransferResult{ amount, fee, received, newBalance.value(), target, targetName };
+    }
+
+    ll::Expected<WalletTransferResult> WalletPlugin::transferFrom(const std::string& uuid, const std::string& fromName, const std::string& target, long long amount, bool confirmed) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::Invalid));
+
+        std::string targetName;
+        if (auto player = this->findOnlinePlayer(target)) {
+            targetName = player->getRealName();
+        } else {
+            auto name = this->mImpl->wallet->get<std::string>(target, "name", std::string("Unknown"));
+            if (name.has_value())
+                targetName = name.value();
+        }
+
+        return this->transferInternal(uuid, fromName, target, targetName, amount, confirmed);
+    }
+
+    ll::Expected<WalletLedgerPage> WalletPlugin::getLedgerPage(const std::string& uuid, const std::string& before, int limit) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::Invalid));
+
+        return this->mImpl->mLedger->getLedgerPage(uuid, before, limit);
+    }
+
+    ll::Expected<WalletBankInfo> WalletPlugin::getBank(const std::string& uuid) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::Invalid));
+
+        auto principal = this->getBankPrincipal(uuid);
+        if (!principal.has_value())
+            return ll::Unexpected(principal.error());
+
+        auto interest = this->getBankInterest(uuid);
+        if (!interest.has_value())
+            return ll::Unexpected(interest.error());
+
+        return WalletBankInfo{ principal.value(), interest.value() };
+    }
+
+    ll::Expected<bool> WalletPlugin::forTransfer(Player& player, const std::string& target, const std::string& name, long long score, bool confirmed) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::Invalid));
+
+        if (score <= 0)
             return false;
 
-        ScoreboardUtils::reduceScore(player, mScoreboard, detail::toScore(score));
+        auto result = this->transferInternal(player.getUuid().asString(), player.getRealName(), target, name, score, confirmed);
+        if (!result.has_value()) {
+            if (result.error().isA<ll::ErrorCodeError>()) {
+                auto ec = result.error().as<ll::ErrorCodeError>().ec;
+                if (ec == makeErrorCode(WalletPluginErrorCode::NotFound) || ec == makeErrorCode(WalletPluginErrorCode::InsufficientBalance))
+                    return false;
+            }
 
-        long long mTargetMoney = static_cast<long long>(score * (1 - this->mImpl->options.ExchangeRate));
+            return ll::Unexpected(result.error());
+        }
 
-        return this->transfer(target, mTargetMoney)
-            .transform([this, target, name, score, mTargetMoney, uuid = player.getUuid().asString(), playerName = player.getRealName()]() -> bool {
-                this->getLogger()->info(fmt::runtime(tr({}, "wallet.log")), playerName, name, score);
-
-                this->updateTransferCooldown(uuid);
-
-                long long fee = score - mTargetMoney;
-                if (fee > 0)
-                    this->mImpl->mLedger->accumulateFee(fee).or_else(modules::defaultErrorHandler<WalletPlugin>);
-
-                this->mImpl->mLedger->record(uuid, playerName, target, name, mTargetMoney, fee, "transfer");
-
-                return true;
-            });
+        return true;
     }
 
     ll::Expected<void> WalletPlugin::validateTransfer(const std::string& uuid, long long spend) {
@@ -253,9 +449,9 @@ namespace LOICollection::server::Plugins {
 
         std::lock_guard<std::recursive_mutex> lock(this->mImpl->mTransferMutex);
 
-        if (Player* mObject = ll::service::getLevel()->getPlayer(mce::UUID::fromString(target)); mObject) {
-            ScoreboardUtils::addScore(*mObject, this->mImpl->options.TargetScoreboard, detail::toScore(score));
-
+        if (auto player = this->findOnlinePlayer(target)) {
+            ScoreboardUtils::addScore(*player, this->mImpl->options.TargetScoreboard, detail::toScore(score));
+            this->refreshBalanceSnapshot(target, player);
             return {};
         }
 
@@ -264,13 +460,24 @@ namespace LOICollection::server::Plugins {
                 if (!exists)
                     return ll::makeErrorCodeError(makeErrorCode(WalletPluginErrorCode::NotFound));
 
-                return this->mImpl->wallet->get<long long>(target, "score", 0)
-                    .and_then([this, target, score](long long walletScore) -> ll::Expected<void> {
-                        return this->mImpl->wallet->set(target, "score", walletScore + score)
-                            .transform([this, target, walletScore, score]() -> void {
-                                this->updateBalanceSnapshot(target, walletScore + score)
-                                    .or_else(modules::defaultErrorHandler<WalletPlugin>);
-                            });
+                auto walletScore = this->mImpl->wallet->get<long long>(target, "score", 0);
+                if (!walletScore.has_value())
+                    return ll::Unexpected(walletScore.error());
+
+                auto balance = this->mImpl->wallet->get<long long>(target, "balance", 0);
+                if (!balance.has_value())
+                    return ll::Unexpected(balance.error());
+
+                auto tx = this->mImpl->wallet->tx();
+                if (!tx.has_value())
+                    return ll::Unexpected(tx.error());
+
+                return tx->set(target, "score", walletScore.value() + score)
+                    .and_then([&tx, &target, score, balance = balance.value()]() -> ll::Expected<void> {
+                        return tx->set(target, "balance", balance + score);
+                    })
+                    .and_then([&tx]() -> ll::Expected<void> {
+                        return tx->commit().transform([](bool) -> void {});
                     });
             });
     }
@@ -654,10 +861,8 @@ namespace LOICollection::server::Plugins {
 
             this->mImpl->wallet->get<long long>(uuid, "score", 0)
                 .and_then([this, uuid, &event](long long score) -> ll::Expected<void> {
-                    if (score <= 0) {
-                        this->updateBalanceSnapshot(uuid, ScoreboardUtils::getScore(event.self(), this->mImpl->options.TargetScoreboard))
-                            .or_else(modules::defaultErrorHandler<WalletPlugin>);
-
+                    if (score == 0) {
+                        this->refreshBalanceSnapshot(uuid, &event.self());
                         return {};
                     }
 
@@ -682,10 +887,13 @@ namespace LOICollection::server::Plugins {
                             return batch.value().commit().transform([](bool) -> void {});
                         })
                         .transform([this, uuid, score, &event]() -> void {
-                            ScoreboardUtils::addScore(event.self(), this->mImpl->options.TargetScoreboard, detail::toScore(score));
+                            std::string scoreboard = this->mImpl->options.TargetScoreboard;
+                            if (score > 0)
+                                ScoreboardUtils::addScore(event.self(), scoreboard, detail::toScore(score));
+                            else
+                                ScoreboardUtils::reduceScore(event.self(), scoreboard, detail::toScore(-score));
 
-                            this->updateBalanceSnapshot(uuid, ScoreboardUtils::getScore(event.self(), this->mImpl->options.TargetScoreboard))
-                                .or_else(modules::defaultErrorHandler<WalletPlugin>);
+                            this->refreshBalanceSnapshot(uuid, &event.self());
                         });
                 })
                 .or_else(modules::defaultErrorHandler<WalletPlugin>);
@@ -721,8 +929,7 @@ namespace LOICollection::server::Plugins {
             if (event.self().isSimulatedPlayer())
                 return;
 
-            this->updateBalanceSnapshot(event.self().getUuid().asString(), ScoreboardUtils::getScore(event.self(), this->mImpl->options.TargetScoreboard))
-                .or_else(modules::defaultErrorHandler<WalletPlugin>);
+            this->refreshBalanceSnapshot(event.self().getUuid().asString(), &event.self());
         });
         this->mImpl->WalletTransferEventListener = eventBus.emplaceListener<LOICollection::server::Events::WalletTransferEvent>([this](LOICollection::server::Events::WalletTransferEvent& event) mutable -> void {
             this->mImpl->logger->info(fmt::runtime(tr({}, "wallet.event.transfer")),

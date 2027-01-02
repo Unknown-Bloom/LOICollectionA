@@ -9,9 +9,11 @@
 #include <ll/api/Expected.h>
 
 #include "LOICollectionA/base/Macro.h"
+#include "LOICollectionA/base/Ownership.h"
 
 #include "LOICollectionA/include/ModuleBase.h"
 #include "LOICollectionA/include/ModManager.h"
+#include "LOICollectionA/include/server/Plugins/types/wallet/WalletCommonType.h"
 
 class Player;
 
@@ -100,6 +102,18 @@ namespace LOICollection::server::Plugins {
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> updateBalanceSnapshot(const std::string& uuid, long long balance);
 
+        LOICOLLECTION_A_NDAPI ll::Expected<long long> getBalance(const std::string& uuid);
+
+        LOICOLLECTION_A_NDAPI ll::Expected<void> credit(const std::string& uuid, long long amount);
+
+        LOICOLLECTION_A_NDAPI ll::Expected<void> debit(const std::string& uuid, long long amount);
+
+        LOICOLLECTION_A_NDAPI ll::Expected<WalletTransferResult> transferFrom(const std::string& uuid, const std::string& fromName, const std::string& target, long long amount, bool confirmed = false);
+
+        LOICOLLECTION_A_NDAPI ll::Expected<WalletLedgerPage> getLedgerPage(const std::string& uuid, const std::string& before, int limit);
+
+        LOICOLLECTION_A_NDAPI ll::Expected<WalletBankInfo> getBank(const std::string& uuid);
+
     public:
         LOICOLLECTION_A_NDAPI ll::Expected<bool> forTransfer(Player& player, const std::string& target, const std::string& name, long long score, bool confirmed = false);
 
@@ -182,6 +196,9 @@ namespace LOICollection::server::Plugins {
 
         ll::Expected<void> validateTransfer(const std::string& uuid, long long spend);
         void updateTransferCooldown(const std::string& uuid);
+        ll::Expected<WalletTransferResult> transferInternal(const std::string& uuid, const std::string& fromName, const std::string& target, const std::string& targetName, long long amount, bool confirmed);
+        void refreshBalanceSnapshot(const std::string& uuid, observer<Player> player);
+        observer<Player> findOnlinePlayer(const std::string& uuid);
 
         std::unique_ptr<Impl> mImpl;
     };

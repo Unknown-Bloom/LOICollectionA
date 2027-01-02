@@ -8,6 +8,8 @@
 
 #include "LOICollectionA/base/Macro.h"
 
+#include "LOICollectionA/include/server/Plugins/types/wallet/WalletCommonType.h"
+
 class Player;
 class BlockRepository;
 class TimerManager;
@@ -45,6 +47,8 @@ namespace LOICollection::server::Plugins {
         LOICOLLECTION_A_API   void record(const std::string& fromUuid, const std::string& fromName, const std::string& toUuid, const std::string& toName, long long amount, long long fee, const std::string& type);
 
         LOICOLLECTION_A_NDAPI ll::Expected<std::vector<std::string>> getPlayerLedger(const std::string& uuid, int limit);
+
+        LOICOLLECTION_A_NDAPI ll::Expected<WalletLedgerPage> getLedgerPage(const std::string& uuid, const std::string& before, int limit);
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> sendHistory(Player& receiver, const std::string& uuid, const std::string& name, int limit);
 

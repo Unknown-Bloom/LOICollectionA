@@ -235,6 +235,77 @@ namespace LOICollection::server::Plugins {
         return result;
     }
 
+    ll::Expected<WalletLedgerPage> WalletLedger::getLedgerPage(const std::string& uuid, const std::string& before, int limit) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(WalletPlugin::makeErrorCode(WalletPluginErrorCode::Invalid));
+
+        auto rows = this->mImpl->ledger->getRows(FindMode::Or, {
+            { WalletLedgerCol::from_uuid, uuid },
+            { WalletLedgerCol::to_uuid, uuid }
+        });
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
+
+        std::vector<WalletLedgerEntry> entries;
+        entries.reserve(rows->size());
+        for (const auto& [id, fields] : rows.value()) {
+            WalletLedgerEntry entry;
+            entry.id = id;
+            entry.fromUuid = fieldOf(fields, "from_uuid");
+            entry.fromName = fieldOf(fields, "from_name");
+            entry.toUuid = fieldOf(fields, "to_uuid");
+            entry.toName = fieldOf(fields, "to_name");
+            entry.type = fieldOf(fields, "type");
+            entry.time = fieldOf(fields, "time");
+            entry.amount = SystemUtils::toLongLong(fieldOf(fields, "amount"), 0);
+            entry.fee = SystemUtils::toLongLong(fieldOf(fields, "fee"), 0);
+            entry.timeNs = SystemUtils::toLongLong(fieldOf(fields, "time_ns"), 0);
+            entry.outgoing = entry.fromUuid == uuid;
+            entries.push_back(std::move(entry));
+        }
+
+        std::sort(entries.begin(), entries.end(), [](const WalletLedgerEntry& left, const WalletLedgerEntry& right) {
+            if (left.timeNs != right.timeNs)
+                return left.timeNs > right.timeNs;
+            return left.id > right.id;
+        });
+
+        bool hasCursor = false;
+        long long cursorTime = 0;
+        std::string cursorId;
+        if (!before.empty()) {
+            size_t separator = before.find(':');
+            if (separator != std::string::npos) {
+                cursorTime = SystemUtils::toLongLong(before.substr(0, separator), -1);
+                if (cursorTime >= 0) {
+                    cursorId = before.substr(separator + 1);
+                    hasCursor = true;
+                }
+            }
+        }
+
+        std::vector<WalletLedgerEntry> filtered;
+        filtered.reserve(entries.size());
+        for (auto& entry : entries) {
+            if (hasCursor && !(entry.timeNs < cursorTime || (entry.timeNs == cursorTime && entry.id < cursorId)))
+                continue;
+            filtered.push_back(std::move(entry));
+        }
+
+        int maxItems = std::clamp(limit <= 0 ? 20 : limit, 1, 50);
+        size_t take = std::min(filtered.size(), static_cast<size_t>(maxItems));
+
+        WalletLedgerPage page;
+        page.entries.assign(filtered.begin(), filtered.begin() + static_cast<std::ptrdiff_t>(take));
+        page.hasMore = filtered.size() > take;
+        if (page.hasMore && !page.entries.empty()) {
+            const auto& last = page.entries.back();
+            page.nextCursor = std::to_string(last.timeNs) + ":" + last.id;
+        }
+
+        return page;
+    }
+
     ll::Expected<void> WalletLedger::sendHistory(Player& receiver, const std::string& uuid, const std::string& name, int limit) {
         return this->getPlayerLedger(uuid, limit)
             .and_then([&receiver, name](const std::vector<std::string>& lines) -> ll::Expected<void> {
