@@ -51,7 +51,9 @@ namespace LOICollection::data::sync {
         SnapshotPageRequest = 40,
         SnapshotPage = 41,
         SnapshotManifestRequest = 42,
-        IdentityAnnounce = 43
+        IdentityAnnounce = 43,
+        PreVoteRequest = 44,
+        PreVoteResponse = 45
     };
 
     struct HandshakePeer {

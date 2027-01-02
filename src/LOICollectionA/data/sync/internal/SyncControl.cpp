@@ -1,7 +1,11 @@
 #include <algorithm>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -78,20 +82,24 @@ namespace LOICollection::data::sync::service_detail {
 
     void SyncControl::reset() {
         std::lock_guard lock(this->mControlMutex);
-        this->mTerm = 0;
-        this->mVotedFor = 0;
+        this->mRole = Role::Follower;
+        this->mElectionStateCorrupt = false;
+        this->loadElectionStateLocked();
         this->mLeaderId = 0;
+        this->mLastKnownLeader = 0;
         this->mEpoch = 0;
-        this->mIsLeader = false;
         this->mTempParent = 0;
         this->mTempChildren.clear();
         this->mLastLeaderContact = 0;
         this->mLastHeartbeat = 0;
+        this->mLastQuorumAt = 0;
         this->mHeartbeatSeq = 0;
         this->mTrimAdvice.clear();
         this->mNextTrimAdvice.clear();
         this->mHeartbeatAggs.clear();
         this->mHeartbeatAcks.clear();
+        this->mPreVotes.clear();
+        this->mPreVoteTerm = 0;
         this->mVotes.clear();
         this->mVoteProofs.clear();
         this->mLeaderProofs.clear();
@@ -130,15 +138,168 @@ namespace LOICollection::data::sync::service_detail {
         return now + minMs + offset;
     }
 
-    std::uint64_t SyncControl::localMaxSeq() {
-        std::uint64_t maxSeq = 0;
+    bool SyncControl::persistElectionStateLocked(std::uint64_t term, NodeId votedFor) {
+        if (this->mElectionStateCorrupt)
+            return false;
+        auto path = this->mCore.runtime.dataDir() / "election_state";
+        auto content = "LOI-SYNC-ELECTION-V1 " + std::to_string(term) + " "
+            + std::to_string(votedFor) + "\n";
+        auto written = SyncCrypto::writeFileAtomic(path, content);
+        if (!written.has_value()) {
+            this->mCore.runtime.logError(
+                "DatabaseSync failed to persist election state: " + written.error().message()
+            );
+            return false;
+        }
+        return true;
+    }
+
+    void SyncControl::loadElectionStateLocked() {
+        this->mTerm = 0;
+        this->mVotedFor = 0;
+        this->mElectionStateCorrupt = false;
+        auto path = this->mCore.runtime.dataDir() / "election_state";
+        std::ifstream input(path, std::ios::binary);
+        if (!input)
+            return;
+        std::string content(
+            (std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()
+        );
+        std::vector<std::string_view> tokens;
+        auto valid = content.size() <= 256;
+        if (valid) {
+            std::size_t index = 0;
+            while (index < content.size()) {
+                while (index < content.size()
+                    && (content[index] == ' ' || content[index] == '\n'
+                        || content[index] == '\r' || content[index] == '\t'))
+                    ++index;
+                if (index >= content.size())
+                    break;
+                auto start = index;
+                while (index < content.size()
+                    && content[index] != ' ' && content[index] != '\n'
+                    && content[index] != '\r' && content[index] != '\t')
+                    ++index;
+                tokens.emplace_back(content.data() + start, index - start);
+            }
+            valid = tokens.size() == 3 && tokens[0] == "LOI-SYNC-ELECTION-V1";
+        }
+        std::uint64_t term = 0;
+        std::uint64_t votedFor = 0;
+        auto parseU64 = [](std::string_view text, std::uint64_t& out) -> bool {
+            if (text.empty())
+                return false;
+            auto result = std::from_chars(text.data(), text.data() + text.size(), out);
+            return result.ec == std::errc() && result.ptr == text.data() + text.size();
+        };
+        if (valid)
+            valid = parseU64(tokens[1], term) && parseU64(tokens[2], votedFor)
+                && (votedFor == 0 || this->mCore.isAllowedNode(votedFor));
+        if (!valid) {
+            this->mElectionStateCorrupt = true;
+            this->mCore.runtime.logError(
+                "DatabaseSync election state file is corrupt; refusing to start elections or grant votes: "
+                + path.string()
+            );
+            return;
+        }
+        this->mTerm = term;
+        this->mVotedFor = votedFor;
+    }
+
+    SyncControl::LogKey SyncControl::localLogKeyLocked() {
+        LogKey key;
         for (auto* dataset : this->mCore.runtime.datasets()) {
             if (!dataset)
                 continue;
-            std::lock_guard lock(dataset->mutex);
-            maxSeq = std::max(maxSeq, dataset->lastSeq);
+            {
+                std::lock_guard lock(dataset->mutex);
+                key.seq = std::max(key.seq, dataset->lastSeq);
+            }
+            auto last = dataset->hlc.last();
+            if (key.hlc < last)
+                key.hlc = last;
         }
-        return maxSeq;
+        for (auto const& [origin, seq] : this->localAppliedMinLocked()) {
+            (void)origin;
+            key.seq = std::max(key.seq, seq);
+        }
+        return key;
+    }
+
+    bool SyncControl::ensureLeaderLeaseLocked() {
+        if (this->mRole != Role::Leader)
+            return false;
+        auto now = this->mCore.nowMs();
+        auto leaseMs = static_cast<std::int64_t>(this->mCore.config.election.leaseTtlMs);
+        if (now - this->mLastQuorumAt <= leaseMs)
+            return true;
+        this->stepDownForQuorumLossLocked();
+        return false;
+    }
+
+    void SyncControl::stepDownForQuorumLossLocked() {
+        auto term = this->mTerm;
+        (void)this->stepDownLocked(term);
+        this->mCore.runtime.logWarn(
+            "DatabaseSync node " + std::to_string(this->mCore.config.nodeId)
+            + " stepped down at term " + std::to_string(term) + " (quorum lost)"
+        );
+    }
+
+    bool SyncControl::startElectionLocked() {
+        auto self = this->mCore.config.nodeId;
+        auto newTerm = this->mPreVoteTerm > this->mTerm ? this->mPreVoteTerm : this->mTerm + 1;
+        if (this->mElectionStateCorrupt || !this->persistElectionStateLocked(newTerm, self)) {
+            this->mRole = Role::Follower;
+            this->mPreVotes.clear();
+            this->mPreVoteTerm = 0;
+            this->mElectionDeadline = this->nextElectionDeadline();
+            return false;
+        }
+        this->mTerm = newTerm;
+        this->mVotedFor = self;
+        this->mRole = Role::Candidate;
+        this->mLeaderId = 0;
+        this->mPreVotes.clear();
+        this->mPreVoteTerm = 0;
+        this->mVotes.clear();
+        this->mVotes.insert(self);
+        this->mVoteProofs.clear();
+        this->mVoteProofs[self] = signVote(this->mTerm, self, this->mCore.identity);
+        this->mLeaderProofs.clear();
+        this->mElectionDeadline = this->nextElectionDeadline();
+        return true;
+    }
+
+    SyncMessage SyncControl::preVoteRequestMessageLocked() {
+        SyncMessage message;
+        auto self = this->mCore.config.nodeId;
+        auto key = this->localLogKeyLocked();
+        message.term = this->mPreVoteTerm;
+        message.nodeId = self;
+        message.hlc = key.hlc;
+        message.valueA = key.seq;
+        message.applied = mapToPairs(this->localAppliedMinLocked());
+        return message;
+    }
+
+    SyncMessage SyncControl::voteRequestMessageLocked() {
+        SyncMessage message;
+        auto self = this->mCore.config.nodeId;
+        auto key = this->localLogKeyLocked();
+        message.term = this->mTerm;
+        message.nodeId = self;
+        message.hlc = key.hlc;
+        message.valueA = key.seq;
+        message.applied = mapToPairs(this->localAppliedMinLocked());
+        auto proof = this->mVoteProofs.find(self);
+        auto signature = proof != this->mVoteProofs.end()
+            ? proof->second
+            : signVote(this->mTerm, self, this->mCore.identity);
+        message.proofs.push_back(VoteProof{ self, signature });
+        return message;
     }
 
     std::unordered_set<NodeId> SyncControl::liveNodes() {
@@ -177,19 +338,24 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncControl::becomeLeaderLocked() {
-        this->mIsLeader = true;
+        this->mRole = Role::Leader;
         this->mLeaderId = this->mCore.config.nodeId;
+        this->mLastKnownLeader = this->mCore.config.nodeId;
         this->mEpoch = std::max<std::uint64_t>(this->mEpoch + 1, this->mTerm);
         this->mVotedFor = this->mCore.config.nodeId;
-        this->mVoteProofs[this->mCore.config.nodeId] = signVote(
-            this->mTerm, this->mCore.config.nodeId, this->mCore.identity
-        );
+        if (!this->mVoteProofs.contains(this->mCore.config.nodeId))
+            this->mVoteProofs[this->mCore.config.nodeId] = signVote(
+                this->mTerm, this->mCore.config.nodeId, this->mCore.identity
+            );
         this->mLeaderProofs.clear();
         for (auto const& [voter, signature] : this->mVoteProofs)
             if (this->mVotes.contains(voter))
                 this->mLeaderProofs.push_back(VoteProof{ voter, signature });
+        this->mPreVotes.clear();
+        this->mPreVoteTerm = 0;
         this->mLastHeartbeat = this->mCore.nowMs();
         this->mLastLeaderContact = this->mLastHeartbeat;
+        this->mLastQuorumAt = this->mLastHeartbeat;
         this->mLeaderSince = this->mLastHeartbeat;
         this->mLastOnlineAt.clear();
         this->mCore.runtime.logInfo(
@@ -198,17 +364,23 @@ namespace LOICollection::data::sync::service_detail {
         );
     }
 
-    void SyncControl::stepDownLocked(std::uint64_t newTerm) {
+    bool SyncControl::stepDownLocked(std::uint64_t newTerm) {
         if (newTerm > this->mTerm) {
+            if (!this->persistElectionStateLocked(newTerm, 0))
+                return false;
             this->mTerm = newTerm;
             this->mVotedFor = 0;
         }
-        this->mIsLeader = false;
+        this->mRole = Role::Follower;
         this->mLeaderId = 0;
         this->mVotes.clear();
         this->mVoteProofs.clear();
         this->mLeaderProofs.clear();
+        this->mPreVotes.clear();
+        this->mPreVoteTerm = 0;
+        this->mLastQuorumAt = 0;
         this->mElectionDeadline = this->nextElectionDeadline();
+        return true;
     }
 
     SyncMessage SyncControl::heartbeatMessageLocked() const {
@@ -232,6 +404,9 @@ namespace LOICollection::data::sync::service_detail {
             if (parent.has_value() && this->mLink->connectionFor(*parent))
                 this->mTempParent = 0;
         }
+
+        if (this->mRole == Role::Leader)
+            (void)this->ensureLeaderLeaseLocked();
 
         for (auto it = this->mHeartbeatAggs.begin(); it != this->mHeartbeatAggs.end();) {
             auto& agg = it->second;
@@ -308,7 +483,7 @@ namespace LOICollection::data::sync::service_detail {
                 ++it;
         }
 
-        if (this->mIsLeader) {
+        if (this->mRole == Role::Leader) {
             if (now - this->mLastHeartbeat >= this->mCore.config.election.heartbeatMs) {
                 auto previous = this->mHeartbeatAcks.find(this->mHeartbeatSeq);
                 auto merged = this->localAppliedMinLocked();
@@ -344,28 +519,46 @@ namespace LOICollection::data::sync::service_detail {
                 this->mHeartbeatSeq += 1;
                 this->mLastHeartbeat = now;
                 this->mLastLeaderContact = now;
+                if (this->mCore.config.quorum(1))
+                    this->mLastQuorumAt = now;
                 tasks.push_back(Task{ {}, 0, MessageType::Heartbeat, this->heartbeatMessageLocked() });
             }
         } else if (now >= this->mElectionDeadline) {
-            this->mTerm += 1;
-            this->mVotedFor = this->mCore.config.nodeId;
-            this->mLeaderId = 0;
-            this->mIsLeader = false;
-            this->mVotes.clear();
-            this->mVotes.insert(this->mCore.config.nodeId);
-            this->mVoteProofs.clear();
-            this->mLeaderProofs.clear();
-            this->mElectionDeadline = this->nextElectionDeadline();
-            if (this->mCore.config.quorum(this->mVotes.size())) {
-                this->becomeLeaderLocked();
-                tasks.push_back(Task{ {}, 0, MessageType::Heartbeat, this->heartbeatMessageLocked() });
+            if (this->mElectionStateCorrupt) {
+                this->mElectionDeadline = this->nextElectionDeadline();
+                this->mCore.warnThrottled(
+                    "election-state-corrupt",
+                    "DatabaseSync election state is corrupt; refusing to start an election"
+                );
             } else {
-                SyncMessage request;
-                request.term = this->mTerm;
-                request.nodeId = this->mCore.config.nodeId;
-                request.leaderId = 0;
-                request.valueA = this->localMaxSeq();
-                tasks.push_back(Task{ {}, 0, MessageType::VoteRequest, request });
+                auto self = this->mCore.config.nodeId;
+                this->mRole = Role::PreCandidate;
+                this->mLeaderId = 0;
+                this->mPreVotes.clear();
+                this->mPreVotes.insert(self);
+                this->mPreVoteTerm = this->mTerm + 1;
+                this->mVotes.clear();
+                this->mVoteProofs.clear();
+                this->mLeaderProofs.clear();
+                this->mElectionDeadline = this->nextElectionDeadline();
+                if (this->mCore.config.quorum(this->mPreVotes.size())) {
+                    if (this->startElectionLocked()) {
+                        if (this->mCore.config.quorum(this->mVotes.size())) {
+                            this->becomeLeaderLocked();
+                            tasks.push_back(Task{
+                                {}, 0, MessageType::Heartbeat, this->heartbeatMessageLocked()
+                            });
+                        } else {
+                            tasks.push_back(Task{
+                                {}, 0, MessageType::VoteRequest, this->voteRequestMessageLocked()
+                            });
+                        }
+                    }
+                } else {
+                    tasks.push_back(Task{
+                        {}, 0, MessageType::PreVoteRequest, this->preVoteRequestMessageLocked()
+                    });
+                }
             }
         }
         return tasks;
@@ -373,23 +566,30 @@ namespace LOICollection::data::sync::service_detail {
 
     std::int64_t SyncControl::nextDeadline(std::int64_t) {
         std::lock_guard lock(this->mControlMutex);
-        if (this->mIsLeader)
-            return this->mLastHeartbeat + this->mCore.config.election.heartbeatMs;
+        if (this->mRole == Role::Leader) {
+            auto next = this->mLastHeartbeat + this->mCore.config.election.heartbeatMs;
+            auto leaseEnd = this->mLastQuorumAt
+                + static_cast<std::int64_t>(this->mCore.config.election.leaseTtlMs) + 1;
+            return std::min(next, leaseEnd);
+        }
         return this->mElectionDeadline;
     }
 
     bool SyncControl::leaderKnown() {
         std::lock_guard lock(this->mControlMutex);
-        return this->mIsLeader || this->mLeaderId != 0;
+        if (this->mRole == Role::Leader)
+            return this->ensureLeaderLeaseLocked();
+        return this->mLeaderId != 0;
     }
 
     bool SyncControl::isLeader() {
         std::lock_guard lock(this->mControlMutex);
-        return this->mIsLeader;
+        return this->ensureLeaderLeaseLocked();
     }
 
     NodeId SyncControl::leaderId() {
         std::lock_guard lock(this->mControlMutex);
+        (void)this->ensureLeaderLeaseLocked();
         return this->mLeaderId;
     }
 
@@ -439,8 +639,16 @@ namespace LOICollection::data::sync::service_detail {
             (void)node;
             tasks.push_back(Task{ {}, 0, MessageType::IdentityAnnounce, announce });
         }
-        if (this->mIsLeader)
-            tasks.push_back(Task{ {}, 0, MessageType::Heartbeat, this->heartbeatMessageLocked() });
+        if (this->mRole == Role::Leader) {
+            if (this->ensureLeaderLeaseLocked())
+                tasks.push_back(Task{ {}, 0, MessageType::Heartbeat, this->heartbeatMessageLocked() });
+        } else if (this->mRole == Role::PreCandidate && this->mPreVoteTerm != 0) {
+            tasks.push_back(Task{
+                {}, 0, MessageType::PreVoteRequest, this->preVoteRequestMessageLocked()
+            });
+        } else if (this->mRole == Role::Candidate) {
+            tasks.push_back(Task{ {}, 0, MessageType::VoteRequest, this->voteRequestMessageLocked() });
+        }
         return tasks;
     }
 
@@ -552,42 +760,135 @@ namespace LOICollection::data::sync::service_detail {
     }
 
     void SyncControl::handleReady(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
-        if (message.sourceNode == 0 || message.sourceNode != message.nodeId || !this->mCore.isAllowedNode(message.nodeId)) {
+        if (message.sourceNode == 0 || message.sourceNode != message.nodeId
+            || !this->mCore.isAllowedNode(message.nodeId)) {
             this->mCore.warnThrottled(
                 "ready-ident:" + std::to_string(conn->nodeId),
                 "DatabaseSync rejected ready without matching identity from node "
                 + std::to_string(conn->nodeId)
             );
+        }
+    }
+
+    void SyncControl::handlePreVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        if (message.sourceNode == 0 || message.sourceNode != message.nodeId
+            || message.nodeId == this->mCore.config.nodeId
+            || !this->mCore.isAllowedNode(message.nodeId)) {
+            this->mCore.warnThrottled(
+                "prevote-ident:" + std::to_string(conn->nodeId),
+                "DatabaseSync rejected pre-vote request with mismatched candidate from node "
+                + std::to_string(conn->nodeId)
+            );
             return;
         }
-        NodeId previousLeader = 0;
-        std::uint64_t seenTerm = 0;
+        SyncMessage response;
+        response.nodeId = this->mCore.config.nodeId;
+        bool corrupt = false;
         {
             std::lock_guard lock(this->mControlMutex);
-            if (message.term > this->mTerm) {
-                this->mTerm = message.term;
-                this->mVotedFor = 0;
-                this->mIsLeader = false;
-                this->mVotes.clear();
-                this->mVoteProofs.clear();
-                this->mLeaderProofs.clear();
-                this->mElectionDeadline = this->nextElectionDeadline();
-            }
-            if (!this->mIsLeader && message.leaderId != 0 && message.leaderId != this->mCore.config.nodeId
-                && message.term >= this->mTerm && message.leaderId != this->mLeaderId) {
-                previousLeader = this->mLeaderId;
-                this->mLeaderId = message.leaderId;
-                this->mEpoch = message.epoch;
-                this->mLastLeaderContact = this->mCore.nowMs();
-                seenTerm = this->mTerm;
+            corrupt = this->mElectionStateCorrupt;
+            if (!corrupt) {
+                auto now = this->mCore.nowMs();
+                response.term = this->mTerm;
+                response.valueB = message.term;
+                auto window = static_cast<std::int64_t>(
+                    this->mCore.config.election.electionTimeoutMinMs
+                );
+                bool activeLeader = this->mRole == Role::Leader
+                    || (this->mLastLeaderContact != 0
+                        && now - this->mLastLeaderContact < window);
+                if (!activeLeader && message.term > this->mTerm) {
+                    auto candidateKey = LogKey{ message.hlc, message.valueA };
+                    auto localKey = this->localLogKeyLocked();
+                    if (!(candidateKey < localKey)) {
+                        response.flag = true;
+                        response.proofs.push_back(VoteProof{
+                            this->mCore.config.nodeId,
+                            signVote(message.term, message.nodeId, this->mCore.identity)
+                        });
+                    }
+                }
             }
         }
-        if (previousLeader != message.leaderId && message.leaderId != 0)
-            this->logLeaderChange(previousLeader, message.leaderId, seenTerm, false);
+        if (corrupt) {
+            this->mCore.warnThrottled(
+                "election-state-corrupt",
+                "DatabaseSync election state is corrupt; refusing to grant pre-votes or votes"
+            );
+            return;
+        }
+        if (this->mLink)
+            this->mLink->sendRouted(message.nodeId, MessageType::PreVoteResponse, response);
+    }
+
+    void SyncControl::handlePreVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
+        if (message.sourceNode == 0 || message.sourceNode != message.nodeId
+            || message.nodeId == this->mCore.config.nodeId
+            || !this->mCore.isAllowedNode(message.nodeId)) {
+            this->mCore.warnThrottled(
+                "prevote-resp-ident:" + std::to_string(conn->nodeId),
+                "DatabaseSync rejected pre-vote response with mismatched identity from node "
+                + std::to_string(conn->nodeId)
+            );
+            return;
+        }
+        std::vector<Task> tasks;
+        {
+            std::lock_guard lock(this->mControlMutex);
+            if (this->mRole != Role::PreCandidate)
+                return;
+            if (this->mPreVoteTerm == 0 || message.valueB != this->mPreVoteTerm)
+                return;
+            if (message.term > this->mTerm) {
+                (void)this->stepDownLocked(message.term);
+                return;
+            }
+            if (!message.flag)
+                return;
+            auto publicKey = this->mCore.publicKeyFor(message.sourceNode);
+            bool hasProof = false;
+            if (publicKey.has_value()) {
+                for (auto const& proof : message.proofs) {
+                    if (proof.voter != message.sourceNode)
+                        continue;
+                    if (!verifyVote(
+                            message.valueB, this->mCore.config.nodeId, proof.signature, *publicKey
+                        ))
+                        continue;
+                    hasProof = true;
+                    break;
+                }
+            }
+            if (!hasProof) {
+                this->mCore.warnThrottled(
+                    "prevote-resp-proof:" + std::to_string(message.sourceNode),
+                    "DatabaseSync rejected pre-vote response without valid signed proof from node "
+                    + std::to_string(message.sourceNode)
+                );
+                return;
+            }
+            this->mPreVotes.insert(message.sourceNode);
+            if (!this->mCore.config.quorum(this->mPreVotes.size()))
+                return;
+            if (!this->startElectionLocked())
+                return;
+            if (this->mCore.config.quorum(this->mVotes.size())) {
+                this->becomeLeaderLocked();
+                tasks.push_back(Task{ {}, 0, MessageType::Heartbeat, this->heartbeatMessageLocked() });
+            } else {
+                tasks.push_back(Task{
+                    {}, 0, MessageType::VoteRequest, this->voteRequestMessageLocked()
+                });
+            }
+        }
+        for (auto const& task : tasks)
+            if (this->mLink)
+                this->mLink->broadcast(task.type, task.message);
     }
 
     void SyncControl::handleVoteRequest(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.sourceNode == 0 || message.sourceNode != message.nodeId
+            || message.nodeId == this->mCore.config.nodeId
             || !this->mCore.isAllowedNode(message.nodeId)) {
             this->mCore.warnThrottled(
                 "vote-ident:" + std::to_string(conn->nodeId),
@@ -596,51 +897,74 @@ namespace LOICollection::data::sync::service_detail {
             );
             return;
         }
+        auto candidatePublicKey = this->mCore.publicKeyFor(message.nodeId);
+        bool selfProofValid = false;
+        if (candidatePublicKey.has_value()) {
+            for (auto const& proof : message.proofs) {
+                if (proof.voter != message.nodeId)
+                    continue;
+                if (verifyVote(message.term, message.nodeId, proof.signature, *candidatePublicKey)) {
+                    selfProofValid = true;
+                    break;
+                }
+            }
+        }
+        if (!selfProofValid) {
+            this->mCore.warnThrottled(
+                "vote-proof:" + std::to_string(conn->nodeId),
+                "DatabaseSync rejected vote request without valid candidate self-vote proof from node "
+                + std::to_string(conn->nodeId)
+            );
+            return;
+        }
         SyncMessage response;
         response.nodeId = this->mCore.config.nodeId;
         bool granted = false;
+        bool corrupt = false;
         {
             std::lock_guard lock(this->mControlMutex);
-            std::uint64_t ourSeq = this->localMaxSeq();
-            auto now = this->mCore.nowMs();
-            auto protectedWindow = static_cast<std::int64_t>(this->mCore.config.election.electionTimeoutMinMs);
-            if (this->mIsLeader || (this->mLastLeaderContact != 0
-                    && now - this->mLastLeaderContact < protectedWindow)) {
-                this->mCore.warnThrottled(
-                    "vote-active-leader:" + std::to_string(conn->nodeId),
-                    "DatabaseSync rejected vote request while leader is active from node "
-                    + std::to_string(conn->nodeId)
-                );
-                return;
-            }
-            if (message.term > this->mTerm && message.term - this->mTerm > kMaxTermJump) {
-                this->mCore.warnThrottled(
-                    "vote-term:" + std::to_string(conn->nodeId),
-                    "DatabaseSync rejected vote request with excessive term jump from node "
-                    + std::to_string(conn->nodeId)
-                );
-                return;
-            }
-            if (message.term > this->mTerm) {
-                this->stepDownLocked(message.term);
-                this->mElectionDeadline = this->nextElectionDeadline();
-            }
-            response.term = this->mTerm;
-            if (message.term == this->mTerm) {
-                bool upToDate = message.valueA >= ourSeq;
-                if ((this->mVotedFor == 0 || this->mVotedFor == message.nodeId) && upToDate) {
-                    this->mVotedFor = message.nodeId;
-                    this->mElectionDeadline = this->nextElectionDeadline();
-                    response.flag = true;
-                    granted = true;
+            corrupt = this->mElectionStateCorrupt;
+            if (!corrupt) {
+                auto localKey = this->localLogKeyLocked();
+                auto candidateKey = LogKey{ message.hlc, message.valueA };
+                bool upToDate = !(candidateKey < localKey);
+                if (message.term > this->mTerm) {
+                    if (!this->stepDownLocked(message.term))
+                        return;
                 }
+                response.term = this->mTerm;
+                if (message.term == this->mTerm
+                    && (this->mVotedFor == 0 || this->mVotedFor == message.nodeId)
+                    && upToDate) {
+                    bool canGrant = true;
+                    if (this->mVotedFor != message.nodeId) {
+                        if (!this->persistElectionStateLocked(this->mTerm, message.nodeId))
+                            canGrant = false;
+                    }
+                    if (canGrant) {
+                        (void)this->stepDownLocked(this->mTerm);
+                        this->mVotedFor = message.nodeId;
+                        this->mElectionDeadline = this->nextElectionDeadline();
+                        response.flag = true;
+                        granted = true;
+                    }
+                }
+                response.leaderId = this->mLeaderId;
+                response.hlc = localKey.hlc;
+                response.valueA = localKey.seq;
             }
-            response.leaderId = this->mLeaderId;
-            response.valueA = ourSeq;
+        }
+        if (corrupt) {
+            this->mCore.warnThrottled(
+                "election-state-corrupt",
+                "DatabaseSync election state is corrupt; refusing to grant pre-votes or votes"
+            );
+            return;
         }
         if (granted)
             response.proofs.push_back(VoteProof{
-                this->mCore.config.nodeId, signVote(response.term, message.nodeId, this->mCore.identity)
+                this->mCore.config.nodeId,
+                signVote(response.term, message.nodeId, this->mCore.identity)
             });
         if (this->mLink)
             this->mLink->sendRouted(message.nodeId, MessageType::VoteResponse, response);
@@ -648,6 +972,7 @@ namespace LOICollection::data::sync::service_detail {
 
     void SyncControl::handleVoteResponse(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.sourceNode == 0 || message.sourceNode != message.nodeId
+            || message.nodeId == this->mCore.config.nodeId
             || !this->mCore.isAllowedNode(message.nodeId)) {
             this->mCore.warnThrottled(
                 "vote-resp-ident:" + std::to_string(conn->nodeId),
@@ -656,60 +981,48 @@ namespace LOICollection::data::sync::service_detail {
             );
             return;
         }
-        std::array<std::uint8_t, 64> voteSignature{};
-        bool hasProof = false;
-        for (auto const& proof : message.proofs) {
-            if (proof.voter != message.sourceNode)
-                continue;
-            auto publicKey = this->mCore.publicKeyFor(proof.voter);
-            if (!publicKey.has_value())
-                continue;
-            if (!verifyVote(message.term, this->mCore.config.nodeId, proof.signature, *publicKey))
-                continue;
-            voteSignature = proof.signature;
-            hasProof = true;
-            break;
-        }
-        if (message.flag && !hasProof) {
-            this->mCore.warnThrottled(
-                "vote-resp-proof:" + std::to_string(message.sourceNode),
-                "DatabaseSync rejected vote response without valid signed proof from node "
-                + std::to_string(message.sourceNode)
-            );
-            return;
-        }
         std::vector<Task> tasks;
         {
             std::lock_guard lock(this->mControlMutex);
+            if (this->mRole != Role::Candidate)
+                return;
             if (message.term > this->mTerm) {
-                if (this->mIsLeader)
-                    return;
-                if (message.term - this->mTerm > kMaxTermJump) {
-                    this->mCore.warnThrottled(
-                        "vote-resp-term:" + std::to_string(message.sourceNode),
-                        "DatabaseSync ignored vote response with excessive term jump from node "
-                        + std::to_string(message.sourceNode)
-                    );
-                    return;
-                }
-                this->stepDownLocked(message.term);
+                (void)this->stepDownLocked(message.term);
                 return;
             }
-            if (message.term != this->mTerm) {
+            if (message.term != this->mTerm)
+                return;
+            if (!message.flag)
+                return;
+            auto publicKey = this->mCore.publicKeyFor(message.sourceNode);
+            std::array<std::uint8_t, 64> voteSignature{};
+            bool hasProof = false;
+            if (publicKey.has_value()) {
+                for (auto const& proof : message.proofs) {
+                    if (proof.voter != message.sourceNode)
+                        continue;
+                    if (!verifyVote(
+                            message.term, this->mCore.config.nodeId, proof.signature, *publicKey
+                        ))
+                        continue;
+                    voteSignature = proof.signature;
+                    hasProof = true;
+                    break;
+                }
+            }
+            if (!hasProof) {
                 this->mCore.warnThrottled(
-                    "vote-resp-term:" + std::to_string(message.sourceNode),
-                    "DatabaseSync ignored vote response with mismatched term from node "
+                    "vote-resp-proof:" + std::to_string(message.sourceNode),
+                    "DatabaseSync rejected vote response without valid signed proof from node "
                     + std::to_string(message.sourceNode)
                 );
                 return;
             }
-            if (!this->mIsLeader && message.flag && this->mCore.isAllowedNode(message.sourceNode)) {
-                this->mVotes.insert(message.sourceNode);
-                this->mVoteProofs[message.sourceNode] = voteSignature;
-                if (this->mCore.config.quorum(this->mVotes.size())) {
-                    this->becomeLeaderLocked();
-                    tasks.push_back(Task{ {}, 0, MessageType::Heartbeat, this->heartbeatMessageLocked() });
-                }
+            this->mVotes.insert(message.sourceNode);
+            this->mVoteProofs[message.sourceNode] = voteSignature;
+            if (this->mCore.config.quorum(this->mVotes.size())) {
+                this->becomeLeaderLocked();
+                tasks.push_back(Task{ {}, 0, MessageType::Heartbeat, this->heartbeatMessageLocked() });
             }
         }
         for (auto const& task : tasks)
@@ -719,7 +1032,9 @@ namespace LOICollection::data::sync::service_detail {
 
     void SyncControl::handleHeartbeat(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.sourceNode == 0 || message.nodeId != message.sourceNode
-            || message.leaderId != message.sourceNode || !this->mCore.isAllowedNode(message.sourceNode)) {
+            || message.leaderId != message.sourceNode
+            || message.sourceNode == this->mCore.config.nodeId
+            || !this->mCore.isAllowedNode(message.sourceNode)) {
             this->mCore.warnThrottled(
                 "heartbeat-leader:" + std::to_string(conn->nodeId),
                 "DatabaseSync rejected heartbeat with mismatched leader identity from node "
@@ -729,7 +1044,7 @@ namespace LOICollection::data::sync::service_detail {
         }
         NodeId previousLeader = 0;
         std::uint64_t seenTerm = 0;
-        bool self = false;
+        bool logChange = false;
         {
             std::lock_guard lock(this->mControlMutex);
             if (message.term < this->mTerm)
@@ -742,24 +1057,37 @@ namespace LOICollection::data::sync::service_detail {
                 );
                 return;
             }
-            if (this->mIsLeader && message.term == this->mTerm)
+            if (this->mRole == Role::Leader && message.term == this->mTerm)
                 return;
-            previousLeader = this->mLeaderId;
+            auto now = this->mCore.nowMs();
             if (message.term > this->mTerm) {
-                this->mTerm = message.term;
-                this->mVotedFor = 0;
+                if (!this->stepDownLocked(message.term))
+                    return;
+            } else {
+                this->mRole = Role::Follower;
+                this->mLeaderId = 0;
+                this->mVotes.clear();
+                this->mVoteProofs.clear();
+                this->mLeaderProofs.clear();
+                this->mPreVotes.clear();
+                this->mPreVoteTerm = 0;
+                this->mLastQuorumAt = 0;
             }
-            this->mIsLeader = false;
+            this->mRole = Role::Follower;
             this->mLeaderId = message.leaderId;
             this->mEpoch = message.epoch;
-            this->mLastLeaderContact = this->mCore.nowMs();
+            this->mLastLeaderContact = now;
             this->mElectionDeadline = this->nextElectionDeadline();
+            previousLeader = this->mLastKnownLeader;
+            if (this->mLastKnownLeader != message.leaderId) {
+                this->mLastKnownLeader = message.leaderId;
+                logChange = true;
+            }
+            seenTerm = this->mTerm;
             this->mTrimAdvice.clear();
             for (auto const& [origin, seq] : message.applied)
                 if (this->mCore.isAllowedNode(origin))
                     this->mTrimAdvice[origin] = seq;
-            seenTerm = this->mTerm;
-            self = false;
             auto seq = message.valueA;
             if (auto existing = this->mHeartbeatAggs.find(seq);
                 existing != this->mHeartbeatAggs.end() && existing->second.term != message.term) {
@@ -769,17 +1097,20 @@ namespace LOICollection::data::sync::service_detail {
                 HeartbeatAgg agg;
                 agg.upstream = conn->nodeId;
                 agg.term = message.term;
-                agg.deadline = this->mCore.nowMs() + std::max(1, std::min(100, this->mCore.config.election.heartbeatMs / 4));
+                agg.deadline = this->mCore.nowMs()
+                    + std::max(1, std::min(100, this->mCore.config.election.heartbeatMs / 4));
                 agg.merged = this->localAppliedMinLocked();
                 this->mHeartbeatAggs.emplace(seq, std::move(agg));
             }
         }
-        if (previousLeader != message.leaderId)
-            this->logLeaderChange(previousLeader, message.leaderId, seenTerm, self);
+        if (logChange)
+            this->logLeaderChange(previousLeader, message.leaderId, seenTerm, false);
     }
 
     void SyncControl::handleHeartbeatAck(std::shared_ptr<Connection> const& conn, SyncMessage const& message) {
         if (message.sourceNode == 0 || message.nodeId == 0
+            || message.sourceNode == this->mCore.config.nodeId
+            || message.nodeId == this->mCore.config.nodeId
             || !this->mCore.isAllowedNode(message.sourceNode)
             || !this->mCore.isAllowedNode(message.nodeId)) {
             this->mCore.warnThrottled(
@@ -800,11 +1131,14 @@ namespace LOICollection::data::sync::service_detail {
             if (message.term != this->mTerm)
                 return;
             auto seq = message.valueA;
-            if (this->mIsLeader) {
+            if (this->mRole == Role::Leader) {
                 if (seq == 0 || seq > this->mHeartbeatSeq)
                     return;
-                this->mLastOnlineAt[message.nodeId] = this->mCore.nowMs();
+                auto now = this->mCore.nowMs();
+                this->mLastOnlineAt[message.nodeId] = now;
                 this->mHeartbeatAcks[seq][message.nodeId] = std::move(applied);
+                if (this->mCore.config.quorum(this->mHeartbeatAcks[seq].size() + 1))
+                    this->mLastQuorumAt = now;
                 return;
             }
             auto agg = this->mHeartbeatAggs.find(seq);
@@ -882,7 +1216,7 @@ namespace LOICollection::data::sync::service_detail {
         }
         if (this->mFenceWaits.contains(xuid))
             return;
-        if (!this->mIsLeader) {
+        if (!this->ensureLeaderLeaseLocked()) {
             FenceWait wait;
             wait.deadline = now;
             this->mFenceWaits.emplace(xuid, wait);
@@ -985,7 +1319,7 @@ namespace LOICollection::data::sync::service_detail {
             bool start = false;
             {
                 std::lock_guard lock(this->mControlMutex);
-                if (!this->mIsLeader) {
+                if (!this->ensureLeaderLeaseLocked()) {
                     SyncMessage reject;
                     reject.term = this->mTerm;
                     reject.leaderId = this->mLeaderId;
@@ -1083,7 +1417,7 @@ namespace LOICollection::data::sync::service_detail {
         bool sendGrant = false;
         {
             std::lock_guard lock(this->mControlMutex);
-            if (!this->mIsLeader || message.term != this->mTerm)
+            if (!this->ensureLeaderLeaseLocked() || message.term != this->mTerm)
                 return;
             auto it = this->mFenceRequests.find(message.text);
             if (it == this->mFenceRequests.end() || it->second.fence != message.valueA
@@ -1149,7 +1483,8 @@ namespace LOICollection::data::sync::service_detail {
         if (message.flag) {
             if (message.origin != this->mCore.config.nodeId)
                 return;
-            if (message.nodeId != this->mLeaderId && !this->mIsLeader)
+            auto leaderNow = this->ensureLeaderLeaseLocked();
+            if (message.nodeId != this->mLeaderId && !leaderNow)
                 return;
             this->persistFenceLocked(message.text, message.valueA, message.origin);
             FenceWait wait;
@@ -1286,21 +1621,27 @@ namespace LOICollection::data::sync::service_detail {
         NodeId tempParent = 0;
         std::uint64_t term = 0;
         std::uint64_t epoch = 0;
-        bool leaderSelf = false;
+        Role role = Role::Follower;
         {
             std::lock_guard lock(this->mControlMutex);
             leader = this->mLeaderId;
             tempParent = this->mTempParent;
             term = this->mTerm;
             epoch = this->mEpoch;
-            leaderSelf = this->mIsLeader;
+            role = this->mRole;
         }
         parent = this->mCore.topology.parentOf(this->mCore.config.nodeId).value_or(0);
         auto presence = this->clusterPresence();
         auto total = this->mCore.config.nodes.empty() ? std::size_t{ 1 } : this->mCore.config.nodes.size();
+        std::string roleText = "follower";
+        if (role == Role::Leader)
+            roleText = "leader";
+        else if (role == Role::Candidate || role == Role::PreCandidate
+            || (role == Role::Follower && leader == 0))
+            roleText = "electing";
         std::string message = "DatabaseSync cluster probe: "
             + std::to_string(presence.online) + "/" + std::to_string(total)
-            + " nodes online, role=" + (leaderSelf ? "leader" : (leader == 0 ? "electing" : "follower"))
+            + " nodes online, role=" + roleText
             + ", leader=" + (leader == 0 ? "none" : "node " + std::to_string(leader))
             + ", term=" + std::to_string(term) + ", epoch=" + std::to_string(epoch);
         if (parent != 0)

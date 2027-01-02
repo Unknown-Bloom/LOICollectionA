@@ -25,6 +25,8 @@ namespace LOICollection::data::sync::service_detail {
         FramePriority priorityOf(MessageType type) {
             switch (type) {
                 case MessageType::Ready:
+                case MessageType::PreVoteRequest:
+                case MessageType::PreVoteResponse:
                 case MessageType::VoteRequest:
                 case MessageType::VoteResponse:
                 case MessageType::Heartbeat:
@@ -899,6 +901,12 @@ namespace LOICollection::data::sync::service_detail {
                     this->mControl->handleReady(conn, message);
                 break;
             }
+            case MessageType::PreVoteRequest:
+                if (this->mControl) this->mControl->handlePreVoteRequest(conn, message);
+                break;
+            case MessageType::PreVoteResponse:
+                if (this->mControl) this->mControl->handlePreVoteResponse(conn, message);
+                break;
             case MessageType::VoteRequest:
                 if (this->mControl) this->mControl->handleVoteRequest(conn, message);
                 break;

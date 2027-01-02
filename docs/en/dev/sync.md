@@ -3,9 +3,9 @@
 > [!NOTE]
 > This article describes multi-server database synchronization (`DatabaseSync`) introduced in LOICollectionA 1.19.0. It supports both SQLite datasets backed by `BlockStore` and four JSON datasets backed by `JsonStorage` (`json:cdk`, `json:notice`, `json:script`, `json:playerdata`).
 
-`DatabaseSync` turns the databases of several servers into a **decentralized-write, eventually consistent** cluster: every node reads and writes locally, the control plane elects a leader through a Raft-like process, and the data plane distributes logical changes hop by hop along a dynamically built tree. It combines streamlined parts of three mature techniques:
+`DatabaseSync` turns the databases of several servers into a **decentralized-write, eventually consistent** cluster: every node reads and writes locally, the control plane elects a leader through a full Raft-style election, and the data plane distributes logical changes hop by hop along a dynamically built tree. It combines streamlined parts of three mature techniques:
 
-- **Control plane**: terms, randomized election timeouts, majority voting, heartbeats, and leader redirection (the essence of Raft);
+- **Control plane**: pre-vote, terms, randomized election timeouts, persisted `term`/`votedFor`, majority voting, heartbeat lease with quorum confirmation, and leader redirection (full Raft-style election);
 - **Data plane**: leader as the tree root, nodes forwarding level by level along parent/child links (hierarchical tree broadcast);
 - **Storage layer**: hybrid logical clock + cell-level LWW + delete tombstones (the minimal CRDT set).
 
@@ -31,23 +31,26 @@ Boundaries:
 ## 2. Architecture Overview
 
 ```txt
-            Control plane (Raft-lite)                   Data plane (tree distribution)
+            Control plane (Raft-style election)         Data plane (tree distribution)
    +----------------------------------+        +------------------------------+
-   |  terms / election timeouts /     |        |  leader (tree root)          |
-   |  majority votes / heartbeats /   |        |    |- follower A             |
-   |  lease / Redirect(leader)        |        |    |    \- follower A1       |
-   +----------------------------------+        |    \- follower B             |
-                  |                            +------------------------------+
+   |  pre-vote / term / timeouts      |        |  leader (tree root)          |
+   |  persisted vote / majority votes |        |    |- follower A             |
+   |  heartbeat lease / quorum acks / |        |    |    \- follower A1       |
+   |  Redirect(leader)                |        |    \- follower B             |
+   +----------------------------------+        +------------------------------+
+                  |                            |                              |
         elect a unique leader and               any local write -> up the parent chain /
-        broadcast TreeUpdate                     down the subtree
+        broadcast heartbeats                    down the subtree
 ```
 
-### 2.1 Control Plane: Raft-lite Election
+### 2.1 Control Plane: Full Raft-Style Election
 
-- Each node maintains a monotonically increasing `term`; the election timeout is randomized between `ElectionTimeoutMinMs` and `ElectionTimeoutMaxMs`, and the first node to time out starts a vote.
-- A candidate requests votes from all members and becomes leader upon winning a **majority** (`floor(N / 2) + 1`); the leader periodically sends `Heartbeat` to keep authority and renew its local lease.
-- A node steps down and rejoins elections when it sees a higher term or misses leader heartbeats for too long; after the leader goes offline, the remaining nodes elect a new one automatically.
-- When a follower receives a control request that needs the leader, it returns `Redirect(leaderId)` pointing to the current leader; after a connection is established, both sides exchange `Ready`, table schemas, and applied vectors.
+- Each node is explicitly in one of `Follower`, `PreCandidate`, `Candidate`, or `Leader`; election timeouts are randomized between `ElectionTimeoutMinMs` and `ElectionTimeoutMaxMs`.
+- **Persistent state**: `term` and `votedFor` are atomically persisted to `election_state` in the runtime data directory (via `SyncCrypto::writeFileAtomic`) before every change; a restarted node restores this state before participating. A missing file means a fresh state; a corrupt file is logged as an error and blocks starting elections, granting pre-votes/votes, and accepting higher terms instead of silently resetting to 0.
+- **Pre-vote**: when a `Follower`, `Candidate`, or `PreCandidate` times out, it enters `PreCandidate` and sends `PreVoteRequest` for `term + 1` carrying its log-freshness key `{latest observed HLC, max applied/local seq}` and applied vector, without changing `term`/`votedFor` or writing to disk. A voter grants only when it is not `Leader`, has not seen a valid leader heartbeat within `ElectionTimeoutMinMs`, the prospective term is greater than its current term, and the candidate log key is not behind its own; `PreVoteResponse` carries an Ed25519 signature over `(prospective term, candidate)`. Pre-votes are not remembered per voter. After a pre-vote majority the candidate starts a real election at that prospective term (a single-node cluster starts the real election and wins directly).
+- **Real vote**: a `Candidate` persists `{term, votedFor = self}` and sends `VoteRequest` with its self-vote proof, log key, and applied vector; voters validate identity, `nodeId == sourceNode`, the candidate self-vote proof, and log freshness, persist a higher term before stepping down to `Follower`, and vote at most once per term for a candidate (persisting `{term, candidate}` and resetting the election deadline before granting). Affirmative `VoteResponse` messages carry an Ed25519 signature over `(term, candidate)`; only a `Candidate` counts valid same-term votes, and upon quorum it becomes `Leader` and attaches all `VoteProof` entries to heartbeats.
+- **Heartbeats and lease**: the `Leader` periodically broadcasts `Heartbeat` carrying quorum vote proofs; receivers verify leader identity and proofs, persist and step down on a higher term before adopting the new leader, while a same-term `Leader` ignores foreign heartbeats. The `Leader` refreshes `lastQuorumAt` when deduplicated heartbeat ack nodes plus itself reach quorum; if more than `Election.LeaseTtlMs` passes without quorum confirmation, it logs `stepped down ... (quorum lost)` and becomes `Follower`. `isLeader()`, `leaderKnown()`, `leaderId()`, and Fence handling check lease expiry immediately.
+- When a follower receives a control request that needs the leader, it returns `Redirect(leaderId)` pointing to the current leader; after a connection is established, both sides exchange `Ready`, table schemas, and applied vectors. `Ready` only validates identity and no longer rewrites term or leader information; leader discovery happens through proof-carrying `Heartbeat` messages.
 - An odd number of voting nodes is recommended so partitions can still form a majority; the runtime logs a warning when the voter count is even.
 
 ### 2.2 Data Plane: Static Spine Tree and Flooded Batches
@@ -76,7 +79,7 @@ The data plane no longer relies on a leader-pushed `TreeUpdate`. Instead, nodes 
 | `SyncTopology.{h,cpp}` | Static B-ary spine tree: parent/children/neighbours/backup/next hop/max hops |
 | `SyncFrame.{h,cpp}` | Frame helpers, `Connection` (`asio::strand`, three-priority send queues, write timer, secure session) |
 | `SyncLink.{h,cpp}` | Async accept/connect, handshake, connection table, flood/routed/reply sends, send queues and read deadlines |
-| `SyncControl.{h,cpp}` | Raft-lite election, term, heartbeat aggregation, trim advice, player Fence prepare/promise/grant coordination and persistence |
+| `SyncControl.{h,cpp}` | Full Raft-style election (pre-vote, persisted `term`/`votedFor`, log-freshness comparison, heartbeat lease with quorum confirmation, leader step-down), heartbeat aggregation, trim advice, player Fence prepare/promise/grant coordination and persistence |
 | `SyncData.{h,cpp}` | `Pack` verification, ordered per-`(dataset, origin)` batch apply, Merkle batch cache, vectors/gap repair, snapshot materialization and paged install, digest repair, journal trimming |
 
 **Concurrency model**: a fixed set of I/O threads (`Transport.IoThreads`) runs the `io_context`, and each connection has its own `asio::strand` serializing reads, writes and callbacks. Signature verification, batch application and snapshot staging run on an `asio::thread_pool` (`Transport.WorkerThreads`). Control messages are dispatched on the I/O thread; data-plane `Pack` frames and snapshot pages are handled on workers. Each dataset has a serialized apply stripe (`SyncData::stripeFor`) so batches for the same dataset commit sequentially.
@@ -264,7 +267,7 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | Retained fields, only validated as positive; the data-plane topology is driven by `Spine.Fanout` |
 | `Election.HeartbeatMs` | `500` | Leader heartbeat interval (milliseconds) |
 | `Election.ElectionTimeoutMinMs` / `MaxMs` | `1200` / `2400` | Lower and upper bounds of the election timeout (milliseconds) |
-| `Election.LeaseTtlMs` | `3000` | Retained field, only validated as positive; leader leases are currently maintained by heartbeats and election timeouts |
+| `Election.LeaseTtlMs` | `3000` | Leader lease in milliseconds: if the leader cannot confirm a heartbeat-ack majority within this window it logs `(quorum lost)` and steps down |
 | `Journal.RetentionHours` / `MaxEntries` / `OfflineGraceMinutes` | `72` / `200000` / `30` | Journal retention in hours, maximum entries per dataset (forced trim keeps the newest entries), and the grace window in minutes before offline nodes stop blocking trimming (0 means offline nodes always block trimming) |
 | `Transport.BatchBytes` | `262144` | Byte budget of one change batch |
 | `Transport.MaxFrameBytes` | `8388608` | Maximum size of one encrypted frame in bytes; larger frames are rejected |
@@ -371,12 +374,14 @@ Every connection generates a fresh ephemeral **X25519 ECDHE** keypair and wipes 
 
 ### 7.5 Control-plane identity binding
 
-- Direct unicast messages (`msgId == 0`) must have `sourceNode` equal to the authenticated connection identity `conn->nodeId`; `VoteRequest` / `VoteResponse` must carry `nodeId` equal to `sourceNode`, and `Heartbeat` must have both `nodeId` and `leaderId` equal to `sourceNode`, all inside the `Nodes` whitelist; multi-hop forwarded messages keep the original `sourceNode` along the tree path and rely on quorum vote proofs plus the trusted-node boundary.
+- Direct unicast messages (`msgId == 0`) must have `sourceNode` equal to the authenticated connection identity `conn->nodeId`; `PreVoteRequest` / `PreVoteResponse` / `VoteRequest` / `VoteResponse` must carry `nodeId` equal to `sourceNode` with the candidate/voter distinct from the local node, and `Heartbeat` must have both `nodeId` and `leaderId` equal to `sourceNode`, all inside the `Nodes` whitelist; multi-hop forwarded messages keep the original `sourceNode` along the tree path and rely on quorum vote proofs plus the trusted-node boundary.
 - `TreeUpdate` is accepted only from the leader itself (`leaderId == nodeId == sourceNode`), and every edge must stay inside the `Nodes` whitelist, be loop-free, duplicate-free, and trace back to the leader; invalid trees never rewrite the local parent or children.
-- `VoteRequest`, `Heartbeat` and `VoteResponse` without valid quorum vote proofs may raise the local term by at most 4 (`kMaxTermJump`); larger jumps are rejected so a malicious node cannot disrupt a healthy leader by repeatedly forcing huge terms; a `Heartbeat` carrying valid quorum vote proofs or a `Ready` from an authenticated connection may fast-forward a long-partitioned or restarted node directly to a higher term.
+- **Persisted election state and corruption blocking**: `term` and `votedFor` are atomically persisted to `election_state` in the runtime data directory; term increases and vote grants are persisted before updating memory or replying. A corrupt file logs an error and blocks starting elections, granting pre-votes/votes, and accepting higher terms instead of silently resetting to 0 and breaking Raft election safety.
+- **Pre-vote boundary**: `PreVoteRequest` uses prospective term `term + 1`, and voters do not change their term/vote state or write to disk; they sign approval only when not `Leader`, without a valid leader heartbeat within `ElectionTimeoutMinMs`, with a higher prospective term and a candidate log key not behind their own. Long-partitioned or restarted lagging nodes therefore cannot inflate cluster terms or disrupt a healthy leader by repeatedly pre-voting; a real election starts only after a pre-vote majority.
+- **Log-freshness comparison**: `PreVoteRequest` / `VoteRequest` carry `{latest observed HLC, max applied/local seq}` plus the applied vector; with multi-origin data, a candidate is up to date when that total-order key is not less than the local key, avoiding per-origin dominance deadlocks under local writes.
 - `LeaseRequest` must carry `origin` equal to the connection identity; every origin-based decision in snapshot and delta handling only recognises nodes inside the `Nodes` whitelist.
-- **Election proofs**: an affirmative `VoteResponse` carries the voter's Ed25519 signature over `(term, candidate)`; once a candidate collects quorum signatures it attaches them as `VoteProof` entries to `Heartbeat` / `TreeUpdate`. Receivers verify every proof (voter in `Nodes`, pinned public key, signature bound to the message `term` and `leaderId`) and require the deduplicated count to reach quorum, otherwise the control message is dropped with a throttled warning; a node holding only its own identity can no longer skip voting to proclaim itself leader or forge a tree update.
-- **Healthy-leader protection**: each node tracks the time of the last valid leader heartbeat or tree update (`lastLeaderContact`; being leader counts as active as well). While a leader is active, incoming `VoteRequest` frames are rejected without raising the local term, and `VoteResponse` frames only count when their term equals the current term; higher-term responses no longer trigger a step-down. Forged high-term vote messages can no longer bring down a healthy leader.
+- **Election proofs**: every `VoteRequest` carries the candidate's self-vote signature over `(term, candidate = self)`; affirmative `PreVoteResponse` and `VoteResponse` messages carry Ed25519 signatures over `(prospective term, candidate)` and `(term, candidate)` respectively; after collecting a quorum a candidate attaches those `VoteProof` entries to `Heartbeat`. Receivers verify that signers are whitelisted `Nodes`, have configured or pinned public keys, and that signatures bind the current term and candidate/leader identity before requiring the deduplicated count to reach quorum; otherwise the message is dropped with a throttled warning. A node holding only one valid identity can no longer skip voting to proclaim itself leader or forge valid heartbeats/votes.
+- **Lease and step-down**: the `Leader` refreshes `lastQuorumAt` only when deduplicated heartbeat ack nodes plus itself reach quorum; beyond `Election.LeaseTtlMs` without quorum confirmation it steps down and logs `stepped down ... (quorum lost)`. `Ready` only validates identity and no longer carries or mutates term/leader; `VoteResponse` is processed only by a `Candidate`, `Leader` ignores unsolicited `VoteResponse` frames even with a higher term, and `Heartbeat` requires valid quorum vote proofs, persists a higher term, steps down to `Follower`, and adopts the new leader.
 
 ## 8. Operations and Troubleshooting
 
@@ -396,6 +401,8 @@ JSON datasets do not add these tables to business databases; they live in `data/
 Key log lines:
 
 - `DatabaseSync node <id> became leader at term <term>`: this node became leader;
+- `DatabaseSync node <id> stepped down at term <term> (quorum lost)`: the leader did not confirm a heartbeat-ack majority within its lease and stepped down;
+- `DatabaseSync election state file is corrupt`: the election state file is corrupt and the node refuses to start elections or grant votes until `election_state` is repaired/cleared;
 - `DatabaseSync connected to node <id>`: a secure connection to a node was established;
 - `DatabaseSync sending snapshot for dataset '<name>' to node <id>`: the journal gap was too large, so the node falls back to a snapshot;
 - `DatabaseSync has an even number of voters (...)`: even voter count; switch to an odd number when possible;

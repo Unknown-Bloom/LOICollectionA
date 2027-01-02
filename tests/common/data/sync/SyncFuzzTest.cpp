@@ -341,7 +341,7 @@ TEST(SyncFuzzTest, PlainAndMessageCodecsSurviveMutation) {
     auto encodedMessage = encodeMessage(message);
     ASSERT_TRUE(encodedMessage.has_value());
 
-    for (std::uint32_t raw = 1; raw <= static_cast<std::uint32_t>(MessageType::IdentityAnnounce); ++raw) {
+    for (std::uint32_t raw = 1; raw <= static_cast<std::uint32_t>(MessageType::PreVoteResponse); ++raw) {
         auto decoded = decodeMessage(static_cast<MessageType>(raw), *encodedMessage);
         ASSERT_TRUE(decoded.has_value());
         EXPECT_EQ(decoded->sourceNode, message.sourceNode);
@@ -391,7 +391,7 @@ TEST(SyncFuzzTest, PlainAndMessageCodecsSurviveMutation) {
         );
     EXPECT_FALSE(decodeMessage(MessageType::ChangeBatch, *encodedMessage + std::string(1, '\0')).has_value());
 
-    for (std::uint32_t raw = 1; raw <= static_cast<std::uint32_t>(MessageType::IdentityAnnounce); ++raw) {
+    for (std::uint32_t raw = 1; raw <= static_cast<std::uint32_t>(MessageType::PreVoteResponse); ++raw) {
         auto type = static_cast<MessageType>(raw);
         auto body = encodePlainBody(type, message.text);
         auto decoded = decodePlainBody(body);
@@ -404,7 +404,7 @@ TEST(SyncFuzzTest, PlainAndMessageCodecsSurviveMutation) {
         EXPECT_FALSE(decodePlainBody(body + std::string(1, '\0')).has_value());
     }
     EXPECT_FALSE(decodePlainBody(encodePlainBody(static_cast<MessageType>(0), "x")).has_value());
-    EXPECT_FALSE(decodePlainBody(encodePlainBody(static_cast<MessageType>(44), "x")).has_value());
+    EXPECT_FALSE(decodePlainBody(encodePlainBody(static_cast<MessageType>(46), "x")).has_value());
     EXPECT_FALSE(
         decodePlainBody(encodePlainBody(static_cast<MessageType>(0xFFFFFFFFu), "x")).has_value()
     );
@@ -771,13 +771,15 @@ TEST(SyncFuzzTest, SecureSessionRejectsMutatedAndReplayedFrames) {
 
     SecureSession sender(i2r, r2i, 3, 1u << 20);
     SecureSession receiver(r2i, i2r, 3, 1u << 20);
-    constexpr std::array<MessageType, 6> types{
+    constexpr std::array<MessageType, 8> types{
         MessageType::Ping,
         MessageType::Pong,
         MessageType::Vectors,
         MessageType::ChangeBatch,
         MessageType::SnapshotPage,
-        MessageType::IdentityAnnounce
+        MessageType::IdentityAnnounce,
+        MessageType::PreVoteRequest,
+        MessageType::PreVoteResponse
     };
 
     SplitMix64 rng(0x7B9D3E15ull);

@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -191,4 +192,123 @@ TEST(SandboxElectionTest, MinorityPartitionCannotFormSecondLeader) {
     ASSERT_TRUE(secondValue.has_value());
     EXPECT_EQ(*firstValue, "from-minority");
     EXPECT_EQ(*secondValue, "from-majority");
+}
+
+TEST(SandboxElectionTest, IsolatedFollowerPreVoteDoesNotInflateTerm) {
+    loic::test::SandboxOptions options;
+    options.nodeCount = 3;
+    options.seed = 305;
+    options.strict = true;
+    loic::test::Sandbox sandbox(options);
+    sandbox.start();
+    sandbox.runFor(4000);
+
+    auto first = sandbox_election_support::latestLeader(sandbox);
+    ASSERT_NE(first.leader, 0u);
+    loic::test::NodeId follower = first.leader == 2 ? 3 : 2;
+    loic::test::NodeId partner = 6 - first.leader - follower;
+    sandbox.network().partition({ follower }, { first.leader, partner });
+    sandbox.runFor(6000);
+
+    auto isolated = sandbox_election_support::latestLeader(sandbox);
+    EXPECT_EQ(isolated.leader, first.leader);
+    EXPECT_EQ(isolated.term, first.term);
+
+    sandbox.network().heal();
+    sandbox.runFor(4000);
+    auto healed = sandbox_election_support::latestLeader(sandbox);
+    EXPECT_EQ(healed.leader, first.leader);
+    EXPECT_EQ(healed.term, first.term);
+}
+
+TEST(SandboxElectionTest, LeaderStepsDownAfterQuorumLossWhilePartitioned) {
+    loic::test::SandboxOptions options;
+    options.nodeCount = 3;
+    options.seed = 306;
+    options.strict = true;
+    loic::test::Sandbox sandbox(options);
+    sandbox.start();
+    sandbox.runFor(4000);
+
+    auto first = sandbox_election_support::latestLeader(sandbox);
+    ASSERT_NE(first.leader, 0u);
+    std::vector<loic::test::NodeId> others;
+    for (loic::test::NodeId node = 1; node <= 3; ++node)
+        if (node != first.leader)
+            others.push_back(node);
+    sandbox.network().partition({ first.leader }, others);
+    sandbox.runFor(5000);
+
+    auto steppedDown = "stepped down at term " + std::to_string(first.term) + " (quorum lost)";
+    EXPECT_TRUE(sandbox_election_support::anyNodeLog(sandbox, first.leader, steppedDown));
+}
+
+TEST(SandboxElectionTest, SingleNodeElectsItself) {
+    loic::test::SandboxOptions options;
+    options.nodeCount = 1;
+    options.seed = 307;
+    options.strict = true;
+    loic::test::Sandbox sandbox(options);
+    sandbox.start();
+    sandbox.runFor(4000);
+
+    auto leader = sandbox_election_support::latestLeader(sandbox);
+    EXPECT_EQ(leader.leader, 1u);
+    EXPECT_GE(leader.term, 1u);
+    sandbox.upsert(1, "election", "row-1", "name", "solo");
+    auto value = sandbox.read(1, "election", "row-1", "name");
+    ASSERT_TRUE(value.has_value());
+    EXPECT_EQ(*value, "solo");
+}
+
+TEST(SandboxElectionTest, CorruptElectionStateBlocksElection) {
+    loic::test::SandboxOptions options;
+    options.nodeCount = 1;
+    options.seed = 308;
+    options.strict = true;
+    loic::test::Sandbox sandbox(options);
+    {
+        auto path = sandbox.nodeDir(1) / "election_state";
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output << "corrupted-state\n";
+    }
+    sandbox.start();
+    sandbox.runFor(4000);
+    EXPECT_EQ(sandbox_election_support::latestLeader(sandbox).leader, 0u);
+    EXPECT_TRUE(sandbox_election_support::anyNodeLog(
+        sandbox, 1, "DatabaseSync election state file is corrupt"
+    ));
+}
+
+TEST(SandboxElectionTest, RestartedNodeKeepsPersistedTerm) {
+    loic::test::SandboxOptions options;
+    options.nodeCount = 3;
+    options.seed = 309;
+    options.strict = true;
+    loic::test::Sandbox sandbox(options);
+    sandbox.start();
+    sandbox.runFor(4000);
+
+    auto first = sandbox_election_support::latestLeader(sandbox);
+    ASSERT_NE(first.leader, 0u);
+    loic::test::NodeId partner = first.leader == 1 ? 2 : 1;
+    loic::test::NodeId third = 6 - first.leader - partner;
+    sandbox.stopNode(third);
+    sandbox.stopNode(first.leader);
+    sandbox.runFor(1000);
+    sandbox.restartNode(first.leader);
+
+    sandbox_election_support::LeaderRecord next;
+    bool electedAfterRestart = false;
+    for (int attempt = 0; attempt < 30 && !electedAfterRestart; ++attempt) {
+        sandbox.runFor(500);
+        auto current = sandbox_election_support::latestLeader(sandbox);
+        if (current.leader != 0 && current.term > first.term) {
+            next = current;
+            electedAfterRestart = true;
+        }
+    }
+    ASSERT_TRUE(electedAfterRestart);
+    EXPECT_GT(next.term, first.term);
+    EXPECT_TRUE(next.leader == first.leader || next.leader == partner);
 }

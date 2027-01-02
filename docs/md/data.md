@@ -300,7 +300,7 @@
                 "HeartbeatMs": 500, // 主服心跳间隔（单位为毫秒）
                 "ElectionTimeoutMinMs": 1200, // 选举超时下限（单位为毫秒）
                 "ElectionTimeoutMaxMs": 2400, // 选举超时上限（单位为毫秒）
-                "LeaseTtlMs": 3000 // 保留字段（主服租约由心跳与选举超时维持）
+                "LeaseTtlMs": 3000 // 主服租约时长（单位为毫秒，超时未确认多数派心跳 ack 则退位）
             },
             "Journal": { // 变更日志配置
                 "RetentionHours": 72, // 日志保留时长（单位为小时）
@@ -444,7 +444,7 @@
 | `Nodes` | `[]` | 集群静态成员列表（`NodeId`、`Address`、`Port`、可选 `PublicKey` 64 位 hex Ed25519 公钥）；`Port` 省略或为 `0` 时按 `24457 + NodeId - 1` 自动推导，未列出本节点时自动补入 |
 | `Datasets` | 七个内置库 | 参与同步的数据集名：内置 SQLite 填 `data:<数据库名>`（如 `data:settings`，旧配置裸名会自动规范化），JSON 填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`，各节点应保持一致 |
 | `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | 分层树形分发的最大深度与单节点最大子节点数 |
-| `Election.*` | 见示例 | 心跳间隔、选举超时上下限、主服租约与树广播周期 |
+| `Election.*` | 见示例 | 心跳间隔、选举超时上下限与主服租约时长 |
 | `Journal.*` | `72` / `200000` | 变更日志保留时长与最大条数 |
 | `Transport.*` | 见示例 | 批次字节预算、单帧最大字节数 |
 | `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | 周期诊断日志间隔、失败/滞后告警节流间隔（秒）与滞后告警阈值（毫秒） |

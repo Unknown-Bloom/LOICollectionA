@@ -175,7 +175,7 @@ ConnectionPool               # SQLite 连接池（WAL 模式）
 
 ### 多服同步层
 
-1.19.0 起，`data/sync/` 在数据层之上提供可选的数据库多服同步（由 `ServerConfig.DatabaseSync` 控制，默认关闭）。`BlockRepository::open` 会为命中 `Datasets` 的 SQLite 数据库挂载同步状态并创建 `_sync_*` 系统表；`TypedTable` / `WriteBatch` / `TimeFold` 在提交时捕获逻辑行变更并写入 `_sync_journal`，节点间通过 Raft-lite 选举与树形分发收敛；玩家相关表在枚举末尾追加可选的 `xuid` / `*_xuid` 列作为跨服身份。`json:cdk` / `json:notice` / `json:script` / `json:playerdata` 由 `JsonSyncSource` 按 JSON Pointer 槽位 LWW 同步（状态存于 `data/sync/json_sync.db`），CDK 以 `player_xuid` 作第二身份，`playerdata` 以 xuid 逻辑键同步并在进服认领时合并本地 `uuid` 目录。详见 [数据库多服同步](./sync.md)。
+1.19.0 起，`data/sync/` 在数据层之上提供可选的数据库多服同步（由 `ServerConfig.DatabaseSync` 控制，默认关闭）。`BlockRepository::open` 会为命中 `Datasets` 的 SQLite 数据库挂载同步状态并创建 `_sync_*` 系统表；`TypedTable` / `WriteBatch` / `TimeFold` 在提交时捕获逻辑行变更并写入 `_sync_journal`，节点间通过 Raft 风格选主与树形分发收敛；玩家相关表在枚举末尾追加可选的 `xuid` / `*_xuid` 列作为跨服身份。`json:cdk` / `json:notice` / `json:script` / `json:playerdata` 由 `JsonSyncSource` 按 JSON Pointer 槽位 LWW 同步（状态存于 `data/sync/json_sync.db`），CDK 以 `player_xuid` 作第二身份，`playerdata` 以 xuid 逻辑键同步并在进服认领时合并本地 `uuid` 目录。详见 [数据库多服同步](./sync.md)。
 
 > [!WARNING]
 > 数据层约束：**`VACUUM` 等少数语句不能在事务内执行**，必须走 `BlockRepository::exec()`（自动提交）；而 `CREATE` / `DROP TABLE` / `CREATE INDEX` 等 DDL 在 SQLite 中是事务性的，可以安全地与 DML 放在同一个 `WriteBatch` 里。**事务开着时不要调用 `repo->exec()`**——它会另取一条连接，撞上本事务持有的写锁。事务内的读取会复用事务自己的连接，不会向池子再申请。另外，所有单条写路径（`createBlock` / `upsertRow` / `setProp` / `link` / `exec` 等）与 `WriteBatch` 共用同一把池级写锁，全库同一时刻只有一个写者，超时 5 秒返回 `timed out waiting for the database write lock`。详见教程第 9 节。

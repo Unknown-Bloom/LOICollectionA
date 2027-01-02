@@ -44,7 +44,6 @@ namespace LOICollection::data::sync::service_detail {
     constexpr int kIdleTimeoutMs = 60000;
     constexpr int kSnapshotSessionMs = 30000;
     constexpr int kMaxHandshakesPerIp = 2;
-    constexpr std::uint64_t kMaxTermJump = 4;
     constexpr int kConnectTimeoutMs = 3000;
     constexpr int kBanDurationMs = 60000;
     constexpr int kProbationIntervalMs = 2000;

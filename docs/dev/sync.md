@@ -3,9 +3,9 @@
 > [!NOTE]
 > 本文描述 LOICollectionA 1.19.0 引入的数据库多服同步（`DatabaseSync`）。当前版本支持基于 `BlockStore` 的 SQLite 数据集，以及基于 `JsonStorage` 的四个 JSON 数据集（`json:cdk`、`json:notice`、`json:script`、`json:playerdata`）。
 
-`DatabaseSync` 把多台服务器的数据库组织成一个**无中心写入、最终一致**的集群：每个节点都能本地直接读写，控制面通过类 Raft 选举产生主服，数据面沿动态构建的树逐层分发逻辑变更。它融合了三类成熟技术的精简部分：
+`DatabaseSync` 把多台服务器的数据库组织成一个**无中心写入、最终一致**的集群：每个节点都能本地直接读写，控制面通过完整 Raft 风格选主产生主服，数据面沿动态构建的树逐层分发逻辑变更。它融合了三类成熟技术的精简部分：
 
-- **控制面**：任期、随机选举超时、多数派投票、心跳与主服重定向（Raft 的精华）；
+- **控制面**：预投票（PreVote）、任期、随机选举超时、持久化 `term`/`votedFor`、多数派投票、心跳租约与法定人数确认、主服重定向（完整 Raft 风格选主）；
 - **数据面**：主服为树根、节点按父子关系逐级转发（分层树形广播）；
 - **存储层**：混合逻辑时钟 + 单元格级 LWW + 删除墓碑（CRDT 的最小集）。
 
@@ -31,22 +31,25 @@
 ## 2. 架构总览
 
 ```txt
-            控制面（Raft-lite）                         数据面（树形分发）
+            控制面（Raft 风格选主）                     数据面（树形分发）
    +----------------------------------+        +------------------------------+
-   |  任期 / 随机超时 / 多数派投票      |        |  主服（树根）                  |
-   |  心跳 / 租约 / Redirect(leader)   |        |    ├─ 子服 A                  |
-   +----------------------------------+        |    │    └─ 孙服 A1             |
-                   ↓                           |    └─ 子服 B                  |
-        选出唯一主服并广播 TreeUpdate            +------------------------------+
+   |  预投票 / 任期 / 随机超时         |        |  主服（树根）                  |
+   |  持久化 term·votedFor / 多数派投票 |        |    ├─ 子服 A                  |
+   |  心跳租约 / 法定人数确认 / Redirect |        |    │    └─ 孙服 A1             |
+   +----------------------------------+        |    └─ 子服 B                  |
+                   ↓                           |                              |
+        选出唯一主服并广播心跳                    +------------------------------+
                                               任意节点写入 → 沿父链上行 / 沿子树下行
 ```
 
-### 2.1 控制面：Raft-lite 选主
+### 2.1 控制面：完整 Raft 风格选主
 
-- 每个节点维护单调递增的 `term`；选举超时在 `ElectionTimeoutMinMs ~ ElectionTimeoutMaxMs` 之间随机取值，先到期者发起投票。
-- 候选者向全部成员请求投票，获得**多数派**（`floor(N / 2) + 1`）即成为主服；主服周期性发送 `Heartbeat` 维持权威，并延长本地租约。
-- 收到更高任期的消息、或长时间收不到主服心跳时，节点主动降级并重新参与选举；主服掉线后其余节点自动选出新主。
-- 非主服收到需要主服处理的控制请求时，返回 `Redirect(leaderId)` 指向当前主服；连接建立后双方交换 `Ready`、表结构与已应用向量。
+- 每个节点明确处于 `Follower`、`PreCandidate`、`Candidate` 或 `Leader` 角色；选举超时在 `ElectionTimeoutMinMs ~ ElectionTimeoutMaxMs` 之间随机取值。
+- **持久化状态**：`term` 与 `votedFor` 在变更前通过原子写落盘到运行数据目录的 `election_state`（`SyncCrypto::writeFileAtomic`），节点重启后先恢复该状态再参与选举。状态文件缺失视为初始状态；文件损坏时记录错误并拒绝发起选举、授予预投票/选票与接受更高任期，不会静默重置为 0。
+- **预投票（PreVote）**：`Follower`/`Candidate`/`PreCandidate` 超时后进入 `PreCandidate`，以 `term + 1` 作为预期任期向全部成员发送 `PreVoteRequest`（携带候选者日志新旧键 `{最近观察到的最大 HLC, 最大已应用/本地 seq}` 与已应用向量），不会修改本地 `term`/`votedFor`，也不落盘。投票者仅在自身不是 `Leader`、且最近 `ElectionTimeoutMinMs` 内没有收到合法 Leader 心跳，同时预期任期大于本地任期、候选者日志键不落后于本地时，才返回携带 `(预期任期, 候选者)` Ed25519 签名的 `PreVoteResponse`；预投票不记录候选者投票记忆。获得多数派预投票后，候选者才以该预期任期发起真实选举（单节点集群可直接进入正式选举并当选）。
+- **正式投票**：`Candidate` 持久化 `{term, votedFor = self}` 并附带自投票证明、日志键与已应用向量发送 `VoteRequest`；投票者校验身份、`nodeId == sourceNode`、候选者自投票证明与日志新旧，收到更高任期时先持久化新任期并退回 `Follower`；同一任期仅投一票，授予前持久化 `{term, candidate}` 并重置选举截止时间，赞成票返回带 `(term, candidate)` 签名的 `VoteResponse`。候选者仅在 `Candidate` 角色统计同任期且签名合法的赞成票，集齐多数派后成为 `Leader`，并把全部 `VoteProof` 附在心跳中广播。
+- **心跳与租约**：`Leader` 周期性广播带法定人数投票证明的 `Heartbeat`；接收方校验 Leader 身份与证明，更高任期先持久化再退回 `Follower` 并接受新主，同任期 `Leader` 忽略外来心跳。`Leader` 在心跳 ack 去重节点数加自身达到多数派后刷新 `lastQuorumAt`；若超过 `Election.LeaseTtlMs` 仍未确认多数派，则记录 `stepped down ... (quorum lost)` 并退回 `Follower`。`isLeader()`、`leaderKnown()`、`leaderId()` 与 Fence 处理等入口都会即时检查租约是否过期。
+- 非主服收到需要主服处理的控制请求时，返回 `Redirect(leaderId)` 指向当前主服；连接建立后双方交换 `Ready`、表结构与已应用向量。`Ready` 只做身份校验，不再改写任期或 Leader 信息，主服发现统一由带证明的 `Heartbeat` 完成。
 - 建议把 `Nodes` 配置为奇数个投票节点，避免偶数节点在分区时无法形成多数派；运行时遇到偶数节点会打印警告。
 
 ### 2.2 数据面：静态脊树与泛洪批分发
@@ -75,7 +78,7 @@
 | `SyncTopology.{h,cpp}` | 静态 B 叉脊树：父/子/邻居/备父/下一跳与最大跳数计算 |
 | `SyncFrame.{h,cpp}` | 帧封装、`Connection`（`asio::strand`、三档优先级发送队列、写定时器、会话加解密） |
 | `SyncLink.{h,cpp}` | 异步 accept/connect、握手、连接表、泛洪/逐跳路由/回复、发送队列与读截止定时器 |
-| `SyncControl.{h,cpp}` | Raft-lite 选举、任期、心跳聚合、裁剪建议、玩家 Fence 的 prepare/promise/grant 协调与持久化 |
+| `SyncControl.{h,cpp}` | 完整 Raft 风格选主（PreVote、持久化 `term`/`votedFor`、日志新旧比较、心跳租约与法定人数确认、主服退位）、心跳聚合、裁剪建议、玩家 Fence 的 prepare/promise/grant 协调与持久化 |
 | `SyncData.{h,cpp}` | `Pack` 验签、按 `(dataset, origin)` 顺序批应用、Merkle 批缓存、向量/缺口请求、快照物化与分页安装、摘要修复、日志裁剪 |
 
 **并发模型**：`io_context` 上运行固定数量的 I/O 线程（`Transport.IoThreads`），每个连接拥有独立 `asio::strand` 串行化读写与回调；验签、批应用、快照落盘等阻塞工作提交到 `asio::thread_pool`（`Transport.WorkerThreads`）。控制面消息在 I/O 线程直接分发，数据面 `Pack` 与快照页在 worker 上处理。每个数据集有独立的串行应用锁（`SyncData::stripeFor`），同一数据集的批应用串行提交。
@@ -263,7 +266,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | 保留字段，仅做正数校验；数据面分发拓扑由 `Spine.Fanout` 决定 |
 | `Election.HeartbeatMs` | `500` | 主服心跳间隔（毫秒） |
 | `Election.ElectionTimeoutMinMs` / `MaxMs` | `1200` / `2400` | 选举超时下限与上限（毫秒） |
-| `Election.LeaseTtlMs` | `3000` | 保留字段，仅做正数校验；当前主服租约由心跳与选举超时维持 |
+| `Election.LeaseTtlMs` | `3000` | 主服租约时长（毫秒）：主服超过该时长未通过心跳 ack 确认多数派即记录 `(quorum lost)` 并退位 |
 | `Journal.RetentionHours` / `MaxEntries` / `OfflineGraceMinutes` | `72` / `200000` / `30` | 变更日志保留小时数、单数据集最大条数（超出时强制裁剪保留最新条数），以及离线节点不阻塞裁剪的宽限分钟数（0 表示离线节点始终阻塞裁剪） |
 | `Transport.BatchBytes` | `262144` | 单个变更批次的字节预算 |
 | `Transport.MaxFrameBytes` | `8388608` | 单个加密帧的最大字节数，超过即拒收 |
@@ -370,12 +373,14 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 
 ### 7.5 控制面身份绑定
 
-- 直连单播消息（`msgId == 0`）的 `sourceNode` 必须等于该连接认证身份 `conn->nodeId`；`VoteRequest` / `VoteResponse` 的 `nodeId` 必须等于 `sourceNode`，`Heartbeat` 的 `nodeId` 与 `leaderId` 必须同时等于 `sourceNode` 且都在 `Nodes` 白名单内；多跳转发按树形转发保留原始 `sourceNode`，并依赖法定人数投票证明与可信节点边界。
+- 直连单播消息（`msgId == 0`）的 `sourceNode` 必须等于该连接认证身份 `conn->nodeId`；`PreVoteRequest` / `PreVoteResponse` / `VoteRequest` / `VoteResponse` 的 `nodeId` 必须等于 `sourceNode` 且候选者/投票者不能是本机，`Heartbeat` 的 `nodeId` 与 `leaderId` 必须同时等于 `sourceNode` 且都在 `Nodes` 白名单内；多跳转发按树形转发保留原始 `sourceNode`，并依赖法定人数投票证明与可信节点边界。
 - `TreeUpdate` 只接受 Leader 自身发出（`leaderId == nodeId == sourceNode`），且边集必须全部落在 `Nodes` 白名单内、无自环、无重复节点、能回溯到 Leader（无环）；非法树不会改写本机的父节点与子节点。
-- 未携带合法法定人数投票证明的 `VoteRequest` / `Heartbeat` / `VoteResponse` term 相对本机跃迁上限为 4（`kMaxTermJump`），超过即拒收，避免恶意节点用超大 term 反复打断合法主服；携带合法法定人数投票证明的 `Heartbeat` 与认证连接的 `Ready` 可以把长期分区或重启后的节点直接提升到更高 term 完成追赶。
+- **持久化选举状态与损坏阻断**：`term` 与 `votedFor` 原子落盘到运行数据目录的 `election_state`；每次升任期、授予选票前先完成持久化再更新内存与回复。文件损坏时记录错误日志并禁止发起选举、批准预投票/正式投票与接受更高任期，避免静默重置为 0 破坏 Raft 选举安全。
+- **预投票边界**：`PreVoteRequest` 的预期任期为 `term + 1`，投票者不修改自身任期与投票状态、不落盘；仅在非 Leader、最近 `ElectionTimeoutMinMs` 内未收到合法 Leader 心跳、预期任期更高且候选者日志键不落后时才签名批准。因此长期分区或重启的落后节点无法通过反复预投票推高全体任期或打断健康主服，只有达到多数派预投票才会进入正式投票。
+- **日志新旧比较**：`PreVoteRequest` / `VoteRequest` 携带 `{最近观察到的最大 HLC, 最大已应用/本地 seq}` 与已应用向量；多来源数据下按该全序键比较，候选者键不小于本地键才视为不落后，避免逐来源支配关系在本地写入场景死锁。
 - `LeaseRequest` 的 `origin` 必须等于连接身份；快照与增量处理中任何依赖 `origin` 的判断都只认 `Nodes` 白名单内的节点。
-- **选举凭证**：`VoteResponse` 的赞成票附带投票者对 `(term, candidate)` 的 Ed25519 签名；候选人集齐法定人数签名后，在 `Heartbeat` / `TreeUpdate` 中附带这些 `VoteProof`。接收方逐票校验投票者在 `Nodes` 白名单内、公钥已钉住、签名绑定当前 `term` 与 `leaderId`，并确认去重后的票数达到法定人数，否则拒收该控制消息并限频告警；仅持单个合法身份的节点无法跳过投票自封 Leader，也无法伪造合法树更新。
-- **健康主服保护**：节点记录最近一次合法 Leader 心跳或树更新的时间（`lastLeaderContact`，自身为主服同样视为活跃）。主服活跃期间收到的 `VoteRequest` 直接拒绝且不提升本地 term；`VoteResponse` 仅在与当前 term 相等时参与计票，较高 term 的响应不再触发退位。伪造高 term 的投票消息无法再把健康主服拉下台。
+- **选举凭证**：`VoteRequest` 必须携带候选者对 `(term, candidate = self)` 的自投票签名；`PreVoteResponse` 与 `VoteResponse` 的赞成票分别附带投票者对 `(预期任期, candidate)` / `(term, candidate)` 的 Ed25519 签名；候选者集齐多数派签名后，在 `Heartbeat` 中附带这些 `VoteProof`。接收方逐票校验投票者在 `Nodes` 白名单内、公钥已配置或钉住、签名绑定当前 `term` 与候选者/Leader 身份，并确认去重后的票数达到法定人数，否则拒收该控制消息并限频告警；仅持单个合法身份的节点无法跳过投票自封 Leader，也无法伪造合法心跳或投票。
+- **租约与降级**：`Leader` 只有在心跳 ack 去重节点数加自身达到多数派后才刷新 `lastQuorumAt`，超过 `Election.LeaseTtlMs` 未确认即退位并记录 `stepped down ... (quorum lost)`；`Ready` 只校验身份，不再携带或改写 term/leader；`VoteResponse` 仅由 `Candidate` 处理，`Leader` 忽略未请求的 `VoteResponse`（即使携带更高任期），`Heartbeat` 则以合法法定人数投票证明为前提，更高任期先持久化再退回 `Follower` 并接受新主。
 
 ## 8. 运维与排查
 
@@ -395,6 +400,8 @@ JSON 数据集不使用上述业务库内系统表，统一存放在 `data/sync/
 关键日志：
 
 - `DatabaseSync node <id> became leader at term <term>`：本节点当选主服；
+- `DatabaseSync node <id> stepped down at term <term> (quorum lost)`：主服在租约期内未确认多数派心跳 ack，主动退位；
+- `DatabaseSync election state file is corrupt`：选举状态文件损坏，节点拒绝发起选举或授票，需人工修复/清理 `election_state`；
 - `DatabaseSync connected to node <id>`：与某节点建立安全连接；
 - `DatabaseSync sending snapshot for dataset '<name>' to node <id>`：日志缺口过大，转为快照补发；
 - `DatabaseSync has an even number of voters (...)`：投票节点为偶数，建议调整为奇数；

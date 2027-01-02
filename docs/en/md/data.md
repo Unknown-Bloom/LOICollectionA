@@ -300,7 +300,7 @@ When you upgrade the plugin version, newly added configuration items are automat
                 "HeartbeatMs": 500, // Leader heartbeat interval (in milliseconds)
                 "ElectionTimeoutMinMs": 1200, // Minimum election timeout (in milliseconds)
                 "ElectionTimeoutMaxMs": 2400, // Maximum election timeout (in milliseconds)
-                "LeaseTtlMs": 3000 // Retained field (leases maintained by heartbeats and election timeouts)
+                "LeaseTtlMs": 3000 // Leader lease timeout (ms; steps down without quorum heartbeat acks)
             },
             "Journal": { // Change journal configuration
                 "RetentionHours": 72, // Journal retention (in hours)
@@ -443,7 +443,7 @@ Since 1.19.0, multiple server instances can form a cluster through `ServerConfig
 | `Nodes` | `[]` | Static cluster member list (`NodeId`, `Address`, `Port`, optional `PublicKey` 64 hex Ed25519 key); missing or `0` `Port` derives `24457 + NodeId - 1`, and a missing local entry is appended automatically |
 | `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite as `data:<db name>` (e.g. `data:settings`, legacy bare names normalized automatically) or `json:cdk` / `json:notice` / `json:script` / `json:playerdata`; keep them consistent across nodes |
 | `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | Maximum depth of the hierarchical distribution tree and maximum children per node |
-| `Election.*` | see example | Heartbeat interval, election timeout bounds, leader lease and tree broadcast period |
+| `Election.*` | see example | Heartbeat interval, election timeout bounds and leader lease duration |
 | `Journal.*` | `72` / `200000` | Journal retention hours and maximum entry count |
 | `Transport.*` | see example | Batch byte budget and maximum frame size |
 | `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | Periodic diagnostics interval, failure/lag alert throttle (seconds), and lag alert threshold (ms) |
