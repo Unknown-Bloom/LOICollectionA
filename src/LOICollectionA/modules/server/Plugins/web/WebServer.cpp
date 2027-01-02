@@ -45,6 +45,7 @@
 #include "LOICollectionA/include/server/Plugins/web/WebDto.h"
 #include "LOICollectionA/include/server/Plugins/web/WebHub.h"
 #include "LOICollectionA/include/server/Plugins/web/WebServer.h"
+#include "LOICollectionA/include/server/Plugins/web/WebStatus.h"
 #include "LOICollectionA/include/server/Plugins/web/WebStore.h"
 
 namespace LOICollection::server::Plugins {
@@ -415,6 +416,12 @@ namespace LOICollection::server::Plugins {
 
         const Config::C_Web& options = this->mImpl->runtime.config.ServerConfig.Plugins.Web;
         auto logger = WebPlugin::getShared()->getLogger();
+        static_cast<void>(collectWebServerStatus(
+            static_cast<long long>(this->mImpl->runtime.config.ServerConfig.DatabaseSync.NodeId),
+            0,
+            0,
+            this->mImpl->runtime.config.ServerConfig.DatabaseSync.Enabled
+        ));
 
         try {
             this->mImpl->assets.load(this->mImpl->runtime.webRoot);

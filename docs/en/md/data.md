@@ -312,7 +312,8 @@ When you upgrade the plugin version, newly added configuration items are automat
                 "data:chat",
                 "data:market",
                 "data:statistics",
-                "data:tpa"
+                "data:tpa",
+                "data:web"
             ],
             "Tree": { // Hierarchical tree distribution configuration
                 "MaxDepth": 3, // Maximum depth of the distribution tree
@@ -465,7 +466,7 @@ Since 1.19.0, multiple server instances can form a cluster through `ServerConfig
 | `HandshakeTimeoutMs` / `MaxConcurrentHandshakes` | `8000` / `64` | Total handshake budget and concurrent handshake limit (64 KiB handshake frame cap against Slowloris/memory amplification) |
 | `HandshakeClockSkewMs` / `MaxHlcSkewMs` | `60000` / `60000` | Handshake timestamp window and remote HLC clock-poisoning guard in ms |
 | `Nodes` | `[]` | Static cluster member list (`NodeId`, `Address`, `Port`, optional `PublicKey` 64 hex Ed25519 key); missing or `0` `Port` derives `24457 + NodeId - 1`, and a missing local entry is appended automatically |
-| `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite as `data:<db name>` (e.g. `data:settings`, legacy bare names normalized automatically) or `json:cdk` / `json:notice` / `json:script` / `json:playerdata`; keep them consistent across nodes |
+| `Datasets` | eight built-in databases | Dataset names to synchronize: built-in SQLite as `data:<db name>` (e.g. `data:settings`, legacy bare names normalized automatically) or `json:cdk` / `json:notice` / `json:script` / `json:playerdata`; keep them consistent across nodes |
 | `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | Retained fields validated as positive; topology is driven by `Spine.Fanout` |
 | `Election.HeartbeatMs` / `ElectionTimeoutMinMs` / `MaxMs` | `500` / `1200` / `2400` | Leader heartbeat interval and randomized election timeout bounds (ms); full Raft-style election uses PreVote, persisted `term`/`votedFor`, and signed vote proofs |
 | `Election.LeaseTtlMs` | `3000` | Leader lease timeout (ms): if quorum heartbeat acks are not confirmed within this window, the leader steps down |

@@ -260,7 +260,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
         { "NodeId": 1, "Address": "127.0.0.1", "Port": 0, "PublicKey": "" }
     ],
     "Datasets": [
-        "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"
+        "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa", "data:web"
     ],
     "Tree": { "MaxDepth": 3, "MaxChildren": 8 },
     "Election": {
@@ -311,7 +311,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
 | `HandshakeClockSkewMs` | `60000` | 握手时间戳允许的最大时钟偏差（毫秒），超窗或重放 nonce 直接拒绝 |
 | `MaxHlcSkewMs` | `60000` | 远端变更批次 HLC 墙钟相对本地时间的最大允许偏移（毫秒），超出视为时钟投毒拒绝入队（0 关闭） |
 | `Nodes` | `[]` | 集群静态成员列表，每项含 `NodeId`、`Address`、`Port` 及可选 `PublicKey`（对端 64 位十六进制 Ed25519 公钥）；`Port` 省略或为 `0` 时按 `24457 + NodeId - 1` 自动推导；未列出本节点时会自动补入（地址取 `BindAddress`，为 `0.0.0.0` 时记为 `127.0.0.1`） |
-| `Datasets` | 七个内置库 | 参与同步的数据集名称：内置 SQLite 数据集为 `data:<数据库文件名去掉 .db>`（如 `data:settings`，旧配置裸名 `settings` 会自动规范化），JSON 数据集填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`（需显式添加，不在默认列表中）；全量复制、不做分片 |
+| `Datasets` | 八个内置库 | 参与同步的数据集名称：内置 SQLite 数据集为 `data:<数据库文件名去掉 .db>`（如 `data:settings`，旧配置裸名 `settings` 会自动规范化），JSON 数据集填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`（需显式添加，不在默认列表中）；全量复制、不做分片 |
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | 保留字段，仅做正数校验；数据面分发拓扑由 `Spine.Fanout` 决定 |
 | `Election.HeartbeatMs` | `500` | 主服心跳间隔（毫秒） |
 | `Election.ElectionTimeoutMinMs` / `MaxMs` | `1200` / `2400` | 选举超时下限与上限（毫秒） |

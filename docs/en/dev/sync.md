@@ -261,7 +261,7 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
         { "NodeId": 1, "Address": "127.0.0.1", "Port": 0, "PublicKey": "" }
     ],
     "Datasets": [
-        "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"
+        "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa", "data:web"
     ],
     "Tree": { "MaxDepth": 3, "MaxChildren": 8 },
     "Election": {
@@ -312,7 +312,7 @@ When a player joins a server for the first time, the `PlayerJoinEvent` callback 
 | `HandshakeClockSkewMs` | `60000` | Maximum allowed handshake timestamp skew in ms; out-of-window timestamps and replayed nonces are rejected |
 | `MaxHlcSkewMs` | `60000` | Maximum allowed wall-clock offset of remote change HLCs in ms; out-of-window batches are rejected to prevent clock poisoning (0 disables) |
 | `Nodes` | `[]` | Static cluster membership; each entry has `NodeId`, `Address`, `Port`, and optional `PublicKey` (64 hex chars of peer Ed25519 key); a missing or `0` `Port` derives `24457 + NodeId - 1`, and a missing local entry is appended automatically (address taken from `BindAddress`; `0.0.0.0` becomes `127.0.0.1`) |
-| `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite datasets as `data:<file stem>` (e.g. `data:settings`; legacy bare names like `settings` are normalized automatically), JSON datasets as `json:cdk` / `json:notice` / `json:script` / `json:playerdata` (must be added explicitly; not in defaults); replicated in full without sharding |
+| `Datasets` | eight built-in databases | Dataset names to synchronize: built-in SQLite datasets as `data:<file stem>` (e.g. `data:settings`; legacy bare names like `settings` are normalized automatically), JSON datasets as `json:cdk` / `json:notice` / `json:script` / `json:playerdata` (must be added explicitly; not in defaults); replicated in full without sharding |
 | `Tree.MaxDepth` / `Tree.MaxChildren` | `3` / `8` | Retained fields, only validated as positive; the data-plane topology is driven by `Spine.Fanout` |
 | `Election.HeartbeatMs` | `500` | Leader heartbeat interval (milliseconds) |
 | `Election.ElectionTimeoutMinMs` / `MaxMs` | `1200` / `2400` | Lower and upper bounds of the election timeout (milliseconds) |

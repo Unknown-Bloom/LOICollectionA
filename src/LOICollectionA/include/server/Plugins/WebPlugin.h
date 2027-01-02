@@ -68,6 +68,10 @@ namespace LOICollection::server::Plugins {
 
         LOICOLLECTION_A_NDAPI bool isValid();
 
+        LOICOLLECTION_A_NDAPI long long getNodeId() const;
+
+        LOICOLLECTION_A_NDAPI long long getUptimeSeconds() const;
+
     public:
         LOICOLLECTION_A_NDAPI bool isPlayerOnline(const std::string& uuid) const;
 

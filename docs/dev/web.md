@@ -95,22 +95,26 @@
 
 ## 数据表
 
-`DataPath/web.db`（独立于 `settings.db`，不参与 `DatabaseSync`）：
+`DataPath/web.db`（默认通过 `data:web` 参与 `DatabaseSync`，用于多节点共享绑定码、会话、幂等与待领取队列）：
 
 | 表 | 说明 |
 | --- | --- |
 | `WebBind` | 一次性绑定码摘要、玩家、过期时间 |
 | `WebSession` | 会话令牌摘要、玩家、创建/过期/最后活跃时间 |
 | `WebIdempotency` | 幂等键、动作、状态、缓存响应、TTL |
-| `WebDelivery` | 网页购买待领取物品 |
+| `WebDelivery` | 网页购买待领取物品，`node_id` 标明由哪个节点在玩家下次加入时发放 |
+| `WebNodePresence` | 各节点在线玩家与心跳时间，用于将购买目标路由到玩家所在节点 |
 
-`TimerManager` 每 5 分钟清理过期绑定码、会话与幂等记录，并断开过期会话的 WebSocket。
+- 总览接口返回当前节点号、玩家所在节点号（在线时）以及 CPU/内存占用、运行时间、在线人数等服务器状态。
+- 网页购买会优先把 `node_id` 写为玩家当前在线节点（本地在线或通过 `WebNodePresence` 判断），玩家不在线时写为当前处理请求的节点；只有 `node_id` 匹配的节点会在玩家加入时执行发放。
+- `TimerManager` 每 5 分钟清理过期绑定码、会话与幂等记录，并断开过期会话的 WebSocket。
 
 ## 测试
 
 - `tests/server/modules/Plugins/WebStoreTest.cpp`：绑定码生命周期、会话淘汰与清理、幂等状态机、待领取队列。
 - `tests/server/modules/Plugins/WebAuthTest.cpp`：校验函数、绑定/会话流程、Host/Origin 判定。
 - `tests/server/modules/Plugins/WebHubTest.cpp`：聊天环形缓冲、游标分页与广播事件。
+- `tests/server/modules/Plugins/WebStatusTest.cpp`：服务器状态采集与边界值。
 - `tests/server/modules/Plugins/WebRateLimiterTest.cpp`：令牌桶阈值、时间窗与 LRU 上限。
 - `tests/server/modules/Plugins/WebDtoTest.cpp`：严格 JSON 字段校验与统一错误包序列化。
 - `tests/server/modules/Plugins/WebDispatchTest.cpp`：游戏线程超时与停止完成结果槽。

@@ -95,22 +95,26 @@ Transfers and purchases require `Idempotency-Key` (`[A-Za-z0-9_-]{8,64}`). State
 
 ## Data tables
 
-`DataPath/web.db` (separate from `settings.db`, excluded from `DatabaseSync`):
+`DataPath/web.db` (participates in `DatabaseSync` via `data:web` by default to share bind codes, sessions, idempotency and deliveries across nodes):
 
 | Table | Description |
 | --- | --- |
 | `WebBind` | One-time bind code digest, player, expiry |
 | `WebSession` | Session token digest, player, created/expired/last seen |
 | `WebIdempotency` | Idempotency key, action, state, cached response, TTL |
-| `WebDelivery` | Queued web purchase items |
+| `WebDelivery` | Queued web purchase items; `node_id` marks which node delivers on next join |
+| `WebNodePresence` | Online players and heartbeat per node, used to route purchases to the player's node |
 
-`TimerManager` purges expired bind codes, sessions and idempotency records every 5 minutes, closing WebSocket connections for expired sessions.
+- The overview endpoint returns the current node id, the player's node id when online, CPU/memory usage, uptime and online count.
+- Web purchases target the player's current online node when known (local or via `WebNodePresence`), otherwise the node handling the request; only the node matching `node_id` delivers on player join.
+- `TimerManager` purges expired bind codes, sessions and idempotency records every 5 minutes, closing WebSocket connections for expired sessions.
 
 ## Tests
 
 - `tests/server/modules/Plugins/WebStoreTest.cpp`: bind lifecycle, session eviction/purge, idempotency state machine, delivery queue.
 - `tests/server/modules/Plugins/WebAuthTest.cpp`: validation helpers, bind/session flow, Host/Origin checks.
 - `tests/server/modules/Plugins/WebHubTest.cpp`: chat ring buffer, cursor pagination and broadcast events.
+- `tests/server/modules/Plugins/WebStatusTest.cpp`: server status collection and boundary values.
 - `tests/server/modules/Plugins/WebRateLimiterTest.cpp`: token bucket thresholds, time windows and LRU cap.
 - `tests/server/modules/Plugins/WebDtoTest.cpp`: strict JSON field validation and error envelope serialization.
 - `tests/server/modules/Plugins/WebDispatchTest.cpp`: game-thread timeout and stop completion.

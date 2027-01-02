@@ -312,7 +312,8 @@
                 "data:chat",
                 "data:market",
                 "data:statistics",
-                "data:tpa"
+                "data:tpa",
+                "data:web"
             ],
             "Tree": { // 分层树形分发配置
                 "MaxDepth": 3, // 分发树最大深度
@@ -466,7 +467,7 @@
 | `HandshakeTimeoutMs` / `MaxConcurrentHandshakes` | `8000` / `64` | 握手总超时预算与最大并发握手数（握手帧硬上限 64 KiB，防 Slowloris 与内存放大） |
 | `HandshakeClockSkewMs` / `MaxHlcSkewMs` | `60000` / `60000` | 握手时间戳窗口与远端 HLC 防时钟投毒偏移上限（毫秒） |
 | `Nodes` | `[]` | 集群静态成员列表（`NodeId`、`Address`、`Port`、可选 `PublicKey` 64 位 hex Ed25519 公钥）；`Port` 省略或为 `0` 时按 `24457 + NodeId - 1` 自动推导，未列出本节点时自动补入 |
-| `Datasets` | 七个内置库 | 参与同步的数据集名：内置 SQLite 填 `data:<数据库名>`（如 `data:settings`，旧配置裸名会自动规范化），JSON 填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`，各节点应保持一致 |
+| `Datasets` | 八个内置库 | 参与同步的数据集名：内置 SQLite 填 `data:<数据库名>`（如 `data:settings`，旧配置裸名会自动规范化），JSON 填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`，各节点应保持一致 |
 | `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | 保留字段，仅做正数校验；实际拓扑由 `Spine.Fanout` 决定 |
 | `Election.HeartbeatMs` / `ElectionTimeoutMinMs` / `MaxMs` | `500` / `1200` / `2400` | 主服心跳间隔与随机选举超时上下限（毫秒）；完整 Raft 风格选主使用 PreVote、持久化 `term`/`votedFor` 与投票证明 |
 | `Election.LeaseTtlMs` | `3000` | 主服租约时长（毫秒）：超过该时长未通过心跳 ack 确认多数派则退位 |

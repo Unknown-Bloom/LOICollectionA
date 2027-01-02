@@ -101,6 +101,9 @@ namespace LOICollection::server::Plugins {
         std::string mLastPresence;
         std::atomic<bool> mRankingsDirty{ true };
         std::atomic<long long> mLastRankingRefresh{ 0 };
+        std::atomic<long long> mNodeId{ 1 };
+        std::chrono::steady_clock::time_point mStartedAt{};
+        std::chrono::steady_clock::time_point mLastPresenceWrite{};
 
         Impl() : mTimerManager(std::make_shared<TimerManager>(ll::thread::ServerThreadExecutor::getDefault())) {}
     };
@@ -131,6 +134,18 @@ namespace LOICollection::server::Plugins {
         return this->mImpl->mLoaded.load(std::memory_order_acquire)
             && this->mImpl->mServer
             && this->mImpl->mServer->isRunning();
+    }
+
+    long long WebPlugin::getNodeId() const {
+        return this->mImpl->mNodeId.load(std::memory_order_relaxed);
+    }
+
+    long long WebPlugin::getUptimeSeconds() const {
+        if (this->mImpl->mStartedAt.time_since_epoch().count() == 0)
+            return 0;
+        return std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - this->mImpl->mStartedAt
+        ).count();
     }
 
     bool WebPlugin::isPlayerOnline(const std::string& uuid) const {
@@ -175,6 +190,12 @@ namespace LOICollection::server::Plugins {
             });
         }
 
+        int onlineCount = static_cast<int>(names.size());
+        std::vector<std::string> presenceUuids;
+        presenceUuids.reserve(uuids.size());
+        for (const auto& uuid : uuids)
+            presenceUuids.push_back(uuid);
+
         std::string presenceKey;
         {
             std::unique_lock lock(this->mImpl->mSnapshotMutex);
@@ -186,9 +207,25 @@ namespace LOICollection::server::Plugins {
                 presenceKey += "|" + name;
         }
 
-        if (presenceKey != this->mImpl->mLastPresence) {
+        bool changed = presenceKey != this->mImpl->mLastPresence;
+        if (changed) {
             this->mImpl->mLastPresence = presenceKey;
             this->broadcastPresence();
+        }
+
+        auto nowSteady = std::chrono::steady_clock::now();
+        bool heartbeat = this->mImpl->mLastPresenceWrite.time_since_epoch().count() == 0
+            || nowSteady - this->mImpl->mLastPresenceWrite >= std::chrono::seconds(10);
+        if ((changed || heartbeat) && this->mImpl->mStore) {
+            auto written = this->mImpl->mStore->updateNodePresence(
+                this->mImpl->mNodeId.load(std::memory_order_relaxed),
+                onlineCount,
+                presenceUuids,
+                SystemUtils::getEpochSeconds()
+            );
+            if (!written.has_value() && this->mImpl->logger)
+                written.error().log(*this->mImpl->logger);
+            this->mImpl->mLastPresenceWrite = nowSteady;
         }
     }
 
@@ -279,9 +316,9 @@ namespace LOICollection::server::Plugins {
             return false;
         }
 
-        void processDeliveries(WebStore& store, Player& player, observer<ll::io::Logger> logger) {
+        void processDeliveries(WebStore& store, Player& player, observer<ll::io::Logger> logger, long long nodeId) {
             std::string uuid = player.getUuid().asString();
-            auto deliveries = store.listDeliveries(uuid);
+            auto deliveries = store.listDeliveries(uuid, nodeId);
             if (!deliveries.has_value()) {
                 if (logger)
                     deliveries.error().log(*logger);
@@ -348,7 +385,12 @@ namespace LOICollection::server::Plugins {
             this->mImpl->mRankingsDirty.store(true, std::memory_order_relaxed);
             this->refreshPresence();
             if (this->mImpl->mStore)
-                WebPluginDetail::processDeliveries(*this->mImpl->mStore, event.self(), this->mImpl->logger.get());
+                WebPluginDetail::processDeliveries(
+                    *this->mImpl->mStore,
+                    event.self(),
+                    this->mImpl->logger.get(),
+                    this->mImpl->mNodeId.load(std::memory_order_relaxed)
+                );
         });
         this->mImpl->PlayerDisconnectEventListener = eventBus.emplaceListener<ll::event::PlayerDisconnectEvent>([this](ll::event::PlayerDisconnectEvent& event) mutable -> void {
             if (event.self().isSimulatedPlayer())
@@ -437,7 +479,8 @@ namespace LOICollection::server::Plugins {
     }
 
     ll::Expected<bool> WebPlugin::load() {
-        if (!ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get().ServerConfig.Plugins.Web.ModuleEnabled)
+        auto config = ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get();
+        if (!config.ServerConfig.Plugins.Web.ModuleEnabled)
             return false;
 
         auto dataPath = std::filesystem::path(ServiceProvider::getInstance().getService<std::string>("DataPath")->data());
@@ -447,7 +490,7 @@ namespace LOICollection::server::Plugins {
             return ll::makeStringError(localDb.error().message());
         this->mImpl->db = std::move(localDb.value());
         this->mImpl->logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
-        this->mImpl->options = ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get().ServerConfig.Plugins.Web;
+        this->mImpl->options = config.ServerConfig.Plugins.Web;
 
         this->mImpl->mStore = std::make_shared<WebStore>(this->mImpl->db, this->mImpl->logger);
         this->mImpl->mAuth = std::make_shared<WebAuth>(this->mImpl->mStore.get(), this->mImpl->options, this->mImpl->logger);
@@ -456,6 +499,9 @@ namespace LOICollection::server::Plugins {
         this->mImpl->mLimiter = std::make_shared<WebRateLimiter>(1024);
         this->mImpl->mRankingsDirty.store(true, std::memory_order_relaxed);
         this->mImpl->mLastRankingRefresh.store(0, std::memory_order_relaxed);
+        this->mImpl->mNodeId.store(static_cast<long long>(config.ServerConfig.DatabaseSync.NodeId), std::memory_order_relaxed);
+        this->mImpl->mStartedAt = std::chrono::steady_clock::now();
+        this->mImpl->mLastPresenceWrite = {};
         this->mImpl->mLastPresence.clear();
         this->mImpl->mLoaded.store(true, std::memory_order_release);
 
@@ -562,6 +608,12 @@ namespace LOICollection::server::Plugins {
         this->mImpl->mRegistered.store(false, std::memory_order_release);
         this->mImpl->mLoaded.store(false, std::memory_order_release);
 
+        if (this->mImpl->mStore) {
+            auto removed = this->mImpl->mStore->deleteNodePresence(this->mImpl->mNodeId.load(std::memory_order_relaxed));
+            if (!removed.has_value() && this->mImpl->logger)
+                removed.error().log(*this->mImpl->logger);
+        }
+
         this->mImpl->mDispatch.reset();
         this->mImpl->mHub.reset();
         this->mImpl->mAuth.reset();
@@ -571,6 +623,8 @@ namespace LOICollection::server::Plugins {
         this->mImpl->options = {};
         this->mImpl->mRankingsDirty.store(true, std::memory_order_relaxed);
         this->mImpl->mLastRankingRefresh.store(0, std::memory_order_relaxed);
+        this->mImpl->mLastPresenceWrite = {};
+        this->mImpl->mStartedAt = {};
         this->mImpl->mLastPresence.clear();
 
         return true;

@@ -226,6 +226,7 @@ TEST_F(WebStoreTest, DeliveryQueueOrdering) {
     first.itemData = "{Count:1}";
     first.source = "listing1";
     first.createdAt = 200;
+    first.nodeId = 2;
 
     WebDelivery second = first;
     second.id = "d2";
@@ -239,6 +240,15 @@ TEST_F(WebStoreTest, DeliveryQueueOrdering) {
     ASSERT_EQ(listed->size(), 2u);
     EXPECT_EQ(listed->at(0).id, "d2");
     EXPECT_EQ(listed->at(1).id, "d1");
+    EXPECT_EQ(listed->at(0).nodeId, 2);
+
+    auto local = this->mStore->listDeliveries("u1", 2);
+    ASSERT_TRUE(local.has_value());
+    EXPECT_EQ(local->size(), 2u);
+
+    auto remote = this->mStore->listDeliveries("u1", 3);
+    ASSERT_TRUE(remote.has_value());
+    EXPECT_TRUE(remote->empty());
 
     ASSERT_TRUE(this->mStore->deleteDelivery("d2").has_value());
     auto after = this->mStore->listDeliveries("u1");
@@ -249,4 +259,35 @@ TEST_F(WebStoreTest, DeliveryQueueOrdering) {
     auto other = this->mStore->listDeliveries("u2");
     ASSERT_TRUE(other.has_value());
     EXPECT_TRUE(other->empty());
+}
+
+TEST_F(WebStoreTest, NodePresenceRouting) {
+    ASSERT_TRUE(this->mStore->updateNodePresence(2, 1, { "uuid-a" }, 100).has_value());
+    ASSERT_TRUE(this->mStore->updateNodePresence(3, 1, { "uuid-b" }, 120).has_value());
+
+    auto nodeA = this->mStore->findOnlineNode("uuid-a", 90);
+    ASSERT_TRUE(nodeA.has_value());
+    EXPECT_EQ(nodeA.value(), 2);
+
+    auto nodeB = this->mStore->findOnlineNode("uuid-b", 90);
+    ASSERT_TRUE(nodeB.has_value());
+    EXPECT_EQ(nodeB.value(), 3);
+
+    auto stale = this->mStore->findOnlineNode("uuid-a", 101);
+    ASSERT_TRUE(stale.has_value());
+    EXPECT_EQ(stale.value(), 0);
+
+    auto unknown = this->mStore->findOnlineNode("missing", 90);
+    ASSERT_TRUE(unknown.has_value());
+    EXPECT_EQ(unknown.value(), 0);
+
+    ASSERT_TRUE(this->mStore->updateNodePresence(2, 0, {}, 130).has_value());
+    auto gone = this->mStore->findOnlineNode("uuid-a", 90);
+    ASSERT_TRUE(gone.has_value());
+    EXPECT_EQ(gone.value(), 0);
+
+    ASSERT_TRUE(this->mStore->deleteNodePresence(3).has_value());
+    auto deleted = this->mStore->findOnlineNode("uuid-b", 90);
+    ASSERT_TRUE(deleted.has_value());
+    EXPECT_EQ(deleted.value(), 0);
 }

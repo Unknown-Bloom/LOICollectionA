@@ -199,6 +199,7 @@ class WebPurchaseData : public oatpp::DTO {
     DTO_FIELD(Int64, price);
     DTO_FIELD(Int64, balance);
     DTO_FIELD(Boolean, queued) = true;
+    DTO_FIELD(Int64, nodeId);
 };
 
 class WebPurchaseResponse : public oatpp::DTO {
@@ -304,6 +305,19 @@ class WebStoreRankingResponse : public oatpp::DTO {
     DTO_FIELD(Object<WebStoreRankingData>, data);
 };
 
+class WebServerStatusData : public oatpp::DTO {
+    DTO_INIT(WebServerStatusData, DTO)
+    DTO_FIELD(Int64, nodeId);
+    DTO_FIELD(Int64, playerNodeId);
+    DTO_FIELD(Float64, cpuPercent);
+    DTO_FIELD(Float64, memoryPercent);
+    DTO_FIELD(Float64, memoryUsedMb);
+    DTO_FIELD(Float64, memoryTotalMb);
+    DTO_FIELD(Int64, uptimeSeconds);
+    DTO_FIELD(Int32, onlinePlayers);
+    DTO_FIELD(Boolean, syncEnabled) = false;
+};
+
 class WebOverviewData : public oatpp::DTO {
     DTO_INIT(WebOverviewData, DTO)
     DTO_FIELD(Int64, balance);
@@ -312,6 +326,7 @@ class WebOverviewData : public oatpp::DTO {
     DTO_FIELD(Int32, rankTotal);
     DTO_FIELD(Int32, online);
     DTO_FIELD(List<Object<WebLedgerEntry>>, recentLedger);
+    DTO_FIELD(Object<WebServerStatusData>, server);
 };
 
 class WebOverviewResponse : public oatpp::DTO {

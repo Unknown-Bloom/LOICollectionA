@@ -63,6 +63,22 @@
       hour: '2-digit',
       minute: '2-digit',
     }).format(new Date(Number(seconds || 0) * 1000));
+  const formatMb = (mb) => {
+    const value = Number(mb || 0);
+    if (value >= 1024) return `${(value / 1024).toFixed(1)} GB`;
+    return `${value.toFixed(0)} MB`;
+  };
+  const formatUptime = (seconds) => {
+    let total = Math.max(0, Math.floor(Number(seconds || 0)));
+    const days = Math.floor(total / 86400);
+    total %= 86400;
+    const hours = Math.floor(total / 3600);
+    total %= 3600;
+    const minutes = Math.floor(total / 60);
+    if (days > 0) return `${days}d ${hours}h`;
+    if (hours > 0) return `${hours}h ${minutes}m`;
+    return `${minutes}m`;
+  };
   const colorClass = (name) => {
     let hash = 0;
     for (const ch of String(name || '?')) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
@@ -418,6 +434,42 @@
 ${transferForm('ov')}
 </section>`
         : '';
+      const server = data.server || {};
+      const nodeId = Number(server.nodeId || 0);
+      const playerNodeId = Number(server.playerNodeId || 0);
+      let playerNodeText = t('overview.playerNodeOffline');
+      if (playerNodeId > 0) {
+        playerNodeText =
+          playerNodeId === nodeId
+            ? t('overview.playerNodeHere', playerNodeId)
+            : t('overview.playerNodeOther', playerNodeId);
+      }
+      const serverCard = `<section class="card server-card">
+<div class="card-head">
+<div><div class="card-title">${esc(t('overview.server'))}</div><div class="card-sub">${esc(t('overview.serverSub', nodeId))}</div></div>
+<span class="tag ${server.syncEnabled ? 'tag-green' : 'tag-gray'}">${esc(t(server.syncEnabled ? 'overview.syncOn' : 'overview.syncOff'))}</span>
+</div>
+<div class="card-body server-grid">
+<div class="server-metric">
+<span class="server-label">${esc(t('overview.cpu'))}</span>
+<b>${esc((Number(server.cpuPercent) || 0).toFixed(1))}%</b>
+</div>
+<div class="server-metric">
+<span class="server-label">${esc(t('overview.memory'))}</span>
+<b>${esc((Number(server.memoryPercent) || 0).toFixed(1))}%</b>
+<span class="server-sub">${esc(formatMb(server.memoryUsedMb))} / ${esc(formatMb(server.memoryTotalMb))}</span>
+</div>
+<div class="server-metric">
+<span class="server-label">${esc(t('overview.uptime'))}</span>
+<b>${esc(formatUptime(server.uptimeSeconds))}</b>
+</div>
+<div class="server-metric">
+<span class="server-label">${esc(t('overview.node'))}</span>
+<b>#${esc(nodeId || '-')}</b>
+<span class="server-sub">${esc(playerNodeText)}</span>
+</div>
+</div>
+</section>`;
       view.innerHTML = `${pageHead(t('overview.title'), t('overview.sub'))}
 <section class="stat-grid">
 <article class="card stat">
@@ -436,6 +488,7 @@ ${transferForm('ov')}
 <div class="stat-foot">${esc(t('overview.rankOf', data.rank > 0 ? data.rank : '-', data.rankTotal || 0))}</div>
 </article>
 </section>
+${serverCard}
 <div class="two-col">
 <section class="card">
 <div class="card-head"><div><div class="card-title">${esc(t('overview.recent'))}</div></div><a class="card-link" href="#/wallet">${esc(t('nav.wallet'))}</a></div>
@@ -704,12 +757,13 @@ ${transferForm('wl')}
   }
   async function buyListing(item) {
     try {
-      await api(`/api/market/items/${encodeURIComponent(item.id)}/buy`, {
+      const result = await api(`/api/market/items/${encodeURIComponent(item.id)}/buy`, {
         method: 'POST',
         headers: { 'Idempotency-Key': idemKey() },
         body: {},
       });
-      toast(t('market.buySuccess'), 'ok');
+      const nodeId = result && Number(result.nodeId);
+      toast(nodeId ? `${t('market.buySuccess')} ${t('market.buyNode', nodeId)}` : t('market.buySuccess'), 'ok');
       loadMarket(true);
       loadOverviewQuietly();
     } catch (err) {

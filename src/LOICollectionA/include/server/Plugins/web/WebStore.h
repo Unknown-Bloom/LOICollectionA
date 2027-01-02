@@ -52,6 +52,7 @@ namespace LOICollection::server::Plugins {
         std::string itemData;
         std::string source;
         long long createdAt = 0;
+        long long nodeId = 0;
     };
 
     class WebStore {
@@ -92,9 +93,15 @@ namespace LOICollection::server::Plugins {
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> enqueueDelivery(const WebDelivery& delivery);
 
-        LOICOLLECTION_A_NDAPI ll::Expected<std::vector<WebDelivery>> listDeliveries(const std::string& uuid);
+        LOICOLLECTION_A_NDAPI ll::Expected<std::vector<WebDelivery>> listDeliveries(const std::string& uuid, long long nodeId = 0);
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> deleteDelivery(const std::string& id);
+
+        LOICOLLECTION_A_NDAPI ll::Expected<void> updateNodePresence(long long nodeId, int online, const std::vector<std::string>& playerUuids, long long now);
+
+        LOICOLLECTION_A_NDAPI ll::Expected<void> deleteNodePresence(long long nodeId);
+
+        LOICOLLECTION_A_NDAPI ll::Expected<long long> findOnlineNode(const std::string& uuid, long long minUpdatedAt);
 
     private:
         bool isValid() const;

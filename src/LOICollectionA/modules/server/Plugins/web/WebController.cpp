@@ -38,6 +38,7 @@
 #include "LOICollectionA/include/server/Plugins/web/WebDto.h"
 #include "LOICollectionA/include/server/Plugins/web/WebHub.h"
 #include "LOICollectionA/include/server/Plugins/web/WebServer.h"
+#include "LOICollectionA/include/server/Plugins/web/WebStatus.h"
 #include "LOICollectionA/include/server/Plugins/web/WebStore.h"
 
 namespace LOICollection::server::Plugins {
@@ -140,7 +141,27 @@ namespace LOICollection::server::Plugins {
             int rankTotal = 0;
             int online = 0;
             std::vector<WalletLedgerEntry> recent;
+            WebServerStatus server;
         };
+
+        long long localNodeId(const WebRuntime& runtime) {
+            return runtime.plugin
+                ? runtime.plugin->getNodeId()
+                : static_cast<long long>(runtime.config.ServerConfig.DatabaseSync.NodeId);
+        }
+
+        long long resolvePlayerNode(const WebRuntime& runtime, const std::string& uuid) {
+            long long local = localNodeId(runtime);
+            if (auto level = ll::service::getLevel(); level && level->getPlayer(mce::UUID::fromString(uuid)))
+                return local;
+
+            if (runtime.store) {
+                auto found = runtime.store->findOnlineNode(uuid, SystemUtils::getEpochSeconds() - 30);
+                if (found.has_value() && found.value() > 0)
+                    return found.value();
+            }
+            return 0;
+        }
 
         struct BankPayload {
             long long balance = 0;
@@ -583,6 +604,13 @@ namespace LOICollection::server::Plugins {
                 if (runtime.plugin)
                     payload.online = runtime.plugin->getOnlineCount();
 
+                payload.server = collectWebServerStatus(
+                    WebControllerDetail::localNodeId(runtime),
+                    payload.online,
+                    runtime.plugin ? runtime.plugin->getUptimeSeconds() : 0,
+                    runtime.config.ServerConfig.DatabaseSync.Enabled
+                );
+                payload.server.playerNodeId = WebControllerDetail::resolvePlayerNode(runtime, uuid);
                 return WebControllerDetail::dispatchPayload(std::move(payload));
             });
             return nullptr;
@@ -603,6 +631,17 @@ namespace LOICollection::server::Plugins {
             for (const auto& entry : payload.recent)
                 recent->push_back(WebControllerDetail::ledgerEntryDto(entry));
 
+            auto server = WebServerStatusData::createShared();
+            server->nodeId = payload.server.nodeId;
+            server->playerNodeId = payload.server.playerNodeId;
+            server->cpuPercent = payload.server.cpuPercent;
+            server->memoryPercent = payload.server.memoryPercent;
+            server->memoryUsedMb = payload.server.memoryUsedMb;
+            server->memoryTotalMb = payload.server.memoryTotalMb;
+            server->uptimeSeconds = payload.server.uptimeSeconds;
+            server->onlinePlayers = payload.server.onlinePlayers;
+            server->syncEnabled = payload.server.syncEnabled;
+
             auto data = WebOverviewData::createShared();
             data->balance = payload.balance;
             data->bank = bank;
@@ -610,6 +649,7 @@ namespace LOICollection::server::Plugins {
             data->rankTotal = payload.rankTotal;
             data->online = payload.online;
             data->recentLedger = recent;
+            data->server = server;
 
             auto dto = WebOverviewResponse::createShared();
             dto->ok = true;
@@ -1111,6 +1151,10 @@ namespace LOICollection::server::Plugins {
                 }
 
                 const auto& purchase = purchased.value();
+                long long targetNode = WebControllerDetail::resolvePlayerNode(runtime, uuid);
+                if (targetNode <= 0)
+                    targetNode = WebControllerDetail::localNodeId(runtime);
+
                 std::string deliveryId = WebControllerDetail::randomDeliveryId();
                 WebDelivery delivery;
                 delivery.id = deliveryId;
@@ -1119,6 +1163,7 @@ namespace LOICollection::server::Plugins {
                 delivery.itemData = purchase.itemData;
                 delivery.source = id;
                 delivery.createdAt = now;
+                delivery.nodeId = targetNode;
 
                 if (runtime.store) {
                     auto queued = runtime.store->enqueueDelivery(delivery);
@@ -1140,6 +1185,7 @@ namespace LOICollection::server::Plugins {
                 data->price = purchase.price;
                 data->balance = balance;
                 data->queued = true;
+                data->nodeId = targetNode;
 
                 auto response = WebPurchaseResponse::createShared();
                 response->ok = true;
@@ -1154,13 +1200,14 @@ namespace LOICollection::server::Plugins {
                         { "itemName", purchase.itemName },
                         { "price", purchase.price },
                         { "time", now },
+                        { "nodeId", targetNode },
                     };
                     runtime.hub->sendToUuid(uuid, "delivery.queued", event.dump());
                 }
 
                 if (runtime.plugin && runtime.plugin->getLogger())
-                    runtime.plugin->getLogger()->info("Web market purchase: buyer={} listing={} item={} price={} delivery={}",
-                        name, id, purchase.itemName, purchase.price, deliveryId);
+                    runtime.plugin->getLogger()->info("Web market purchase: buyer={} listing={} item={} price={} delivery={} node={}",
+                        name, id, purchase.itemName, purchase.price, deliveryId, targetNode);
 
                 return WebControllerDetail::dispatchBody(std::move(responseBody));
             });

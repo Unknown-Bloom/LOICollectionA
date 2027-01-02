@@ -59,7 +59,26 @@ namespace LOICollection::server::Plugins {
             record.itemData = fieldOf(row, "item_data");
             record.source = fieldOf(row, "source");
             record.createdAt = longOf(row, "created_at");
+            record.nodeId = longOf(row, "node_id");
             return record;
+        }
+
+        bool containsLine(const std::string& text, const std::string& needle) {
+            if (text.empty() || needle.empty())
+                return false;
+
+            size_t start = 0;
+            while (start <= text.size()) {
+                size_t end = text.find('\n', start);
+                if (end == std::string::npos)
+                    end = text.size();
+                if (text.compare(start, end - start, needle) == 0)
+                    return true;
+                if (end == text.size())
+                    break;
+                start = end + 1;
+            }
+            return false;
         }
     }
 
@@ -72,6 +91,7 @@ namespace LOICollection::server::Plugins {
         std::optional<WebSessionTable> session;
         std::optional<WebIdempotencyTable> idempotency;
         std::optional<WebDeliveryTable> delivery;
+        std::optional<WebNodePresenceTable> presence;
 
         Impl(std::shared_ptr<BlockRepository> db_, std::shared_ptr<ll::io::Logger> logger_)
             : db(std::move(db_)), logger(std::move(logger_)) {}
@@ -87,7 +107,8 @@ namespace LOICollection::server::Plugins {
             && this->mImpl->bind.has_value()
             && this->mImpl->session.has_value()
             && this->mImpl->idempotency.has_value()
-            && this->mImpl->delivery.has_value();
+            && this->mImpl->delivery.has_value()
+            && this->mImpl->presence.has_value();
     }
 
     ll::Expected<void> WebStore::createTables() {
@@ -107,8 +128,12 @@ namespace LOICollection::server::Plugins {
                 this->mImpl->idempotency.emplace(std::move(table));
                 return WebDeliveryTable::open(*this->mImpl->db, "WebDelivery");
             })
-            .transform([this](WebDeliveryTable table) -> void {
+            .and_then([this](WebDeliveryTable table) -> ll::Expected<WebNodePresenceTable> {
                 this->mImpl->delivery.emplace(std::move(table));
+                return WebNodePresenceTable::open(*this->mImpl->db, "WebNodePresence");
+            })
+            .transform([this](WebNodePresenceTable table) -> void {
+                this->mImpl->presence.emplace(std::move(table));
             });
     }
 
@@ -384,10 +409,11 @@ namespace LOICollection::server::Plugins {
             .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.id, WebDeliveryCol::item_data, record.itemData); })
             .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.id, WebDeliveryCol::source, record.source); })
             .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.id, WebDeliveryCol::created_at, record.createdAt); })
+            .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.id, WebDeliveryCol::node_id, record.nodeId); })
             .and_then([&batch]() -> ll::Expected<void> { return batch.commit().transform([](bool) -> void {}); });
     }
 
-    ll::Expected<std::vector<WebDelivery>> WebStore::listDeliveries(const std::string& uuid) {
+    ll::Expected<std::vector<WebDelivery>> WebStore::listDeliveries(const std::string& uuid, long long nodeId) {
         if (!this->isValid())
             return ll::makeStringError("web store is not available");
 
@@ -401,8 +427,12 @@ namespace LOICollection::server::Plugins {
 
         std::vector<WebDelivery> result;
         result.reserve(rows->size());
-        for (const auto& [key, row] : rows.value())
-            result.push_back(WebStoreDetail::toDelivery(key, row));
+        for (const auto& [key, row] : rows.value()) {
+            WebDelivery record = WebStoreDetail::toDelivery(key, row);
+            if (nodeId > 0 && record.nodeId != 0 && record.nodeId != nodeId)
+                continue;
+            result.push_back(std::move(record));
+        }
 
         std::sort(result.begin(), result.end(), [](const WebDelivery& left, const WebDelivery& right) {
             if (left.createdAt != right.createdAt)
@@ -420,5 +450,75 @@ namespace LOICollection::server::Plugins {
         std::lock_guard lock(this->mImpl->mutex);
 
         return this->mImpl->delivery->del(id);
+    }
+
+    ll::Expected<void> WebStore::updateNodePresence(long long nodeId, int online, const std::vector<std::string>& playerUuids, long long now) {
+        if (!this->isValid())
+            return ll::makeStringError("web store is not available");
+
+        std::lock_guard lock(this->mImpl->mutex);
+
+        std::string players;
+        for (const auto& uuid : playerUuids) {
+            if (uuid.empty())
+                continue;
+            if (!players.empty())
+                players.push_back('\n');
+            players += uuid;
+        }
+
+        std::string key = std::to_string(nodeId);
+        auto tx = this->mImpl->presence->tx();
+        if (!tx.has_value())
+            return ll::Unexpected(tx.error());
+
+        auto& batch = tx.value();
+        return batch.set(key, WebNodePresenceCol::node_id, nodeId)
+            .and_then([&batch, &key, online]() -> ll::Expected<void> { return batch.set(key, WebNodePresenceCol::online, static_cast<long long>(online)); })
+            .and_then([&batch, &key, &players]() -> ll::Expected<void> { return batch.set(key, WebNodePresenceCol::players, players); })
+            .and_then([&batch, &key, now]() -> ll::Expected<void> { return batch.set(key, WebNodePresenceCol::updated_at, now); })
+            .and_then([&batch]() -> ll::Expected<void> { return batch.commit().transform([](bool) -> void {}); });
+    }
+
+    ll::Expected<void> WebStore::deleteNodePresence(long long nodeId) {
+        if (!this->isValid())
+            return ll::makeStringError("web store is not available");
+
+        std::lock_guard lock(this->mImpl->mutex);
+
+        return this->mImpl->presence->del(std::to_string(nodeId));
+    }
+
+    ll::Expected<long long> WebStore::findOnlineNode(const std::string& uuid, long long minUpdatedAt) {
+        if (!this->isValid())
+            return ll::makeStringError("web store is not available");
+
+        std::lock_guard lock(this->mImpl->mutex);
+
+        auto rows = this->mImpl->presence->getRows();
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
+
+        long long bestNode = 0;
+        long long bestUpdated = -1;
+        for (const auto& [key, row] : rows.value()) {
+            long long updatedAt = WebStoreDetail::longOf(row, "updated_at");
+            if (updatedAt < minUpdatedAt)
+                continue;
+
+            long long nodeId = WebStoreDetail::longOf(row, "node_id");
+            if (nodeId <= 0)
+                continue;
+
+            if (!WebStoreDetail::containsLine(WebStoreDetail::fieldOf(row, "players"), uuid))
+                continue;
+
+            if (updatedAt > bestUpdated) {
+                bestUpdated = updatedAt;
+                bestNode = nodeId;
+            }
+        }
+
+        return bestNode;
     }
 }

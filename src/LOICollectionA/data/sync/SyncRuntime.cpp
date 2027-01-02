@@ -181,7 +181,7 @@ namespace LOICollection::data::sync {
             }
             std::string name = item;
             if (item == "settings" || item == "blacklist" || item == "mute" || item == "chat"
-                || item == "market" || item == "statistics" || item == "tpa")
+                || item == "market" || item == "statistics" || item == "tpa" || item == "web")
                 name = "data:" + item;
             if (std::find(datasets.begin(), datasets.end(), name) == datasets.end())
                 datasets.push_back(std::move(name));
