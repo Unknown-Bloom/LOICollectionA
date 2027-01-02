@@ -31,6 +31,8 @@ package("oatpp-websocket")
 
     on_test(function (package)
         assert(package:check_cxxsnippets({test = [[
+            #include <cassert>
+
             #include "oatpp-websocket/SHA1.hpp"
             void test() {
                 oatpp::String message = "oat++ web framework";
@@ -38,7 +40,7 @@ package("oatpp-websocket")
                 oatpp::websocket::SHA1 sha;
                 sha.update(message);
                 oatpp::String encoded = sha.finalBinary();
-                OATPP_ASSERT(encoded == messageEncoded);
+                assert(encoded == messageEncoded);
             }
         ]]}, {configs = {languages = "c++11"}}))
     end)

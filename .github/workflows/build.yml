@@ -4,12 +4,14 @@ on:
             - ".github/workflows/build.yml"
             - "src/**"
             - "tests/**"
+            - "scripts/third_party/xmake-repo/**"
             - "xmake.lua"
     push:
         paths:
             - ".github/workflows/build.yml"
             - "src/**"
             - "tests/**"
+            - "scripts/third_party/xmake-repo/**"
             - "xmake.lua"
         branches:
             - "**" 
