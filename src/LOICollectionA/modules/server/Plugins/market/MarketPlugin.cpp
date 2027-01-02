@@ -734,7 +734,7 @@ namespace LOICollection::server::Plugins {
                     seller->sendMessage(fmt::format(fmt::runtime(tr(language, "market.gui.sell.sellItem.tips1")), data.itemName));
                     return true;
                 })
-                .or_else(modules::defaultErrorHandler<MarketPlugin>);
+                .or_else(modules::defaultErrorHandler<MarketPlugin, bool>);
         }
 
         return true;
