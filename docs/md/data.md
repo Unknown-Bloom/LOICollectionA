@@ -331,6 +331,7 @@
                 "SnapshotStageBytes": 67108864, // 单个快照暂存上限
                 "SnapshotResumeWindowMs": 600000, // 暂存保留时间（毫秒）
                 "MaxInboundSnapshots": 2, // 并发接收快照上限
+                "MaxInboundSnapshotBytesPerSecond": 0, // 接收快照每节点限速（字节/秒，0 不限）
                 "InstallSnapshot": true // 是否允许按 origin 原子安装快照
             },
             "PlayerFence": { // 玩家写栅栏配置
@@ -341,7 +342,8 @@
             "Diagnostics": { // 诊断日志配置
                 "IntervalSeconds": 60, // 周期输出诊断日志的间隔（单位为秒）
                 "AlertThrottleSeconds": 300, // 失败/滞后告警的最小节流间隔（单位为秒）
-                "LagWarnMs": 5000 // 应用滞后告警阈值（单位为毫秒）
+                "LagWarnMs": 5000, // 应用滞后告警阈值（单位为毫秒）
+                "Format": "Text" // 周期诊断格式：Text 或 Json
             },
             "Policies": [] // 可选的表同步策略声明：Dataset / Table / Policy（Lww、SingleWriter、KeyOwner、LocalOnly）
         }
@@ -443,19 +445,29 @@
 | `HandshakeClockSkewMs` / `MaxHlcSkewMs` | `60000` / `60000` | 握手时间戳窗口与远端 HLC 防时钟投毒偏移上限（毫秒） |
 | `Nodes` | `[]` | 集群静态成员列表（`NodeId`、`Address`、`Port`、可选 `PublicKey` 64 位 hex Ed25519 公钥）；`Port` 省略或为 `0` 时按 `24457 + NodeId - 1` 自动推导，未列出本节点时自动补入 |
 | `Datasets` | 七个内置库 | 参与同步的数据集名：内置 SQLite 填 `data:<数据库名>`（如 `data:settings`，旧配置裸名会自动规范化），JSON 填 `json:cdk` / `json:notice` / `json:script` / `json:playerdata`，各节点应保持一致 |
-| `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | 分层树形分发的最大深度与单节点最大子节点数 |
-| `Election.*` | 见示例 | 心跳间隔、选举超时上下限与主服租约时长 |
-| `Journal.*` | `72` / `200000` | 变更日志保留时长与最大条数 |
-| `Transport.*` | 见示例 | 批次字节预算、单帧最大字节数 |
-| `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | 周期诊断日志间隔、失败/滞后告警节流间隔（秒）与滞后告警阈值（毫秒） |
+| `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | 保留字段，仅做正数校验；实际拓扑由 `Spine.Fanout` 决定 |
+| `Election.HeartbeatMs` / `ElectionTimeoutMinMs` / `MaxMs` | `500` / `1200` / `2400` | 主服心跳间隔与随机选举超时上下限（毫秒）；完整 Raft 风格选主使用 PreVote、持久化 `term`/`votedFor` 与投票证明 |
+| `Election.LeaseTtlMs` | `3000` | 主服租约时长（毫秒）：超过该时长未通过心跳 ack 确认多数派则退位 |
+| `Journal.RetentionHours` / `MaxEntries` / `OfflineGraceMinutes` | `72` / `200000` / `30` | 变更日志保留小时数、单数据集最大条数（超限强制保留最新条数）与离线节点不阻塞裁剪的宽限分钟数（0 表示离线节点始终阻塞裁剪） |
+| `Transport.BatchBytes` / `MaxFrameBytes` | `262144` / `8388608` | 单个 `OriginBatch` 字节预算与单个加密帧最大字节数 |
+| `Transport.BatchWindowMs` / `MaxBatchLeaves` / `PackBytes` | `2` / `128` / `1048576` | 本地封批最长等待（毫秒）、单批最大叶数（硬上限 128）与单个 `Pack` 明文最大字节数（不超过 `MaxFrameBytes - 256`） |
+| `Transport.IoThreads` / `WorkerThreads` / `QueueBytes` | `2` / `4` / `4194304` | asio I/O 线程数、验签/应用 worker 线程数与单连接发送队列上限（控制档另保留 256 KiB） |
+| `Transport.FrameDeadlineMs` / `WriteStallMs` / `DurableWrites` | `5000` / `5000` / `true` | 单帧绝对读取截止与写停滞断开阈值（毫秒）；`DurableWrites` 为保留映射字段，SQLite 持久性由连接池统一配置 |
+| `Spine.Fanout` / `MaxHops` / `FloodDedupEntries` | `5` / `12` / `4096` | 静态脊树扇出、逐跳/泛洪 TTL 上限与泛洪去重 LRU 容量 |
+| `Repair.DigestIntervalSeconds` | `300` | 摘要交换与分歧修复周期（秒，0 关闭） |
+| `Repair.SnapshotPageBytes` / `SnapshotStageBytes` | `262144` / `67108864` | 快照页目标大小与单个快照暂存/物化上限 |
+| `Repair.SnapshotResumeWindowMs` / `MaxInboundSnapshots` | `600000` / `2` | 快照暂存续传窗口（毫秒）与并发入站快照上限 |
+| `Repair.MaxInboundSnapshotBytesPerSecond` / `InstallSnapshot` | `0` / `true` | 接收快照每节点限速（字节/秒，0 不限；超预算页需攒满 1 秒令牌桶）与是否允许按 origin 原子安装快照 |
+| `PlayerFence.Mode` / `TimeoutMs` / `BatchWindowMs` | `"Off"` / `1500` / `10` | 玩家写栅栏模式（`Off` / `BestEffort` / `Quorum`）、获取与追平超时（毫秒）；`BatchWindowMs` 为保留字段，启用后玩家规范行写入经捕获层校验 |
+| `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` / `Format` | `60` / `300` / `5000` / `"Text"` | 周期诊断日志间隔（秒）、失败/滞后告警节流间隔（秒，0 不节流）、应用滞后告警阈值（毫秒）与输出格式（`Text` 或 `Json`） |
 | `Policies` | `[]` | 表同步策略声明数组，每项含 `Dataset`、`Table`、`Policy`（`Lww` / `SingleWriter` / `KeyOwner` / `LocalOnly`） |
 
 启用步骤：
 
 1. 为每台服务器分配互不重复的 `NodeId`，在所有服务器的 `Nodes` 中列出全部成员（可省略自己的条目）；各节点配置可保持一致，仅需修改 `NodeId` 与 `BindAddress`（改为本机内网地址），`Port` 保持 `0` 即可按 `24457 + NodeId - 1` 自动分端口；
-2. 为所有服务器设置相同且不少于 32 字节的高熵 `Secret`（推荐 `openssl rand -hex 32`），放通节点间的 TCP 监听端口（建议防火墙仅放行集群节点 IP）。传输加密采用 libsodium 套件（Ed25519 双向签名 + 临时 X25519 ECDHE 前向保密 + XChaCha20-Poly1305 AEAD）：每台服务器首次启动自动生成 `data/sync/node_identity.key`，公钥打印在日志 `DatabaseSync node Ed25519 public key`；默认 `TrustOnFirstUse` 会在首次连接双向验证通过后把对端公钥永久钉住到 `data/sync/trusted_nodes.json`（也可预先把各节点公钥填入 `Nodes.PublicKey` 强制钉住）。注意：旧版明文 PSK 握手已不兼容，升级时需全集群同步升级并重启。每个变更集都带作者 Ed25519 签名并绑定数据集名，接收端按 `origin` 的钉住公钥验签后才入队；快照按缺口来源向对应节点定向请求，提供方只能发送自身 `origin` 的单元格，接收端要求每条快照行的 `origin` 与 `CellVersion.node` 都等于提供方，且 `SnapshotEnd` 的每个水位项必须附带对应来源的签名变更集作证，恶意节点无法借快照伪造其他来源的数据或篡改、压制同步水位；
-3. 将 `Enabled` 设为 `true` 并重启服务器；建议投票节点数量为奇数；
-4. 首次启用前备份 `data` 目录。各节点已有数据会在首次同步时按单元格 LWW 合并，不会删除整个数据库。
+2. 为所有服务器设置相同且不少于 32 字节的高熵 `Secret`（推荐 `openssl rand -hex 32`），放通节点间的 TCP 监听端口（建议防火墙仅放行集群节点 IP）。传输加密采用 libsodium 套件（Ed25519 双向签名 + 临时 X25519 ECDHE 前向保密 + XChaCha20-Poly1305 AEAD）：每台服务器首次启动自动生成 `data/sync/node_identity.key`，公钥打印在日志 `DatabaseSync node Ed25519 public key`；默认 `TrustOnFirstUse` 会在首次连接双向验证通过后把对端公钥永久钉住到 `data/sync/trusted_nodes.json`（也可预先把各节点公钥填入 `Nodes.PublicKey` 强制钉住）。注意：旧版明文 PSK 握手已不兼容，升级时需全集群同步升级并重启。变更以带批头 Ed25519 签名与 Merkle 根的 `OriginBatch`/`Pack` 传播，接收端按 `origin` 的钉住公钥验签并校验内容；日志缺口过大时向 `origin` 节点定向请求带 `SnapshotManifest` 签名的分页快照，接收端校验 manifest 签名、页哈希与 Merkle 根后按 origin 原子安装并推进水位，恶意节点无法借快照伪造其他来源的数据或篡改同步水位；
+3. 将 `Enabled` 设为 `true` 并重启服务器；建议投票节点数量为奇数，节点首次启动后会生成 `election_state` 持久化任期与投票状态；
+4. 首次启用前备份 `data` 目录。各节点已有数据会在首次同步时按单元格 LWW 合并，并按 origin 快照替换对应来源的单元格，不会删除整个数据库。
 
 每个开启同步的 SQLite 数据库会新增 `_sync_journal`、`_sync_cells`、`_sync_applied`、`_sync_schema`、`_sync_state` 与 `_sync_compaction` 六张内部表；JSON 数据集的同步状态独立保存在 `data/sync/json_sync.db`，不会改动原 JSON 文件的结构。`data/sync/identity.db` 保存各服自己的 `uuid ↔ xuid` 映射，不会同步到其他服务器。
 

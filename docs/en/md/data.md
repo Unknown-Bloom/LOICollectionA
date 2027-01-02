@@ -331,6 +331,7 @@ When you upgrade the plugin version, newly added configuration items are automat
                 "SnapshotStageBytes": 67108864, // Per-snapshot staging limit
                 "SnapshotResumeWindowMs": 600000, // Staging retention window (ms)
                 "MaxInboundSnapshots": 2, // Concurrent inbound snapshots
+                "MaxInboundSnapshotBytesPerSecond": 0, // Per-node inbound snapshot rate limit (bytes/s, 0 unlimited)
                 "InstallSnapshot": true // Whether per-origin atomic snapshot install is enabled
             },
             "PlayerFence": { // Player write fence configuration
@@ -341,7 +342,8 @@ When you upgrade the plugin version, newly added configuration items are automat
             "Diagnostics": { // Diagnostics logging configuration
                 "IntervalSeconds": 60, // Periodic diagnostics log interval (in seconds)
                 "AlertThrottleSeconds": 300, // Minimum throttle between failure/lag alerts (in seconds)
-                "LagWarnMs": 5000 // Apply lag alert threshold (in milliseconds)
+                "LagWarnMs": 5000, // Apply lag alert threshold (in milliseconds)
+                "Format": "Text" // Periodic diagnostic format: Text or Json
             },
             "Policies": [] // Optional table policy declarations: Dataset / Table / Policy (Lww, SingleWriter, KeyOwner, LocalOnly)
         }
@@ -442,19 +444,29 @@ Since 1.19.0, multiple server instances can form a cluster through `ServerConfig
 | `HandshakeClockSkewMs` / `MaxHlcSkewMs` | `60000` / `60000` | Handshake timestamp window and remote HLC clock-poisoning guard in ms |
 | `Nodes` | `[]` | Static cluster member list (`NodeId`, `Address`, `Port`, optional `PublicKey` 64 hex Ed25519 key); missing or `0` `Port` derives `24457 + NodeId - 1`, and a missing local entry is appended automatically |
 | `Datasets` | seven built-in databases | Dataset names to synchronize: built-in SQLite as `data:<db name>` (e.g. `data:settings`, legacy bare names normalized automatically) or `json:cdk` / `json:notice` / `json:script` / `json:playerdata`; keep them consistent across nodes |
-| `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | Maximum depth of the hierarchical distribution tree and maximum children per node |
-| `Election.*` | see example | Heartbeat interval, election timeout bounds and leader lease duration |
-| `Journal.*` | `72` / `200000` | Journal retention hours and maximum entry count |
-| `Transport.*` | see example | Batch byte budget and maximum frame size |
-| `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` | `60` / `300` / `5000` | Periodic diagnostics interval, failure/lag alert throttle (seconds), and lag alert threshold (ms) |
+| `Tree.MaxDepth` / `MaxChildren` | `3` / `8` | Retained fields validated as positive; topology is driven by `Spine.Fanout` |
+| `Election.HeartbeatMs` / `ElectionTimeoutMinMs` / `MaxMs` | `500` / `1200` / `2400` | Leader heartbeat interval and randomized election timeout bounds (ms); full Raft-style election uses PreVote, persisted `term`/`votedFor`, and signed vote proofs |
+| `Election.LeaseTtlMs` | `3000` | Leader lease timeout (ms): if quorum heartbeat acks are not confirmed within this window, the leader steps down |
+| `Journal.RetentionHours` / `MaxEntries` / `OfflineGraceMinutes` | `72` / `200000` / `30` | Journal retention in hours, maximum entries per dataset (forced trim keeps newest), and offline grace minutes before offline nodes stop blocking trimming (0 blocks forever) |
+| `Transport.BatchBytes` / `MaxFrameBytes` | `262144` / `8388608` | Per-`OriginBatch` byte budget and maximum encrypted frame size |
+| `Transport.BatchWindowMs` / `MaxBatchLeaves` / `PackBytes` | `2` / `128` / `1048576` | Maximum local batch sealing wait (ms), maximum leaves per batch (hard cap 128), maximum plaintext bytes per `Pack` (<= `MaxFrameBytes - 256`) |
+| `Transport.IoThreads` / `WorkerThreads` / `QueueBytes` | `2` / `4` / `4194304` | asio I/O threads, verification/apply worker threads, and per-connection send queue limit (plus 256 KiB control reserve) |
+| `Transport.FrameDeadlineMs` / `WriteStallMs` / `DurableWrites` | `5000` / `5000` / `true` | Absolute per-frame read deadline and write-stall disconnect threshold (ms); `DurableWrites` is mapped but retained, SQLite durability is configured by the connection pool |
+| `Spine.Fanout` / `MaxHops` / `FloodDedupEntries` | `5` / `12` / `4096` | Static spine fan-out, routed/flood TTL limit, and flood dedup LRU capacity |
+| `Repair.DigestIntervalSeconds` | `300` | Digest exchange and divergence repair period (seconds, 0 disables) |
+| `Repair.SnapshotPageBytes` / `SnapshotStageBytes` | `262144` / `67108864` | Snapshot page target size and per-snapshot staging/materialization limit |
+| `Repair.SnapshotResumeWindowMs` / `MaxInboundSnapshots` | `600000` / `2` | Snapshot staging resume window (ms) and concurrent inbound snapshot limit |
+| `Repair.MaxInboundSnapshotBytesPerSecond` / `InstallSnapshot` | `0` / `true` | Per-node inbound snapshot rate limit (bytes/s, 0 unlimited; oversized pages wait for a full 1-second token bucket) and whether per-origin atomic snapshot install is allowed |
+| `PlayerFence.Mode` / `TimeoutMs` / `BatchWindowMs` | `"Off"` / `1500` / `10` | Player write fence mode (`Off` / `BestEffort` / `Quorum`) and acquire/catch-up timeout (ms); `BatchWindowMs` is retained, and when enabled canonical player writes are checked by capture |
+| `Diagnostics.IntervalSeconds` / `AlertThrottleSeconds` / `LagWarnMs` / `Format` | `60` / `300` / `5000` / `"Text"` | Periodic diagnostics interval (s), failure/lag alert throttle (s, 0 disables), apply-lag alert threshold (ms), and output format (`Text` or `Json`) |
 | `Policies` | `[]` | Table policy declaration array; each entry has `Dataset`, `Table`, and `Policy` (`Lww` / `SingleWriter` / `KeyOwner` / `LocalOnly`) |
 
 Enabling steps:
 
 1. Assign a unique `NodeId` to each server and list all members in `Nodes` on every server (the local entry may be omitted); configs may stay identical apart from `NodeId` and `BindAddress` (set to the host's internal address), with `Port` left at `0` to derive `24457 + NodeId - 1` automatically;
-2. Set the same high-entropy `Secret` of at least 32 bytes on all servers (recommended: `openssl rand -hex 32`) and open the TCP listening ports between nodes (restrict source IPs to cluster peers in your firewall). Transport encryption uses libsodium (mutual Ed25519 signatures + ephemeral X25519 ECDHE forward secrecy + XChaCha20-Poly1305 AEAD): each server auto-generates `data/sync/node_identity.key` on first start and logs `DatabaseSync node Ed25519 public key`. By default `TrustOnFirstUse` pins each peer's key into `data/sync/trusted_nodes.json` after its first fully verified handshake (you can also pre-fill `Nodes.PublicKey` to enforce pinning from the start). Legacy PSK-only handshakes are no longer accepted; upgrade all cluster nodes together. Every change set carries an author Ed25519 signature bound to its dataset name and is queued only after the receiver verifies it against the pinned key of `origin`; snapshots are requested directly from the node owning each missing origin and a provider may only serve cells of its own origin, with every snapshot row's `origin` and `CellVersion.node` required to equal the provider, and every `SnapshotEnd` watermark entry must be backed by an origin-signed change set, so malicious nodes can neither forge other origins' data through snapshots nor poison or suppress sync watermarks;
-3. Set `Enabled` to `true` and restart the servers; an odd number of voting nodes is recommended;
-4. Back up the `data` directory before enabling it for the first time. Existing data on each node is merged by cell-level LWW during the first sync, and whole databases are not deleted.
+2. Set the same high-entropy `Secret` of at least 32 bytes on all servers (recommended: `openssl rand -hex 32`) and open the TCP listening ports between nodes (restrict source IPs to cluster peers in your firewall). Transport encryption uses libsodium (mutual Ed25519 signatures + ephemeral X25519 ECDHE forward secrecy + XChaCha20-Poly1305 AEAD): each server auto-generates `data/sync/node_identity.key` on first start and logs `DatabaseSync node Ed25519 public key`. By default `TrustOnFirstUse` pins each peer's key into `data/sync/trusted_nodes.json` after its first fully verified handshake (you can also pre-fill `Nodes.PublicKey` to enforce pinning from the start). Legacy PSK-only handshakes are no longer accepted; upgrade all cluster nodes together. Changes propagate as signed/Merkle-rooted `OriginBatch`es inside encrypted `Pack`s, verified against the pinned key of `origin`; when journal gaps are too large, a paged snapshot is requested directly from the node owning the missing origin, and the receiver validates the signed `SnapshotManifest`, page hashes, and Merkle root before installing per-origin state atomically and advancing the watermark, so malicious nodes cannot forge other origins' data or tamper with sync watermarks;
+3. Set `Enabled` to `true` and restart the servers; an odd number of voting nodes is recommended, and each node persists `term`/`votedFor` in `election_state` after first start;
+4. Back up the `data` directory before enabling it for the first time. Existing data on each node is merged by cell-level LWW during the first sync, and per-origin snapshots replace only that origin's cells, so whole databases are not deleted.
 
 Each synchronized SQLite database gains six internal tables: `_sync_journal`, `_sync_cells`, `_sync_applied`, `_sync_schema`, `_sync_state`, and `_sync_compaction`. JSON sync state is stored separately in `data/sync/json_sync.db` without changing the layout of the original JSON files. `data/sync/identity.db` stores each server's own `uuid <-> xuid` mapping and is never synchronized.
 

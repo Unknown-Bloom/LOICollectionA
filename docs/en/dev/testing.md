@@ -95,7 +95,7 @@ Responsibilities per directory:
 
 ## Deterministic sync sandbox
 
-`tests/common/data/sync/sandbox/` provides a single-process deterministic sync cluster sandbox: each node is an independent `SyncRuntime` instance using real SQLite, handshakes, and encryption, with virtual time and randomness injected by the scheduler. Cluster cases live in `tests/common/data/sync/cluster/`; for the architecture, fault-injection API, determinism rules, and authoring guide see [Sync Sandbox](./sync-sandbox.md).
+`tests/common/data/sync/sandbox/` provides a single-process deterministic sync cluster sandbox: each node is an independent `SyncRuntime` instance using real SQLite, handshakes, and encryption, with virtual time and randomness injected by the scheduler. Cluster cases live in `tests/common/data/sync/cluster/`; for the architecture, fault-injection API, determinism rules, and authoring guide see the “11. Tests and Deterministic Sandbox” section of [Database Sync Across Servers](./sync.md).
 
 ## Adding a test
 

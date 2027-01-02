@@ -96,7 +96,7 @@ tests/
 
 ## 确定性同步沙箱
 
-`tests/common/data/sync/sandbox/` 提供单进程内的确定性同步集群沙箱：每个节点是独立的 `SyncRuntime` 实例，使用真实 SQLite、握手与加密，时间和随机由虚拟调度器注入。集群用例位于 `tests/common/data/sync/cluster/`，架构、故障注入 API、确定性规则与编写方式见 [同步沙箱](./sync-sandbox.md)。
+`tests/common/data/sync/sandbox/` 提供单进程内的确定性同步集群沙箱：每个节点是独立的 `SyncRuntime` 实例，使用真实 SQLite、握手与加密，时间和随机由虚拟调度器注入。集群用例位于 `tests/common/data/sync/cluster/`，架构、故障注入 API、确定性规则与编写方式见 [数据库多服同步](./sync.md) 的“11. 测试与确定性沙箱”一节。
 
 ## 新增测试
 
