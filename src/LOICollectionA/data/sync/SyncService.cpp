@@ -166,14 +166,12 @@ namespace LOICollection::data::sync {
             return;
 
         this->mImpl->mLink.stop();
-        if (this->mImpl->mCore.transport) {
-            this->mImpl->mCore.transport->stop();
-            this->mImpl->mCore.transport.reset();
-        }
-        if (this->mImpl->mCore.executor) {
+        if (this->mImpl->mCore.executor)
             this->mImpl->mCore.executor->stop();
-            this->mImpl->mCore.executor.reset();
-        }
+        if (this->mImpl->mCore.transport)
+            this->mImpl->mCore.transport->stop();
+        this->mImpl->mCore.executor.reset();
+        this->mImpl->mCore.transport.reset();
         this->mImpl->mCore.runtime.logInfo("DatabaseSync stopped");
     }
 

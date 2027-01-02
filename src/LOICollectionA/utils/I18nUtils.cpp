@@ -36,6 +36,12 @@ const I18nUtils::Translations* I18nUtils::findTable(std::string_view local) cons
     return localIt == this->data.end() ? nullptr : &localIt->second;
 }
 
+I18nUtils::Translations I18nUtils::snapshot(std::string_view local) const {
+    std::shared_lock lock(this->mMutex);
+    const Translations* translations = this->findTable(local);
+    return translations ? *translations : Translations{};
+}
+
 std::string I18nUtils::get(std::string_view local, std::string_view key) const {
     std::shared_lock lock(this->mMutex);
     if (const Translations* translations = this->findTable(local))

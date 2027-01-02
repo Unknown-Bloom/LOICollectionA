@@ -545,8 +545,7 @@ namespace LOICollection::server::Plugins {
             return ll::Unexpected(tx.error());
 
         auto& batch = tx.value();
-        return batch.set(entry.id, WebAuditCol::id, entry.id)
-            .and_then([&batch, &entry]() -> ll::Expected<void> { return batch.set(entry.id, WebAuditCol::time, entry.time); })
+        return batch.set(entry.id, WebAuditCol::time, entry.time)
             .and_then([&batch, &entry]() -> ll::Expected<void> { return batch.set(entry.id, WebAuditCol::actor_uuid, entry.actorUuid); })
             .and_then([&batch, &entry]() -> ll::Expected<void> { return batch.set(entry.id, WebAuditCol::actor_name, entry.actorName); })
             .and_then([&batch, &entry]() -> ll::Expected<void> { return batch.set(entry.id, WebAuditCol::action, entry.action); })

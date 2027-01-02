@@ -1,17 +1,16 @@
 # Web Console (WebPlugin)
 
-`WebPlugin` gives players a browser entry point: after binding the game account, players can view balance, ledger and rankings, transfer funds, use the bank, buy market listings, and use global chat. The web console shares the same business logic as in-game commands; every write that mutates game state runs on the game thread.
+`WebPlugin` gives players a browser entry point: after binding the game account, players can view balance, ledger and rankings, transfer funds, use the bank, buy market listings, and use global chat. The web console shares the same business logic as in-game commands; every write that mutates game state runs on the game thread. The web console is purchase-only: it exposes no listing creation, delisting, store creation/dissolution, review submission, wanted order or auction endpoints.
 
 ## Architecture
 
 ```
 Browser ──HTTP/WS──► WebServer (oatpp 1.4.0 + oatpp-websocket 1.4.0)
                       ├─ WebController  controller factory registering domain controllers
-                      │    ├─ WebAuthController           bind, session, WebSocket handshake
+                      │    ├─ WebAuthController           bind, session, i18n, WebSocket handshake
                       │    ├─ WebWalletController         overview, ledger, transfer, bank
-                      │    ├─ WebMarketListingController  listings, inventory, quote, report
-                      │    ├─ WebMarketStoreController    stores, items, reviews
-                      │    ├─ WebMarketTradeController    wanted orders, auctions
+                      │    ├─ WebMarketListingController  listing browse/buy, quote, report
+                      │    ├─ WebMarketStoreController    store browse/buy, reviews view
                       │    ├─ WebCommunityController      chat, notices, rankings
                       │    ├─ WebAdminController          admin session management and audit log
                       │    └─ WebStaticController         static assets
@@ -25,8 +24,9 @@ Browser ──HTTP/WS──► WebServer (oatpp 1.4.0 + oatpp-websocket 1.4.0)
 ```
 
 - Read paths (listings, store ranking, ledger, chat history, ranking snapshots) run on executor threads and never enter the game thread.
-- Write paths (transfer, bank, market purchase, chat, inventory read) are dispatched through `WebDispatch` to the game thread; coroutines suspend with `oatpp::async::Lock::waitAsync()` without occupying a thread. Timeouts return `504 request_timeout`; a full queue (default 256) returns `503 queue_full` as backpressure; the game thread still writes the idempotency terminal state when it finishes.
+- Write paths (transfer, bank, market purchase, chat) are dispatched through `WebDispatch` to the game thread; coroutines suspend with `oatpp::async::Lock::waitAsync()` without occupying a thread. Timeouts return `504 request_timeout`; a full queue (default 256) returns `503 queue_full` as backpressure; the game thread still writes the idempotency terminal state when it finishes.
 - Static assets are loaded from `<modDir>/web` into memory at startup and served with ETag. When the module is disabled, no port is opened, no `web.db` is created, and no command or event listener is registered.
+- Web console copy shares `assets/common/lang/*.json` with the rest of the plugin, namespaced by the `web.` prefix; `/api/i18n/:locale` returns the web messages without that prefix plus the current/default locale and available locale list. The web static assets no longer carry separate language files.
 - Controllers and the support layer hide implementation details with pimpl (`struct Impl` + `std::unique_ptr<Impl>`). DTOs are split by domain into `include/server/Plugins/web/dto/WebDto*.h` and aggregated by `WebDto.h`. oatpp headers appear only in `modules/server/Plugins/web/**.cpp`, internal `detail/` headers and `dto/` headers, while public module headers (`WebPlugin.h`, `WebSchema.h`) and `Global.h` do not include oatpp.
 - oatpp 1.4.0 and oatpp-websocket 1.4.0 are pinned by source commit and SHA-256 through the project-local package repository `scripts/third_party/xmake-repo`.
 
@@ -63,6 +63,7 @@ Responses are `{"ok":true,"data":...}` or `{"ok":false,"error":{"code":"...","me
 | POST | `/api/auth/bind` | Exchange bind code for session |
 | POST | `/api/auth/logout` | Log out current session |
 | GET | `/api/session` | Session info, module switches and frontend config |
+| GET | `/api/i18n/:locale` | Web messages (merged from plugin language files), current/default locale and available locales; no login required |
 | GET | `/api/overview` | Balance, bank, rank, online count, recent 5 ledger entries and server status (current node, CPU/memory/uptime) |
 | GET | `/api/wallet/ledger?before=&limit=` | Ledger page; cursor is `(time_ns, id)` |
 | POST | `/api/wallet/transfer` | Transfer; requires `Idempotency-Key` |
@@ -71,21 +72,11 @@ Responses are `{"ok":true,"data":...}` or `{"ok":false,"error":{"code":"...","me
 | GET | `/api/notices` | Notice list (sorted by priority, with content and popup flag) |
 | GET | `/api/market/items?q=&sort=&before=&limit=` | Listing search, sort and pagination |
 | POST | `/api/market/items/:id/buy` | Buy listing; requires `Idempotency-Key`, item enters delivery queue |
-| GET | `/api/market/my/items` | Current player's listings |
-| POST | `/api/market/items` | List an inventory item; online + `Idempotency-Key` required |
-| POST | `/api/market/items/:id/offshelf` | Delist and return item; online + `Idempotency-Key` required |
-| GET | `/api/market/inventory` | Listable inventory items; player must be online |
 | GET | `/api/market/stores` | Store ranking snapshot |
 | GET | `/api/market/stores/all` | All stores |
 | GET | `/api/market/stores/:id/items` | Store detail and items |
-| POST/DELETE | `/api/market/stores` | Create/dissolve store; online + `Idempotency-Key` required |
-| POST | `/api/market/stores/items` | Upload store item; online + `Idempotency-Key` required |
-| POST | `/api/market/stores/items/:id/offshelf` / `buy` | Delist/buy store item; online + `Idempotency-Key` required |
-| GET/POST | `/api/market/stores/:id/reviews` | List approved reviews / add review; write requires online + `Idempotency-Key` |
-| GET/POST | `/api/market/wanted` | Wanted list / create wanted; write requires online + `Idempotency-Key` |
-| POST | `/api/market/wanted/:id/fill` / `cancel` | Fill/cancel wanted; online + `Idempotency-Key` required |
-| GET/POST | `/api/market/auctions` | Auction list / create auction; write requires online + `Idempotency-Key` |
-| POST | `/api/market/auctions/:id/bid` | Bid on auction; online + `Idempotency-Key` required |
+| POST | `/api/market/stores/items/:id/buy` | Buy store item; online + `Idempotency-Key` required |
+| GET | `/api/market/stores/:id/reviews` | List approved store reviews |
 | GET | `/api/market/quote?item=` | Item quote |
 | GET | `/api/market/report?days=` | Market report with top volume/turnover |
 | GET | `/api/chat/history?before=&limit=` | In-memory chat history (since startup) |

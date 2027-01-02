@@ -116,17 +116,6 @@ namespace LOICollection::server::Plugins::WebDetail {
         long long time = 0;
     };
 
-    struct InventoryItemPayload {
-        int slot = 0;
-        std::string name;
-        std::string type;
-        int count = 0;
-    };
-
-    struct InventoryPayload {
-        std::vector<InventoryItemPayload> items;
-    };
-
     LOICOLLECTION_A_NDAPI ErrorInfo chatErrorInfo(ll::Error& error);
 
     LOICOLLECTION_A_NDAPI ErrorInfo marketErrorInfo(ll::Error& error);
@@ -154,10 +143,6 @@ namespace LOICollection::server::Plugins::WebDetail {
     LOICOLLECTION_A_NDAPI oatpp::Object<WebStoreItem> storeItemDto(const std::string& id, const std::unordered_map<std::string, std::string>& row);
 
     LOICOLLECTION_A_NDAPI oatpp::Object<WebStoreReview> reviewDto(const std::string& id, const std::unordered_map<std::string, std::string>& row);
-
-    LOICOLLECTION_A_NDAPI oatpp::Object<WebWantedOrder> wantedDto(const std::string& id, const std::unordered_map<std::string, std::string>& row);
-
-    LOICOLLECTION_A_NDAPI oatpp::Object<WebAuctionOrder> auctionDto(const std::string& id, const std::unordered_map<std::string, std::string>& row);
 
     class WebApiContext {
     public:

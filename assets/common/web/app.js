@@ -1,5 +1,6 @@
 (() => {
   'use strict';
+
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
   const esc = (value) =>
@@ -9,9 +10,11 @@
     );
   const icon = (name, cls = '') => `<svg class="ico ${cls}"><use href="#i-${name}"/></svg>`;
   const glyph = (name) => `<svg class="ico"><use href="#g-${name}"/></svg>`;
+
   const state = {
     lang: 'zh_CN',
     dict: {},
+    locales: {},
     session: null,
     page: 'overview',
     online: 0,
@@ -27,14 +30,10 @@
     marketHasMore: false,
     marketQuery: '',
     marketSort: 'new',
+    marketSeq: 0,
     marketStores: [],
-    marketMyItems: [],
-    marketInventory: [],
-    marketStoreList: [],
     marketStoreDetail: null,
     marketStoreReviews: [],
-    marketWanted: [],
-    marketAuctions: [],
     marketQuote: null,
     marketReport: null,
     chat: [],
@@ -43,16 +42,20 @@
     notices: [],
     wealthRanking: [],
     storeRanking: [],
+    rankTab: 'wealth',
     adminSessions: [],
     adminAudit: [],
     adminAuditCursor: '',
     adminAuditHasMore: false,
+    notify: true,
+    syncTip: true,
     ws: null,
     wsPing: null,
     wsRetry: 0,
     wsClosedByUser: false,
   };
-  const locale = () => (state.lang === 'zh_CN' ? 'zh-CN' : 'en-US');
+
+  const locale = () => state.lang.replace('_', '-');
   const t = (key, ...args) => {
     let text = state.dict[key] ?? key;
     args.forEach((value, index) => {
@@ -66,7 +69,14 @@
     if (state.dict[key]) return state.dict[key];
     return (err && err.message) || t('error.unknown');
   };
-  const money = (value) => new Intl.NumberFormat(locale(), { maximumFractionDigits: 2 }).format(Number(value || 0));
+  const intFmt = (value) =>
+    new Intl.NumberFormat(locale(), { maximumFractionDigits: 0 }).format(Number(value || 0));
+  const money = (value) =>
+    new Intl.NumberFormat(locale(), { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(
+      Number(value || 0),
+    );
+  const percent = (rate) =>
+    `${new Intl.NumberFormat(locale(), { maximumFractionDigits: 4 }).format(Number(rate || 0) * 100)}%`;
   const timeShort = (ms) =>
     new Intl.DateTimeFormat(locale(), { hour: '2-digit', minute: '2-digit' }).format(new Date(Number(ms || 0)));
   const dateTime = (seconds) =>
@@ -77,6 +87,14 @@
       hour: '2-digit',
       minute: '2-digit',
     }).format(new Date(Number(seconds || 0) * 1000));
+  const dayStart = (date) => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const timeLabel = (seconds) => {
+    const date = new Date(Number(seconds || 0) * 1000);
+    const diff = Math.round((dayStart(new Date()) - dayStart(date)) / 86400000);
+    if (diff === 0) return `${t('common.today')} ${timeShort(date.getTime())}`;
+    if (diff === 1) return `${t('common.yesterday')} ${timeShort(date.getTime())}`;
+    return dateTime(seconds);
+  };
   const formatMb = (mb) => {
     const value = Number(mb || 0);
     if (value >= 1024) return `${(value / 1024).toFixed(1)} GB`;
@@ -109,6 +127,24 @@
     crypto.getRandomValues(bytes);
     return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
   };
+  const config = () => (state.session && state.session.config) || {};
+  const modules = () => (state.session && state.session.modules) || {};
+  const parseAmount = (value) => {
+    const raw = String(value ?? '').replace(/[,\s¥￥]/g, '');
+    if (!/^\d+$/.test(raw)) return NaN;
+    return Number(raw);
+  };
+  const greetingKey = () => {
+    const hour = new Date().getHours();
+    if (hour < 5) return 'greeting.night';
+    if (hour < 11) return 'greeting.morning';
+    if (hour < 13) return 'greeting.noon';
+    if (hour < 18) return 'greeting.afternoon';
+    return 'greeting.evening';
+  };
+  const dateLabel = () =>
+    new Intl.DateTimeFormat(locale(), { month: 'long', day: 'numeric', weekday: 'long' }).format(new Date());
+
   async function api(path, options = {}) {
     const init = { method: options.method || 'GET', credentials: 'same-origin', headers: { 'X-LOI-Client': 'web' } };
     if (options.headers) Object.assign(init.headers, options.headers);
@@ -138,74 +174,140 @@
     }
     return payload.data;
   }
+
   function toast(message, tone = '') {
     const root = $('#toast-root');
     if (!root) return;
     const node = document.createElement('div');
     node.className = `toast ${tone}`.trim();
-    const dot = document.createElement('i');
-    dot.className = 'dot';
-    const text = document.createElement('span');
-    text.textContent = message;
-    node.appendChild(dot);
-    node.appendChild(text);
+    node.innerHTML = `${icon(tone === 'err' ? 'close' : 'check')}<span></span>`;
+    const text = node.querySelector('span');
+    if (text) text.textContent = message;
     root.appendChild(node);
-    setTimeout(() => node.remove(), 4200);
+    setTimeout(() => {
+      node.classList.add('out');
+      setTimeout(() => node.remove(), 220);
+    }, 3000);
   }
-  function openModal({ title, desc, confirmText, cancelText, onConfirm }) {
+
+  let modalCleanup = null;
+
+  function closeModal() {
+    if (!modalCleanup) return;
+    const cleanup = modalCleanup;
+    modalCleanup = null;
+    cleanup();
+  }
+
+  function showModal({ title, desc = '', body = '', actions = [] }) {
+    closeModal();
     const root = $('#modal-root');
-    root.textContent = '';
+    if (!root) return null;
     const overlay = document.createElement('div');
     overlay.className = 'overlay';
     const modal = document.createElement('div');
     modal.className = 'modal';
     modal.setAttribute('role', 'dialog');
     modal.setAttribute('aria-modal', 'true');
-    const heading = document.createElement('h2');
+    const heading = document.createElement('h3');
     heading.className = 'modal-title';
     heading.textContent = title || '';
     modal.appendChild(heading);
     if (desc) {
-      const p = document.createElement('p');
-      p.className = 'modal-desc';
-      p.textContent = desc;
-      modal.appendChild(p);
+      const paragraph = document.createElement('p');
+      paragraph.className = 'modal-desc';
+      paragraph.textContent = desc;
+      modal.appendChild(paragraph);
     }
-    const actions = document.createElement('div');
-    actions.className = 'modal-actions';
-    const cancel = document.createElement('button');
-    cancel.type = 'button';
-    cancel.className = 'btn btn-ghost';
-    cancel.textContent = cancelText || t('common.cancel');
-    const confirm = document.createElement('button');
-    confirm.type = 'button';
-    confirm.className = 'btn btn-primary';
-    confirm.textContent = confirmText || t('common.confirm');
-    actions.appendChild(cancel);
-    actions.appendChild(confirm);
-    modal.appendChild(actions);
+    if (body) {
+      const wrapper = document.createElement('div');
+      wrapper.className = 'modal-body';
+      wrapper.innerHTML = body;
+      modal.appendChild(wrapper);
+    }
+    const actionBar = document.createElement('div');
+    actionBar.className = 'modal-actions';
+    let busy = false;
+    const buttons = actions.map((action) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = `btn ${action.cls || 'btn-ghost'}`;
+      button.textContent = action.label || '';
+      button.addEventListener('click', async () => {
+        if (busy) return;
+        if (!action.onClick) {
+          closeModal();
+          return;
+        }
+        busy = true;
+        const labels = buttons.map((node) => node.textContent);
+        buttons.forEach((node) => {
+          node.disabled = true;
+        });
+        button.textContent = action.pendingLabel || t('common.loading');
+        let keep = false;
+        try {
+          keep = (await action.onClick()) === false;
+        } catch (err) {
+          toast(errorText(err), 'err');
+          keep = true;
+        }
+        if (keep) {
+          busy = false;
+          buttons.forEach((node, index) => {
+            node.disabled = false;
+            node.textContent = labels[index];
+          });
+          return;
+        }
+        closeModal();
+      });
+      actionBar.appendChild(button);
+      return button;
+    });
+    modal.appendChild(actionBar);
     overlay.appendChild(modal);
+    root.textContent = '';
     root.appendChild(overlay);
-    const close = () => {
-      root.textContent = '';
-      document.removeEventListener('keydown', onKey);
-    };
     const onKey = (event) => {
-      if (event.key === 'Escape') close();
+      if (event.key === 'Escape') closeModal();
     };
-    document.addEventListener('keydown', onKey);
-    cancel.addEventListener('click', close);
-    confirm.addEventListener('click', () => {
-      close();
-      if (onConfirm) onConfirm();
-    });
     overlay.addEventListener('click', (event) => {
-      if (event.target === overlay) close();
+      if (event.target === overlay) closeModal();
     });
-    confirm.focus();
+    document.addEventListener('keydown', onKey);
+    modalCleanup = () => {
+      document.removeEventListener('keydown', onKey);
+      root.textContent = '';
+    };
+    return root;
   }
+
+  function confirmDialog({ title, desc = '', confirmLabel, danger = false, onConfirm }) {
+    return showModal({
+      title,
+      desc,
+      actions: [
+        { id: 'cancel', label: t('common.cancel'), cls: 'btn-ghost' },
+        {
+          id: 'ok',
+          label: confirmLabel || t('common.confirm'),
+          cls: danger ? 'btn-danger' : 'btn-primary',
+          onClick: onConfirm,
+        },
+      ],
+    });
+  }
+
+  function pageHead(title, sub, aside = '', asideId = '') {
+    const asideHtml = aside
+      ? `<span class="page-aside"${asideId ? ` id="${esc(asideId)}"` : ''}>${esc(aside)}</span>`
+      : '';
+    return `<div class="page-head"><div><h1 class="page-title">${esc(title)}</h1><p class="page-sub">${esc(sub)}</p></div>${asideHtml}</div>`;
+  }
+
   function applyStaticI18n() {
-    document.documentElement.lang = state.lang === 'zh_CN' ? 'zh-CN' : 'en';
+    document.documentElement.lang = locale();
     $$('[data-i18n]').forEach((node) => {
       node.textContent = t(node.dataset.i18n);
     });
@@ -213,6 +315,8 @@
     if (bindTitle) bindTitle.textContent = t('bind.title');
     const bindDesc = $('#bind-desc');
     if (bindDesc) bindDesc.textContent = t('bind.desc');
+    const bindHint = $('#bind-hint');
+    if (bindHint) bindHint.textContent = t('bind.hint');
     const bindSubmit = $('#bind-submit');
     if (bindSubmit) bindSubmit.textContent = t('bind.submit');
     const brandSub = $('#brand-sub');
@@ -220,8 +324,10 @@
     const quick = $('#quick-transfer-label');
     if (quick) quick.textContent = t('nav.quickTransfer');
     $$('.code-box').forEach((box, index) => box.setAttribute('aria-label', t('bind.codeLabel', index + 1)));
+    document.title = t('app.title');
     updateTopbar();
   }
+
   function updateTopbar() {
     const count = $('#online-count');
     if (count) count.textContent = String(state.online || 0);
@@ -242,399 +348,125 @@
       if (dot) dot.classList.toggle('away', !state.session.online);
     }
   }
+
   async function loadDict(lang) {
-    state.lang = lang;
     try {
-      const response = await fetch(`/lang/${lang}.json`, { credentials: 'same-origin' });
-      state.dict = await response.json();
+      const data = await api(`/api/i18n/${encodeURIComponent(lang)}`, { noAuthRedirect: true });
+      state.lang = data.locale || lang;
+      state.locales = data.locales || {};
+      state.dict = data.messages || {};
     } catch (err) {
       state.dict = {};
     }
   }
+
   function showBind(errorKey = '') {
-    $('#shell').hidden = true;
-    $('#bind').hidden = false;
+    const shell = $('#shell');
+    const bind = $('#bind');
+    if (shell) shell.hidden = true;
+    if (bind) bind.hidden = false;
+    $$('.code-box').forEach((box) => {
+      box.value = '';
+      box.classList.remove('filled');
+    });
     const error = $('#bind-error');
     if (error) error.textContent = errorKey ? t(errorKey) : '';
+    const button = $('#bind-submit');
+    if (button) {
+      button.disabled = false;
+      button.textContent = t('bind.submit');
+    }
     const first = $('.code-box');
     if (first) first.focus();
   }
-  function enterApp() {
-    $('#bind').hidden = true;
-    $('#shell').hidden = false;
-    state.page = 'overview';
-    applyStaticI18n();
-    updateNav();
-    connectWs();
-    navigate('overview');
+
+  function resetSessionState() {
+    state.overview = null;
+    state.ledger = [];
+    state.ledgerCursor = '';
+    state.ledgerHasMore = false;
+    state.marketItems = [];
+    state.marketCursor = '';
+    state.marketHasMore = false;
+    state.marketStores = [];
+    state.marketStoreDetail = null;
+    state.marketStoreReviews = [];
+    state.marketQuote = null;
+    state.marketReport = null;
+    state.chat = [];
+    state.chatBefore = '';
+    state.chatHasMore = false;
+    state.notices = [];
+    state.wealthRanking = [];
+    state.storeRanking = [];
+    state.adminSessions = [];
+    state.adminAudit = [];
+    state.adminAuditCursor = '';
+    state.adminAuditHasMore = false;
   }
-  function updateNav() {
-    const modules = state.session ? state.session.modules : {};
-    const allowed = {
+
+  function allowedPages() {
+    const mods = modules();
+    return {
       overview: true,
-      wallet: !!modules.wallet,
-      market: !!modules.market,
-      chat: !!modules.chat,
-      notices: !!modules.notice,
+      wallet: !!mods.wallet,
+      market: !!mods.market,
+      chat: !!mods.chat,
+      notices: !!mods.notice,
       ranking: true,
       admin: !!(state.session && state.session.admin),
       settings: true,
     };
+  }
+
+  function updateNav() {
+    const allowed = allowedPages();
     $$('#nav .nav-item').forEach((node) => {
       node.hidden = !allowed[node.dataset.page];
     });
     const quick = $('[data-action="quick-transfer"]');
-    if (quick) quick.hidden = !modules.transfer;
+    if (quick) quick.hidden = !modules().transfer;
   }
+
+  function enterApp() {
+    const bind = $('#bind');
+    const shell = $('#shell');
+    if (bind) bind.hidden = true;
+    if (shell) shell.hidden = false;
+    applyStaticI18n();
+    updateNav();
+    connectWs();
+    loadOverviewQuietly();
+    const requested = location.hash.replace(/^#\//, '');
+    navigate(allowedPages()[requested] ? requested : 'overview');
+  }
+
   function navigate(page) {
-    const modules = state.session ? state.session.modules : {};
-    const allowed = {
-      overview: true,
-      wallet: !!modules.wallet,
-      market: !!modules.market,
-      chat: !!modules.chat,
-      notices: !!modules.notice,
-      ranking: true,
-      admin: !!(state.session && state.session.admin),
-      settings: true,
-    };
+    const allowed = allowedPages();
     if (!allowed[page]) page = 'overview';
     state.page = page;
     $$('#nav .nav-item').forEach((node) => node.classList.toggle('active', node.dataset.page === page));
     if (location.hash !== `#/${page}`) history.replaceState(null, '', `#/${page}`);
     updateTopbar();
     const view = $('#view');
-    view.textContent = '';
-    view.innerHTML = `<div class="empty">${esc(t('common.loading'))}</div>`;
-    if (page === 'overview') renderOverview();
-    else if (page === 'wallet') renderWallet();
-    else if (page === 'market') renderMarket();
-    else if (page === 'chat') renderChat();
-    else if (page === 'notices') renderNotices();
-    else if (page === 'ranking') renderRanking();
-    else if (page === 'admin') renderAdmin();
-    else renderSettings();
-  }
-  function pageHead(title, sub) {
-    return `<div class="page-head"><div><h1 class="page-title">${esc(title)}</h1><p class="page-sub">${esc(sub)}</p></div></div>`;
-  }
-  function ledgerTitle(entry) {
-    if (entry.type === 'transfer') {
-      return entry.direction === 'out'
-        ? t('ledger.transferOut', entry.toName || entry.toUuid)
-        : t('ledger.transferIn', entry.fromName || entry.fromUuid);
-    }
-    if (entry.type === 'bank_deposit') return t('ledger.bankDeposit');
-    if (entry.type === 'bank_withdraw') return t('ledger.bankWithdraw');
-    if (entry.type === 'bank_interest') return t('ledger.bankInterest');
-    if (entry.type && entry.type.startsWith('redenvelope')) return t('ledger.redEnvelope');
-    if (entry.type === 'market' || entry.type === 'market_buy' || entry.type === 'market_sell')
-      return t('ledger.market');
-    return t('ledger.unknown');
-  }
-  function ledgerKind(entry) {
-    if (entry.type === 'transfer') return 'transfer';
-    if (entry.type === 'bank_deposit' || entry.type === 'bank_withdraw') return 'bank';
-    if (entry.type === 'bank_interest') return 'interest';
-    return 'market';
-  }
-  function ledgerSigned(entry) {
-    const outgoing = entry.direction === 'out';
-    if (entry.type === 'transfer') return outgoing ? -(entry.amount + (entry.fee || 0)) : entry.amount;
-    if (entry.type === 'bank_deposit' || entry.type === 'bank_withdraw') return outgoing ? -entry.amount : entry.amount;
-    if (entry.type === 'bank_interest') return entry.amount - (entry.fee || 0);
-    return outgoing ? -entry.amount : entry.amount;
-  }
-  function ledgerRow(entry, compact = false) {
-    const kind = ledgerKind(entry);
-    const signed = ledgerSigned(entry);
-    const tone = kind === 'transfer' ? (signed >= 0 ? 'in' : 'out') : kind;
-    const tint = { in: 'blue', out: 'gray', market: 'amber', interest: 'green', bank: 'cyan' }[tone] || 'gray';
-    const iconName = { in: 'in', out: 'out', market: 'bag', interest: 'trend', bank: 'bank' }[tone] || 'clock';
-    const meta = [dateTime(entry.time)];
-    if (entry.fee > 0) meta.push(t('ledger.fee', money(entry.fee)));
-    return `<div class="ledger-row">
-<span class="ticon ${tint}">${icon(iconName)}</span>
-<div class="ledger-main">
-<div class="ledger-title">${esc(ledgerTitle(entry))}</div>
-<div class="ledger-meta">${esc(meta.join(' · '))}</div>
-</div>
-<span class="amount ${signed >= 0 ? 'plus' : 'minus'}">${signed >= 0 ? '+' : '−'}${esc(money(Math.abs(signed)))}</span>
-</div>`;
-  }
-  function transferForm(prefix) {
-    return `<form id="${prefix}-form" class="card-body" novalidate>
-<div class="field">
-<label class="field-label" for="${prefix}-target">${esc(t('overview.target'))}</label>
-<input class="input" id="${prefix}-target" name="target" type="text" maxlength="32" autocomplete="off" spellcheck="false" placeholder="${esc(t('overview.targetPlaceholder'))}">
-</div>
-<div class="field">
-<label class="field-label" for="${prefix}-amount">${esc(t('overview.amount'))}</label>
-<input class="input" id="${prefix}-amount" name="amount" type="text" inputmode="numeric" autocomplete="off" placeholder="${esc(t('overview.amountPlaceholder'))}">
-</div>
-<div class="field">
-<label class="field-label" for="${prefix}-note">${esc(t('wallet.note'))}</label>
-<input class="input" id="${prefix}-note" name="note" type="text" maxlength="64" autocomplete="off" placeholder="${esc(t('wallet.notePlaceholder'))}">
-</div>
-<p class="field-error" id="${prefix}-error" role="alert"></p>
-<button class="btn btn-primary btn-block" type="submit">${esc(t('wallet.submit'))}</button>
-</form>`;
-  }
-  function wireTransferForm(prefix) {
-    const form = $(`#${prefix}-form`);
-    if (!form) return;
-    form.addEventListener('submit', (event) => {
-      event.preventDefault();
-      if (!form.dataset.idem) form.dataset.idem = idemKey();
-      submitTransfer(prefix, false, form.dataset.idem);
+    if (!view) return;
+    view.innerHTML = `<div class="card"><div class="empty">${esc(t('common.loading'))}</div></div>`;
+    const pages = {
+      overview: renderOverview,
+      wallet: renderWallet,
+      market: renderMarket,
+      chat: renderChat,
+      notices: renderNotices,
+      ranking: renderRanking,
+      admin: renderAdmin,
+      settings: renderSettings,
+    };
+    const render = pages[page] || renderOverview;
+    Promise.resolve(render()).catch((err) => {
+      if (state.page === page) view.innerHTML = `<div class="card"><div class="empty">${esc(errorText(err))}</div></div>`;
     });
   }
-  async function submitTransfer(prefix, confirmed, key) {
-    const form = $(`#${prefix}-form`);
-    const errEl = $(`#${prefix}-error`);
-    if (!form || !errEl) return;
-    errEl.textContent = '';
-    const target = $(`#${prefix}-target`).value.trim();
-    const amount = Number($(`#${prefix}-amount`).value.trim());
-    const noteInput = $(`#${prefix}-note`);
-    const note = noteInput ? noteInput.value.trim() : '';
-    if (!target || !Number.isInteger(amount) || amount < 1 || amount > 999999999) {
-      errEl.textContent = t('error.invalid_argument');
-      delete form.dataset.idem;
-      return;
-    }
-    const threshold = Number(state.session.config.transferConfirmThreshold || 0);
-    if (!confirmed && threshold > 0 && amount > threshold) {
-      openModal({
-        title: t('wallet.confirmTitle'),
-        desc: t('wallet.confirmDesc', target),
-        confirmText: t('wallet.confirmOk'),
-        onConfirm: () => submitTransfer(prefix, true, key),
-      });
-      return;
-    }
-    try {
-      await api('/api/wallet/transfer', {
-        method: 'POST',
-        headers: { 'Idempotency-Key': key },
-        body: { target, amount, note, confirmed: !!confirmed },
-      });
-      delete form.dataset.idem;
-      form.reset();
-      toast(t('wallet.success'), 'ok');
-      if (state.page === 'overview') renderOverview();
-      else if (state.page === 'wallet') renderWallet();
-    } catch (err) {
-      if (err.code === 'confirm_required') {
-        openModal({
-          title: t('wallet.confirmTitle'),
-          desc: t('wallet.confirmDesc', target),
-          confirmText: t('wallet.confirmOk'),
-          onConfirm: () => submitTransfer(prefix, true, key),
-        });
-        return;
-      }
-      if (err.code !== 'idempotency_conflict' && err.code !== 'request_timeout') delete form.dataset.idem;
-      errEl.textContent = errorText(err);
-    }
-  }
-  async function renderOverview() {
-    const view = $('#view');
-    try {
-      const data = await api('/api/overview');
-      state.overview = data;
-      state.online = data.online || 0;
-      updateTopbar();
-      const recent = (data.recentLedger || []).length
-        ? data.recentLedger.map((entry) => ledgerRow(entry, true)).join('')
-        : `<div class="empty">${esc(t('overview.noRecent'))}</div>`;
-      const quick = state.session.modules.transfer
-        ? `<section class="card">
-<div class="card-head"><div><div class="card-title">${esc(t('overview.quick'))}</div><div class="card-sub">${esc(t('overview.quickDesc'))}</div></div></div>
-${transferForm('ov')}
-</section>`
-        : '';
-      const server = data.server || {};
-      const nodeId = Number(server.nodeId || 0);
-      const serverCard = `<section class="card server-card">
-<div class="card-head">
-<div><div class="card-title">${esc(t('overview.server'))}</div><div class="card-sub">${esc(t('overview.serverSub', nodeId))}</div></div>
-<span class="tag ${server.syncEnabled ? 'tag-green' : 'tag-gray'}">${esc(t(server.syncEnabled ? 'overview.syncOn' : 'overview.syncOff'))}</span>
-</div>
-<div class="card-body server-grid">
-<div class="server-metric">
-<span class="server-label">${esc(t('overview.cpu'))}</span>
-<b>${esc((Number(server.cpuPercent) || 0).toFixed(1))}%</b>
-</div>
-<div class="server-metric">
-<span class="server-label">${esc(t('overview.memory'))}</span>
-<b>${esc((Number(server.memoryPercent) || 0).toFixed(1))}%</b>
-<span class="server-sub">${esc(formatMb(server.memoryUsedMb))} / ${esc(formatMb(server.memoryTotalMb))}</span>
-</div>
-<div class="server-metric">
-<span class="server-label">${esc(t('overview.uptime'))}</span>
-<b>${esc(formatUptime(server.uptimeSeconds))}</b>
-</div>
-<div class="server-metric">
-<span class="server-label">${esc(t('overview.node'))}</span>
-<b>#${esc(nodeId || '-')}</b>
-</div>
-</div>
-</section>`;
-      view.innerHTML = `${pageHead(t('overview.title'), t('overview.sub'))}
-<section class="stat-grid">
-<article class="card stat">
-<div class="stat-label">${icon('wallet')}${esc(t('overview.balance'))}</div>
-<div class="stat-value"><span class="cur">¥</span>${esc(money(data.balance))}</div>
-<div class="stat-foot">${esc(t('overview.totalPlayers'))}: ${esc(data.online)}</div>
-</article>
-<article class="card stat">
-<div class="stat-label">${icon('bank')}${esc(t('overview.bank'))}</div>
-<div class="stat-value"><span class="cur">¥</span>${esc(money(data.bank ? data.bank.principal + data.bank.interest : 0))}</div>
-<div class="stat-foot">${esc(t('overview.principal', money(data.bank ? data.bank.principal : 0)))} · ${esc(t('overview.interest', money(data.bank ? data.bank.interest : 0)))}</div>
-</article>
-<article class="card stat">
-<div class="stat-label">${icon('rank')}${esc(t('overview.rank'))}</div>
-<div class="stat-value">#${esc(data.rank > 0 ? data.rank : '-')}<span class="unit">/ ${esc(data.rankTotal || 0)}</span></div>
-<div class="stat-foot">${esc(t('overview.rankOf', data.rank > 0 ? data.rank : '-', data.rankTotal || 0))}</div>
-</article>
-</section>
-${serverCard}
-<div class="two-col">
-<section class="card">
-<div class="card-head"><div><div class="card-title">${esc(t('overview.recent'))}</div></div><a class="card-link" href="#/wallet">${esc(t('nav.wallet'))}</a></div>
-<div class="ledger">${recent}</div>
-</section>
-${quick}
-</div>`;
-      wireTransferForm('ov');
-    } catch (err) {
-      view.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
-    }
-  }
-  function filteredLedger() {
-    if (state.ledgerFilter === 'all') return state.ledger;
-    return state.ledger.filter((entry) => ledgerKind(entry) === state.ledgerFilter);
-  }
-  function renderWallet() {
-    const view = $('#view');
-    const bank = state.session.modules.bank
-      ? `<section class="card">
-<div class="card-head"><div><div class="card-title">${esc(t('wallet.bank'))}</div><div class="card-sub">${esc(t('wallet.bankDesc'))}</div></div></div>
-<div class="card-body">
-<div class="kv-list">
-<div class="kv"><span>${esc(t('wallet.principal'))}</span><b class="mono">${esc(money(state.overview && state.overview.bank ? state.overview.bank.principal : 0))}</b></div>
-<div class="kv"><span>${esc(t('wallet.interest'))}</span><b class="mono">${esc(money(state.overview && state.overview.bank ? state.overview.bank.interest : 0))}</b></div>
-</div>
-<div class="field">
-<label class="field-label" for="bank-amount">${esc(t('wallet.deposit'))}</label>
-<input class="input" id="bank-amount" type="text" inputmode="numeric" placeholder="${esc(t('wallet.depositPlaceholder'))}">
-</div>
-<p class="field-error" id="bank-error" role="alert"></p>
-<div class="actions">
-<button class="btn btn-primary" type="button" id="bank-deposit">${esc(t('wallet.deposit'))}</button>
-<button class="btn btn-ghost" type="button" id="bank-withdraw">${esc(t('wallet.withdraw'))}</button>
-</div>
-</div>
-</section>`
-      : '';
-    const transfer = state.session.modules.transfer
-      ? `<section class="card">
-<div class="card-head"><div><div class="card-title">${esc(t('wallet.transfer'))}</div><div class="card-sub">${esc(t('wallet.transferDesc'))}</div></div></div>
-${transferForm('wl')}
-<div class="card-body"><div class="hint">${esc(t('wallet.feeHint', state.session.config.exchangeRate, state.session.config.transferConfirmThreshold))}</div></div>
-</section>`
-      : '';
-    const filters = ['all', 'transfer', 'market', 'bank', 'interest']
-      .map(
-        (key) =>
-          `<button type="button" data-filter="${key}" class="${state.ledgerFilter === key ? 'active' : ''}">${esc(t(`wallet.filter.${key}`))}</button>`,
-      )
-      .join('');
-    view.innerHTML = `${pageHead(t('wallet.title'), t('wallet.sub'))}
-<div class="two-col">
-<section class="card">
-<div class="card-head"><div><div class="card-title">${esc(t('wallet.history'))}</div></div><div class="seg" id="ledger-filter">${filters}</div></div>
-<div class="ledger" id="ledger-list"></div>
-<div class="card-body" id="ledger-more"></div>
-</section>
-<div class="stack">${transfer}${bank}</div>
-</div>`;
-    wireTransferForm('wl');
-    renderLedgerList();
-    $$('#ledger-filter button').forEach((btn) =>
-      btn.addEventListener('click', () => {
-        state.ledgerFilter = btn.dataset.filter;
-        $$('#ledger-filter button').forEach((node) => node.classList.toggle('active', node === btn));
-        renderLedgerList();
-      }),
-    );
-    const deposit = $('#bank-deposit');
-    const withdraw = $('#bank-withdraw');
-    if (deposit) deposit.addEventListener('click', () => bankAction('deposit'));
-    if (withdraw) withdraw.addEventListener('click', () => bankAction('withdraw'));
-    loadLedger(true);
-  }
-  function renderLedgerList() {
-    const list = $('#ledger-list');
-    const more = $('#ledger-more');
-    if (!list || !more) return;
-    const rows = filteredLedger();
-    list.innerHTML = rows.length
-      ? rows.map((entry) => ledgerRow(entry)).join('')
-      : `<div class="empty">${esc(t('wallet.empty'))}</div>`;
-    more.innerHTML =
-      state.ledgerHasMore && state.ledgerFilter === 'all'
-        ? `<button class="btn btn-ghost btn-sm" type="button" id="ledger-load-more">${esc(t('wallet.loadMore'))}</button>`
-        : '';
-    const button = $('#ledger-load-more');
-    if (button) button.addEventListener('click', () => loadLedger(false));
-  }
-  async function loadLedger(reset) {
-    try {
-      const query = new URLSearchParams({ limit: '20' });
-      if (!reset && state.ledgerCursor) query.set('before', state.ledgerCursor);
-      const data = await api(`/api/wallet/ledger?${query.toString()}`);
-      if (reset) state.ledger = [];
-      state.ledger.push(...(data.entries || []));
-      state.ledgerCursor = data.nextCursor || '';
-      state.ledgerHasMore = !!data.hasMore;
-      if (state.page === 'wallet') renderLedgerList();
-    } catch (err) {
-      if (state.page === 'wallet') toast(errorText(err), 'err');
-    }
-  }
-  async function bankAction(action) {
-    const errEl = $('#bank-error');
-    if (errEl) errEl.textContent = '';
-    const body = {};
-    if (action === 'deposit') {
-      const amount = Number(($('#bank-amount') || {}).value || '');
-      if (!Number.isInteger(amount) || amount < 1 || amount > 999999999) {
-        if (errEl) errEl.textContent = t('error.invalid_argument');
-        return;
-      }
-      body.amount = amount;
-    }
-    try {
-      await api(`/api/wallet/bank/${action}`, { method: 'POST', body });
-      toast(t(action === 'deposit' ? 'wallet.bankSuccess' : 'wallet.withdrawSuccess'), 'ok');
-      await loadOverviewQuietly();
-      renderWallet();
-    } catch (err) {
-      if (errEl) errEl.textContent = errorText(err);
-    }
-  }
-  async function loadOverviewQuietly() {
-    try {
-      const data = await api('/api/overview');
-      state.overview = data;
-      state.online = data.online || 0;
-      updateTopbar();
-    } catch (err) {
-      // ignore
-    }
-  }
+
   function glyphFor(name) {
     const text = String(name || '').toLowerCase();
     if (text.includes('苹果') || text.includes('apple')) return 'apple';
@@ -648,407 +480,952 @@ ${transferForm('wl')}
     if (text.includes('绿宝石') || text.includes('emerald')) return 'emerald';
     return 'gem';
   }
-  const MARKET_TABS = ['items', 'my', 'stores', 'wanted', 'auctions', 'quote'];
 
-  function renderMarket() {
-    const view = $('#view');
-    view.innerHTML = `${pageHead(t('market.title'), t('market.sub'))}
-<section class="card">
+  const TINTS = {
+    gem: 'blue',
+    apple: 'amber',
+    ingot: 'gray',
+    wing: 'violet',
+    beacon: 'cyan',
+    totem: 'green',
+    book: 'pink',
+    wheat: 'amber',
+    potion: 'red',
+    emerald: 'green',
+  };
+
+  function tileHtml(name) {
+    const glyphName = glyphFor(name);
+    return `<span class="item-tile t-${TINTS[glyphName] || 'blue'}">${glyph(glyphName)}</span>`;
+  }
+
+  function statCardsHtml(data) {
+    const bank = data.bank || {};
+    const principal = Number(bank.principal || 0);
+    const interest = Number(bank.interest || 0);
+    const rank = Number(data.rank || 0);
+    const total = Number(data.rankTotal || 0);
+    return `<article class="card stat">
+<div class="stat-label">${icon('wallet')}${esc(t('overview.balance'))}</div>
+<div class="stat-value"><span class="cur">¥</span>${esc(money(data.balance))}</div>
+<div class="stat-foot">${esc(t('overview.balanceFoot'))}</div>
+</article>
+<article class="card stat">
+<div class="stat-label">${icon('bank')}${esc(t('overview.bank'))}</div>
+<div class="stat-value"><span class="cur">¥</span>${esc(money(principal + interest))}</div>
+<div class="stat-foot">${esc(t('overview.principal', money(principal)))} · ${esc(t('overview.interest', money(interest)))}</div>
+</article>
+<article class="card stat">
+<div class="stat-label">${icon('rank')}${esc(t('overview.rank'))}</div>
+<div class="stat-value">#${esc(rank > 0 ? rank : '-')}<span class="unit">/ ${esc(total)}</span></div>
+<div class="stat-foot">${esc(t('overview.rankOf', rank > 0 ? rank : '-', total))}</div>
+</article>`;
+  }
+
+  function serverCardHtml(server) {
+    const nodeId = Number(server.nodeId || 0);
+    return `<section class="card server-card">
 <div class="card-head">
-<div class="seg" id="market-tabs">
-${MARKET_TABS.map(
-  (tab) =>
-    `<button type="button" data-tab="${tab}" class="${state.marketTab === tab ? 'active' : ''}">${esc(t(`market.tab.${tab}`))}</button>`,
-).join('')}
+<div><h2 class="card-title">${esc(t('overview.server'))}</h2><p class="card-sub">${esc(t('overview.serverSub', nodeId))}</p></div>
+<span class="tag ${server.syncEnabled ? 'tag-green' : 'tag-gray'}">${esc(t(server.syncEnabled ? 'overview.syncOn' : 'overview.syncOff'))}</span>
 </div>
-<span class="market-count" id="market-count"></span>
+<div class="card-body server-grid">
+<div class="server-metric"><span class="server-label">${esc(t('overview.cpu'))}</span><b>${esc((Number(server.cpuPercent) || 0).toFixed(1))}%</b></div>
+<div class="server-metric"><span class="server-label">${esc(t('overview.memory'))}</span><b>${esc((Number(server.memoryPercent) || 0).toFixed(1))}%</b><span class="server-sub">${esc(formatMb(server.memoryUsedMb))} / ${esc(formatMb(server.memoryTotalMb))}</span></div>
+<div class="server-metric"><span class="server-label">${esc(t('overview.uptime'))}</span><b>${esc(formatUptime(server.uptimeSeconds))}</b></div>
+<div class="server-metric"><span class="server-label">${esc(t('overview.node'))}</span><b>#${esc(nodeId || '-')}</b></div>
 </div>
-<div class="card-body" id="market-body"></div>
 </section>`;
-    $$('#market-tabs button').forEach((btn) =>
-      btn.addEventListener('click', () => {
-        state.marketTab = btn.dataset.tab;
-        $$('#market-tabs button').forEach((node) => node.classList.toggle('active', node === btn));
-        renderMarketBody();
-        loadMarketTab();
-      }),
-    );
-    renderMarketBody();
-    loadMarketTab();
   }
 
-  function loadMarketTab() {
-    if (state.marketTab === 'items') loadMarket(true);
-    else if (state.marketTab === 'my') {
-      loadMyMarketItems();
-      loadInventory();
-    } else if (state.marketTab === 'stores') {
-      loadAllStores();
-      loadInventory();
-    } else if (state.marketTab === 'wanted') {
-      loadWanted();
-      loadInventory();
-    } else if (state.marketTab === 'auctions') {
-      loadAuctions();
-      loadInventory();
-    } else if (state.marketTab === 'quote') loadReport();
-  }
-  function inventoryOptions() {
-    return state.marketInventory.length
-      ? state.marketInventory
-          .map(
-            (item) =>
-              `<option value="${esc(item.slot)}" data-type="${esc(item.type)}" data-name="${esc(item.name)}">${esc(item.name)} × ${esc(item.count)} (${esc(item.type)})</option>`,
-          )
+  function updateOnlineCard() {
+    const list = $('#overview-online-list');
+    if (!list) return;
+    const sub = $('#overview-online-sub');
+    if (sub) sub.textContent = t('overview.onlineSub', state.online);
+    const names = state.onlineNames.slice(0, 6);
+    list.innerHTML = names.length
+      ? names
+          .map((name) => `<div class="online-row">${avatar(name, 'sm')}<span class="online-name">${esc(name)}</span></div>`)
           .join('')
-      : `<option value="">${esc(t('market.inventoryEmpty'))}</option>`;
-  }
-
-  function renderMarketBody() {
-    const body = $('#market-body');
-    if (!body) return;
-    if (state.marketTab === 'items') {
-      body.innerHTML = `<div class="market-toolbar">
-<form class="market-search" id="market-search-form">
-<input class="input" id="market-search" type="text" maxlength="64" placeholder="${esc(t('market.searchPlaceholder'))}" value="${esc(state.marketQuery)}">
-</form>
-<div class="select-wrap"><select class="select" id="market-sort">${['new', 'price_asc', 'price_desc', 'name'].map((key) => `<option value="${key}" ${state.marketSort === key ? 'selected' : ''}>${esc(t(`market.sort.${key}`))}</option>`).join('')}</select></div>
-</div>
-<div class="market-grid" id="market-grid"></div>
-<div id="market-more" class="card-body"></div>`;
-      const search = $('#market-search-form');
-      search.addEventListener('submit', (event) => {
-        event.preventDefault();
-        state.marketQuery = $('#market-search').value.trim();
-        loadMarket(true);
-      });
-      $('#market-sort').addEventListener('change', (event) => {
-        state.marketSort = event.target.value;
-        loadMarket(true);
-      });
-      renderMarketItems();
-    } else if (state.marketTab === 'my') {
-      body.innerHTML = `<section class="stack">
-<div class="card-sub">${esc(t('market.sellDesc'))}</div>
-<form class="market-form" id="market-sell-form">
-<div class="field"><label class="field-label">${esc(t('market.inventory'))}</label><div class="select-wrap"><select class="select" id="sell-slot">${inventoryOptions()}</select></div></div>
-<div class="field"><label class="field-label">${esc(t('market.itemName'))}</label><input class="input" id="sell-name" maxlength="64"></div>
-<div class="field"><label class="field-label">${esc(t('market.priceLabel'))}</label><input class="input" id="sell-price" inputmode="numeric" placeholder="1 - 999999999"></div>
-<div class="field"><label class="field-label">${esc(t('market.introduce'))}</label><input class="input" id="sell-introduce" maxlength="256"></div>
-<button class="btn btn-primary" type="submit">${esc(t('market.sell'))}</button>
-</form>
-<div class="card-head"><div class="card-title">${esc(t('market.myItems'))}</div></div>
-<div class="market-grid" id="my-market-grid"></div>
-</section>`;
-      $('#market-sell-form').addEventListener('submit', submitSellItem);
-      $('#sell-slot').addEventListener('change', (event) => {
-        const opt = event.target.selectedOptions[0];
-        const nameInput = $('#sell-name');
-        if (nameInput && !nameInput.value && opt) nameInput.value = opt.dataset.name || '';
-      });
-      renderMyMarketItems();
-    } else if (state.marketTab === 'stores') {
-      body.innerHTML = `<section class="stack">
-<div class="market-toolbar">
-<button class="btn btn-ghost btn-sm" type="button" id="store-refresh">${esc(t('common.retry'))}</button>
-<button class="btn btn-ghost btn-sm" type="button" id="store-create-toggle">${esc(t('market.storeCreate'))}</button>
-<button class="btn btn-ghost btn-sm" type="button" id="store-dissolve">${esc(t('market.storeDissolve'))}</button>
-</div>
-<form class="market-form" id="store-create-form" hidden>
-<div class="field"><label class="field-label">${esc(t('market.storeName'))}</label><input class="input" id="store-name" maxlength="64"></div>
-<div class="field"><label class="field-label">${esc(t('market.icon'))}</label><input class="input" id="store-icon" maxlength="64" placeholder="minecraft:chest"></div>
-<div class="field"><label class="field-label">${esc(t('market.introduce'))}</label><input class="input" id="store-introduce" maxlength="256"></div>
-<button class="btn btn-primary" type="submit">${esc(t('market.storeCreate'))}</button>
-</form>
-<div class="store-list" id="store-list"></div>
-<div id="store-detail"></div>
-</section>`;
-      $('#store-refresh').addEventListener('click', loadAllStores);
-      $('#store-create-toggle').addEventListener('click', () => {
-        const form = $('#store-create-form');
-        if (form) form.hidden = !form.hidden;
-      });
-      $('#store-dissolve').addEventListener('click', dissolveStore);
-      $('#store-create-form').addEventListener('submit', submitCreateStore);
-      renderAllStores();
-      renderStoreDetail();
-    } else if (state.marketTab === 'wanted') {
-      body.innerHTML = `<section class="stack">
-<form class="market-form" id="wanted-create-form">
-<div class="field"><label class="field-label">${esc(t('market.inventory'))}</label><div class="select-wrap"><select class="select" id="wanted-slot">${inventoryOptions()}</select></div></div>
-<div class="field"><label class="field-label">${esc(t('market.itemName'))}</label><input class="input" id="wanted-name" maxlength="64"></div>
-<div class="field"><label class="field-label">${esc(t('market.unitPriceLabel'))}</label><input class="input" id="wanted-price" inputmode="numeric"></div>
-<div class="field"><label class="field-label">${esc(t('market.amount'))}</label><input class="input" id="wanted-amount" inputmode="numeric" value="1"></div>
-<button class="btn btn-primary" type="submit">${esc(t('market.wantedCreate'))}</button>
-</form>
-<div class="market-grid" id="wanted-list"></div>
-</section>`;
-      $('#wanted-create-form').addEventListener('submit', submitCreateWanted);
-      renderWanted();
-    } else if (state.marketTab === 'auctions') {
-      body.innerHTML = `<section class="stack">
-<form class="market-form" id="auction-create-form">
-<div class="field"><label class="field-label">${esc(t('market.inventory'))}</label><div class="select-wrap"><select class="select" id="auction-slot">${inventoryOptions()}</select></div></div>
-<div class="field"><label class="field-label">${esc(t('market.itemName'))}</label><input class="input" id="auction-name" maxlength="64"></div>
-<div class="field"><label class="field-label">${esc(t('market.startPrice'))}</label><input class="input" id="auction-price" inputmode="numeric"></div>
-<div class="field"><label class="field-label">${esc(t('market.duration'))}</label><input class="input" id="auction-duration" inputmode="numeric" value="3600"></div>
-<button class="btn btn-primary" type="submit">${esc(t('market.auctionCreate'))}</button>
-</form>
-<div class="market-grid" id="auction-list"></div>
-</section>`;
-      $('#auction-create-form').addEventListener('submit', submitCreateAuction);
-      renderAuctions();
-    } else {
-      body.innerHTML = `<section class="stack">
-<form class="market-search" id="quote-form">
-<input class="input" id="quote-item" maxlength="64" placeholder="${esc(t('market.quotePlaceholder'))}">
-<button class="btn btn-ghost btn-sm" type="submit">${esc(t('market.quoteSearch'))}</button>
-</form>
-<div id="quote-result"></div>
-<div class="card-head"><div class="card-title">${esc(t('market.report'))}</div></div>
-<div id="report-result"></div>
-</section>`;
-      $('#quote-form').addEventListener('submit', submitQuote);
-      renderQuote();
-      renderReport();
+      : `<div class="empty">${esc(t('chat.onlineEmpty'))}</div>`;
+    const more = $('#overview-online-more');
+    if (more) {
+      const show = state.onlineNames.length > 6 && modules().chat;
+      more.hidden = !show;
+      more.innerHTML = show
+        ? `<a class="card-link" href="#/chat">${esc(t('overview.onlineMore', state.onlineNames.length))}${icon('chevron')}</a>`
+        : '';
     }
   }
-  function renderMarketItems() {
+
+  function ledgerTitle(entry) {
+    if (entry.type === 'transfer') {
+      return entry.direction === 'out'
+        ? t('ledger.transferOut', entry.toName || entry.toUuid || '-')
+        : t('ledger.transferIn', entry.fromName || entry.fromUuid || '-');
+    }
+    if (entry.type === 'bank_deposit') return t('ledger.bankDeposit');
+    if (entry.type === 'bank_withdraw') return t('ledger.bankWithdraw');
+    if (entry.type === 'bank_interest') return t('ledger.bankInterest');
+    if (entry.type && entry.type.startsWith('redenvelope')) return t('ledger.redEnvelope');
+    if (entry.type === 'market' || entry.type === 'market_buy' || entry.type === 'market_sell') return t('ledger.market');
+    if (entry.type === 'fee') return t('ledger.feeTitle');
+    return t('ledger.unknown');
+  }
+
+  function ledgerKind(entry) {
+    if (entry.type === 'transfer') return 'transfer';
+    if (entry.type === 'bank_deposit' || entry.type === 'bank_withdraw') return 'bank';
+    if (entry.type === 'bank_interest') return 'interest';
+    if (entry.type && entry.type.startsWith('redenvelope')) return 'rede';
+    if (entry.type === 'market' || entry.type === 'market_buy' || entry.type === 'market_sell') return 'market';
+    if (entry.type === 'fee') return 'fee';
+    return 'other';
+  }
+
+  function ledgerSigned(entry) {
+    const outgoing = entry.direction === 'out';
+    if (entry.type === 'transfer') return outgoing ? -(entry.amount + (entry.fee || 0)) : entry.amount;
+    if (entry.type === 'bank_deposit' || entry.type === 'bank_withdraw') return outgoing ? -entry.amount : entry.amount;
+    if (entry.type === 'bank_interest') return entry.amount - (entry.fee || 0);
+    return outgoing ? -entry.amount : entry.amount;
+  }
+
+  function ledgerNote(entry) {
+    if (!(entry.fee > 0)) return '';
+    if (entry.type === 'transfer' && entry.direction !== 'out') return '';
+    if (entry.type === 'bank_interest') return t('ledger.tax', money(entry.fee));
+    return t('ledger.fee', money(entry.fee));
+  }
+
+  function ledgerRow(entry) {
+    const kind = ledgerKind(entry);
+    const signed = ledgerSigned(entry);
+    const tone = kind === 'transfer' ? (signed >= 0 ? 'in' : 'out') : kind;
+    const tint = { in: 'blue', out: 'gray', market: 'amber', interest: 'green', bank: 'cyan', rede: 'amber', other: 'gray' }[tone] || 'gray';
+    const iconName = { in: 'in', out: 'out', market: 'bag', interest: 'trend', bank: 'bank', rede: 'star', other: 'clock' }[tone] || 'clock';
+    const meta = [timeLabel(entry.time)];
+    const note = ledgerNote(entry);
+    if (note) meta.push(note);
+    return `<div class="ledger-row">
+<span class="ticon ${tint}">${icon(iconName)}</span>
+<div class="ledger-main">
+<div class="ledger-title">${esc(ledgerTitle(entry))}</div>
+<div class="ledger-meta">${esc(meta.join(' · '))}</div>
+</div>
+<span class="amount ${signed >= 0 ? 'plus' : 'minus'}">${signed >= 0 ? '+' : '−'}${esc(money(Math.abs(signed)))}</span>
+</div>`;
+  }
+
+  function ledgerTableRow(entry) {
+    const kind = ledgerKind(entry);
+    const signed = ledgerSigned(entry);
+    const note = ledgerNote(entry);
+    return `<div class="ledger-table-row">
+<span class="time">${esc(timeLabel(entry.time))}</span>
+<span class="kind k-${kind}"><i></i>${esc(t(`ledger.kind.${kind}`))}</span>
+<div class="detail"><b>${esc(ledgerTitle(entry))}</b>${note ? `<span>${esc(note)}</span>` : ''}</div>
+<span class="amount ${signed >= 0 ? 'plus' : 'minus'}">${signed >= 0 ? '+' : '−'}${esc(money(Math.abs(signed)))}</span>
+</div>`;
+  }
+
+  function filteredLedger() {
+    if (state.ledgerFilter === 'all') return state.ledger;
+    return state.ledger.filter((entry) => ledgerKind(entry) === state.ledgerFilter);
+  }
+
+  function transferFormHtml(prefix, options = {}) {
+    const cfg = config();
+    const feePct = percent(cfg.exchangeRate);
+    const chips = options.chips
+      ? `<div class="chips">${[100, 500, 1000, 2000]
+          .map((value) => `<button class="chip" type="button" data-amount="${value}">¥${esc(intFmt(value))}</button>`)
+          .join('')}</div>`
+      : '';
+    const note = options.note
+      ? `<div class="field">
+<label class="field-label" for="${prefix}-note">${esc(t('wallet.note'))} <span class="hint">${esc(t('wallet.noteHint'))}</span></label>
+<div class="input-wrap"><input class="input" id="${prefix}-note" name="note" type="text" maxlength="64" autocomplete="off" placeholder="${esc(t('wallet.notePlaceholder'))}"></div>
+</div>`
+      : '';
+    const summary = options.summary
+      ? `<div class="summary">
+<div class="summary-row"><span>${esc(t('wallet.feeLine', feePct))}</span><b data-fee>¥${esc(money(0))}</b></div>
+<div class="summary-row total"><span>${esc(t('wallet.receiveLine'))}</span><b data-total>¥${esc(money(0))}</b></div>
+</div>`
+      : '';
+    return `<form class="card-body stack" id="${prefix}-form" novalidate>
+<div class="field">
+<label class="field-label" for="${prefix}-target">${esc(t('wallet.target'))}</label>
+<div class="input-wrap">${icon('search', 'input-lead')}<input class="input has-lead" id="${prefix}-target" name="target" type="text" maxlength="32" autocomplete="off" spellcheck="false" placeholder="${esc(t('wallet.targetPlaceholder'))}"></div>
+</div>
+<div class="field">
+<label class="field-label" for="${prefix}-amount">${esc(t('wallet.amount'))} <span class="hint">${esc(t('wallet.feeRate', feePct))}</span></label>
+<div class="input-wrap"><span class="input-cur">¥</span><input class="input has-cur has-trail" id="${prefix}-amount" name="amount" type="text" inputmode="numeric" autocomplete="off" placeholder="${esc(t('wallet.amountPlaceholder'))}"><button class="input-trail" type="button" data-amount="all">${esc(t('wallet.all'))}</button></div>
+${chips}
+</div>
+${note}
+${summary}
+<p class="field-error" data-error role="alert"></p>
+<button class="btn btn-primary btn-block" type="submit">${esc(t('wallet.submit'))}</button>
+</form>`;
+  }
+
+  function wireTransferForm(form, prefix) {
+    if (!form) return;
+    const target = form.querySelector('[name="target"]');
+    const amount = form.querySelector('[name="amount"]');
+    const note = form.querySelector('[name="note"]');
+    const err = form.querySelector('[data-error]');
+    const feeEl = form.querySelector('[data-fee]');
+    const totalEl = form.querySelector('[data-total]');
+    const cfg = config();
+    const rate = Math.min(1, Math.max(0, Number(cfg.exchangeRate || 0)));
+    const minAmount = Math.max(1, Number(cfg.transferMinAmount || 1));
+    const threshold = Math.max(0, Number(cfg.transferConfirmThreshold || 0));
+    const clearError = () => {
+      if (target) target.classList.remove('invalid');
+      if (amount) amount.classList.remove('invalid');
+      if (err) err.textContent = '';
+    };
+    const feeFor = (value) => {
+      const received = Math.max(0, Math.floor(value * (1 - rate)));
+      return { received, fee: Math.max(0, value - received) };
+    };
+    const updateSummary = () => {
+      if (!feeEl || !totalEl) return;
+      const value = parseAmount(amount ? amount.value : '');
+      const valid = Number.isFinite(value) && value > 0 ? value : 0;
+      const { received, fee } = feeFor(valid);
+      feeEl.textContent = `¥${money(fee)}`;
+      totalEl.textContent = `¥${money(received)}`;
+    };
+    if (target) target.addEventListener('input', clearError);
+    if (amount) amount.addEventListener('input', () => {
+      clearError();
+      updateSummary();
+    });
+    form.querySelectorAll('[data-amount]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        if (!amount) return;
+        const raw = chip.dataset.amount;
+        amount.value = raw === 'all' ? String(Math.max(0, Math.floor(Number(state.overview ? state.overview.balance : 0)))) : raw;
+        clearError();
+        updateSummary();
+        amount.focus();
+      });
+    });
+    updateSummary();
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      clearError();
+      if (!target || !amount) return;
+      const targetName = target.value.trim();
+      if (!targetName) {
+        target.classList.add('invalid');
+        if (err) err.textContent = t('wallet.invalidTarget');
+        target.focus();
+        return;
+      }
+      if (state.session && targetName.toLowerCase() === state.session.player.name.toLowerCase()) {
+        target.classList.add('invalid');
+        if (err) err.textContent = t('wallet.selfTransfer');
+        target.focus();
+        return;
+      }
+      const value = parseAmount(amount.value);
+      if (!Number.isFinite(value) || value < 1 || value > 999999999) {
+        amount.classList.add('invalid');
+        if (err) err.textContent = t('wallet.invalidAmount');
+        amount.focus();
+        return;
+      }
+      if (value < minAmount) {
+        amount.classList.add('invalid');
+        if (err) err.textContent = t('wallet.belowMin', money(minAmount));
+        amount.focus();
+        return;
+      }
+      if (!form.dataset.idem) form.dataset.idem = idemKey();
+      const payload = { target: targetName, amount: value, note: note ? note.value.trim() : '' };
+      if (threshold > 0 && value > threshold) {
+        openTransferConfirm({ ...payload, key: form.dataset.idem, form, errEl: err });
+        return;
+      }
+      submitTransfer({ ...payload, confirmed: false, key: form.dataset.idem, form, errEl: err });
+    });
+  }
+
+  function openTransferConfirm({ target, amount, note = '', key, form, errEl }) {
+    const cfg = config();
+    const rate = Math.min(1, Math.max(0, Number(cfg.exchangeRate || 0)));
+    const threshold = Math.max(0, Number(cfg.transferConfirmThreshold || 0));
+    const received = Math.max(0, Math.floor(amount * (1 - rate)));
+    const fee = Math.max(0, amount - received);
+    const body = `<div class="kv-list">
+<div class="kv"><span>${esc(t('wallet.target'))}</span><b>${avatar(target, 'sm')}${esc(target)}</b></div>
+<div class="kv"><span>${esc(t('wallet.amount'))}</span><b>¥${esc(money(amount))}</b></div>
+<div class="kv"><span>${esc(t('wallet.feeLine', percent(cfg.exchangeRate)))}</span><b>¥${esc(money(fee))}</b></div>
+${note ? `<div class="kv"><span>${esc(t('wallet.note'))}</span><b>${esc(note)}</b></div>` : ''}
+<div class="kv total"><span>${esc(t('wallet.receiveLine'))}</span><b>¥${esc(money(received))}</b></div>
+</div>
+${threshold > 0 && amount > threshold ? `<div class="callout">${icon('shield')}<span>${esc(t('wallet.confirmWarning', intFmt(threshold)))}</span></div>` : ''}`;
+    showModal({
+      title: t('wallet.confirmTitle'),
+      desc: t('wallet.confirmDesc'),
+      body,
+      actions: [
+        { id: 'cancel', label: t('common.cancel'), cls: 'btn-ghost' },
+        {
+          id: 'ok',
+          label: t('wallet.confirmOk'),
+          cls: 'btn-primary',
+          pendingLabel: t('wallet.confirmPending'),
+          onClick: () => submitTransfer({ target, amount, note, confirmed: true, key, form, errEl }),
+        },
+      ],
+    });
+  }
+
+  async function submitTransfer({ target, amount, note, confirmed, key, form, errEl }) {
+    if (errEl) errEl.textContent = '';
+    try {
+      await api('/api/wallet/transfer', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': key },
+        body: { target, amount, note, confirmed },
+      });
+      if (form) {
+        delete form.dataset.idem;
+        form.reset();
+      }
+      toast(t('wallet.success'), 'ok');
+      await refreshAfterAction();
+      return true;
+    } catch (err) {
+      if (err.code === 'confirm_required' && !confirmed) {
+        openTransferConfirm({ target, amount, note, key, form, errEl });
+        return false;
+      }
+      if (err.code !== 'idempotency_conflict' && err.code !== 'request_timeout' && err.code !== 'network') {
+        if (form) delete form.dataset.idem;
+      }
+      if (errEl) errEl.textContent = errorText(err);
+      else toast(errorText(err), 'err');
+      return false;
+    }
+  }
+
+  async function loadOverviewQuietly() {
+    try {
+      const data = await api('/api/overview');
+      if (!state.session) return null;
+      state.overview = data;
+      state.online = data.online || 0;
+      updateTopbar();
+      return data;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  async function refreshAfterAction() {
+    await loadOverviewQuietly();
+    if (!state.session) return;
+    if (state.page === 'overview') await renderOverview();
+    else if (state.page === 'wallet') await renderWallet();
+  }
+
+  async function renderOverview() {
+    if (!state.session) return;
+    const view = $('#view');
+    try {
+      const data = await api('/api/overview');
+      if (!state.session || state.page !== 'overview') return;
+      state.overview = data;
+      state.online = data.online || 0;
+      updateTopbar();
+      const mods = modules();
+      const recent = (data.recentLedger || []).length
+        ? data.recentLedger.map((entry) => ledgerRow(entry)).join('')
+        : `<div class="empty">${esc(t('overview.noRecent'))}</div>`;
+      const quick = mods.transfer
+        ? `<section class="card">
+<div class="card-head"><div><h2 class="card-title">${esc(t('wallet.transfer'))}</h2><p class="card-sub">${esc(t('overview.quickDesc'))}</p></div></div>
+${transferFormHtml('ov', { summary: true })}
+</section>`
+        : '';
+      const onlineLink = mods.chat
+        ? `<a class="card-link" href="#/chat">${esc(t('overview.toChat'))}${icon('chevron')}</a>`
+        : '';
+      view.innerHTML = `${pageHead(
+        t('overview.greet', t(greetingKey()), state.session.player.name),
+        t('overview.sub'),
+        dateLabel(),
+      )}
+<div class="stack">
+<section class="stat-grid">${statCardsHtml(data)}</section>
+<div class="two-col">
+<section class="card">
+<div class="card-head"><div><h2 class="card-title">${esc(t('overview.recent'))}</h2><p class="card-sub">${esc(t('overview.recentSub'))}</p></div><a class="card-link" href="#/wallet">${esc(t('overview.viewAll'))}${icon('chevron')}</a></div>
+<div class="ledger">${recent}</div>
+</section>
+<div class="stack">
+${quick}
+<section class="card">
+<div class="card-head"><div><h2 class="card-title">${esc(t('overview.online'))}</h2><p class="card-sub" id="overview-online-sub"></p></div>${onlineLink}</div>
+<div class="online-list" id="overview-online-list"></div>
+<div class="online-more" id="overview-online-more" hidden></div>
+</section>
+</div>
+</div>
+${serverCardHtml(data.server || {})}
+</div>`;
+      updateOnlineCard();
+      wireTransferForm($('#ov-form'), 'ov');
+    } catch (err) {
+      if (!state.session || state.page !== 'overview') return;
+      view.innerHTML = `<div class="card"><div class="empty">${esc(errorText(err))}</div></div>`;
+    }
+  }
+
+  async function renderWallet() {
+    if (!state.session) return;
+    const view = $('#view');
+    if (!state.overview) await loadOverviewQuietly();
+    if (!state.session || state.page !== 'wallet') return;
+    if (!state.overview) {
+      view.innerHTML = `<div class="card"><div class="empty">${esc(t('error.unknown'))}</div></div>`;
+      return;
+    }
+    const data = state.overview;
+    const mods = modules();
+    const cfg = config();
+    const session = state.session;
+    const bank = data.bank || {};
+    const principal = Number(bank.principal || 0);
+    const interest = Number(bank.interest || 0);
+    const bankTotal = principal + interest;
+    const bankSide = mods.bank
+      ? `<div class="hero-stat"><span>${esc(t('wallet.bankPrincipal'))}</span><b>¥${esc(money(principal))}</b></div>
+<div class="hero-stat"><span>${esc(t('wallet.bankInterest'))}</span><b>¥${esc(money(interest))}</b></div>
+<div class="hero-stat"><span>${esc(t('wallet.bankRate'))}</span><b>${esc(percent(cfg.bankDailyRate))}</b></div>`
+      : '';
+    const heroActions = mods.bank
+      ? `<div class="hero-actions">
+<button class="hero-btn" type="button" data-action="bank-deposit">${icon('in')}${esc(t('wallet.deposit'))}</button>
+<button class="hero-btn" type="button" data-action="bank-withdraw">${icon('out')}${esc(t('wallet.withdraw'))}</button>
+</div>`
+      : '';
+    const hero = `<section class="hero">
+<div class="hero-main">
+<div class="hero-label">${icon('wallet')}${esc(t('wallet.available'))}</div>
+<div class="hero-value"><span class="cur">¥</span>${esc(money(data.balance))}</div>
+${heroActions}
+</div>
+${mods.bank ? `<div class="hero-side">${bankSide}</div>` : ''}
+</section>`;
+    const transfer = mods.transfer
+      ? `<section class="card">
+<div class="card-head"><div><h2 class="card-title">${esc(t('wallet.transfer'))}</h2><p class="card-sub">${esc(t('wallet.transferDesc'))}</p></div></div>
+${transferFormHtml('wl', { note: true, chips: true, summary: true })}
+</section>`
+      : `<section class="card">
+<div class="card-head"><div><h2 class="card-title">${esc(t('wallet.transfer'))}</h2><p class="card-sub">${esc(t('wallet.transferDesc'))}</p></div></div>
+<div class="card-body"><div class="hint">${esc(t('error.module_disabled'))}</div></div>
+</section>`;
+    const bankCard = mods.bank
+      ? `<section class="card">
+<div class="card-head"><div><h2 class="card-title">${esc(t('wallet.bank'))}</h2><p class="card-sub">${esc(t('wallet.bankDesc'))}</p></div></div>
+<div class="card-body">
+<div class="kv-list">
+<div class="kv"><span>${esc(t('wallet.principal'))}</span><b>¥${esc(money(principal))}</b></div>
+<div class="kv"><span>${esc(t('wallet.interest'))}</span><b>¥${esc(money(interest))}</b></div>
+<div class="kv total"><span>${esc(t('wallet.bankTotal'))}</span><b>¥${esc(money(bankTotal))}</b></div>
+</div>
+<div class="chips wallet-actions">
+<button class="btn btn-ghost btn-sm" type="button" data-action="bank-deposit">${icon('in')}${esc(t('wallet.deposit'))}</button>
+<button class="btn btn-ghost btn-sm" type="button" data-action="bank-withdraw">${icon('out')}${esc(t('wallet.withdraw'))}</button>
+</div>
+<p class="card-sub wallet-note">${esc(t('wallet.bankNote', money(cfg.bankMinDeposit), percent(cfg.bankDailyRate)))}</p>
+</div>
+</section>`
+      : '';
+    const sessionCard = `<section class="card">
+<div class="card-head"><div><h2 class="card-title">${esc(t('wallet.session'))}</h2><p class="card-sub">${esc(t('wallet.sessionDesc'))}</p></div></div>
+<div class="card-body">
+<div class="kv-list">
+<div class="kv"><span>${esc(t('settings.status'))}</span><b>${esc(t(session.online ? 'settings.online' : 'settings.offline'))}</b></div>
+<div class="kv"><span>${esc(t('wallet.sessionValid'))}</span><b>${esc(dateTime(session.expiresAt))}</b></div>
+<div class="kv"><span>${esc(t('wallet.bindMethod'))}</span><b><code>/web bind</code></b></div>
+</div>
+</div>
+</section>`;
+    const filters = ['all', 'transfer', 'market', 'bank', 'interest']
+      .map(
+        (key) =>
+          `<button type="button" data-filter="${key}" class="${state.ledgerFilter === key ? 'active' : ''}">${esc(t(`wallet.filter.${key}`))}</button>`,
+      )
+      .join('');
+    view.innerHTML = `${pageHead(t('wallet.title'), t('wallet.sub'))}
+<div class="stack">
+${hero}
+<div class="two-col">
+${transfer}
+<div class="stack">${bankCard}${sessionCard}</div>
+</div>
+<section class="card">
+<div class="card-head"><div><h2 class="card-title">${esc(t('wallet.history'))}</h2><p class="card-sub" id="ledger-count"></p></div><div class="seg" id="ledger-filter">${filters}</div></div>
+<div class="ledger-table-head"><span>${esc(t('ledger.colTime'))}</span><span>${esc(t('ledger.colKind'))}</span><span>${esc(t('ledger.colDetail'))}</span><span class="num">${esc(t('ledger.colAmount'))}</span></div>
+<div class="ledger" id="ledger-list"><div class="empty">${esc(t('common.loading'))}</div></div>
+<div class="card-body" id="ledger-more"></div>
+</section>
+</div>`;
+    wireTransferForm($('#wl-form'), 'wl');
+    $$('#ledger-filter button').forEach((button) =>
+      button.addEventListener('click', () => {
+        state.ledgerFilter = button.dataset.filter;
+        $$('#ledger-filter button').forEach((node) => node.classList.toggle('active', node === button));
+        renderLedgerList();
+      }),
+    );
+    await loadLedger(true);
+  }
+
+  function renderLedgerList() {
+    const list = $('#ledger-list');
+    const more = $('#ledger-more');
+    if (!list || !more) return;
+    const rows = filteredLedger();
+    const count = $('#ledger-count');
+    if (count) count.textContent = t('wallet.historyCount', rows.length);
+    list.innerHTML = rows.length
+      ? rows.map((entry) => ledgerTableRow(entry)).join('')
+      : `<div class="empty">${esc(t('wallet.empty'))}</div>`;
+    more.innerHTML =
+      state.ledgerHasMore && state.ledgerFilter === 'all'
+        ? `<button class="btn btn-ghost btn-sm" type="button" id="ledger-load-more">${esc(t('wallet.loadMore'))}</button>`
+        : '';
+    const button = $('#ledger-load-more');
+    if (button) button.addEventListener('click', () => loadLedger(false));
+  }
+
+  async function loadLedger(reset) {
+    if (!state.session) return;
+    if (reset) {
+      state.ledger = [];
+      state.ledgerCursor = '';
+      state.ledgerHasMore = false;
+    }
+    try {
+      const query = new URLSearchParams({ limit: '20' });
+      if (!reset && state.ledgerCursor) query.set('before', state.ledgerCursor);
+      const data = await api(`/api/wallet/ledger?${query.toString()}`);
+      if (!state.session || state.page !== 'wallet') return;
+      state.ledger.push(...(data.entries || []));
+      state.ledgerCursor = data.nextCursor || '';
+      state.ledgerHasMore = !!data.hasMore;
+      renderLedgerList();
+    } catch (err) {
+      if (state.session && state.page === 'wallet') {
+        const list = $('#ledger-list');
+        if (list && !state.ledger.length) list.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
+        else toast(errorText(err), 'err');
+      }
+    }
+  }
+
+  function openBankDeposit() {
+    if (!state.session || !modules().bank) return;
+    const cfg = config();
+    const minDeposit = Math.max(0, Number(cfg.bankMinDeposit || 0));
+    const balance = Number(state.overview ? state.overview.balance : 0);
+    const body = `<div class="field">
+<label class="field-label" for="bank-amount">${esc(t('wallet.depositAmount'))} <span class="hint">${esc(t('wallet.availableValue', money(balance)))}</span></label>
+<div class="input-wrap"><span class="input-cur">¥</span><input class="input has-cur" id="bank-amount" type="text" inputmode="numeric" autocomplete="off" placeholder="${esc(t('wallet.amountPlaceholder'))}"></div>
+<p class="field-error" data-error role="alert"></p>
+</div>
+<div class="callout info">${icon('info')}<span>${esc(t('wallet.depositCallout', money(minDeposit), percent(cfg.bankDailyRate)))}</span></div>`;
+    showModal({
+      title: t('wallet.depositTitle'),
+      desc: t('wallet.depositDesc', percent(cfg.bankDailyRate)),
+      body,
+      actions: [
+        { id: 'cancel', label: t('common.cancel'), cls: 'btn-ghost' },
+        {
+          id: 'ok',
+          label: t('wallet.depositOk'),
+          cls: 'btn-primary',
+          pendingLabel: t('wallet.depositPending'),
+          onClick: async () => {
+            const root = $('#modal-root');
+            const input = $('#bank-amount', root);
+            const err = $('[data-error]', root);
+            const value = parseAmount(input ? input.value : '');
+            if (!Number.isFinite(value) || value < 1) {
+              if (input) input.classList.add('invalid');
+              if (err) err.textContent = t('wallet.depositInvalid');
+              return false;
+            }
+            if (minDeposit > 0 && value < minDeposit) {
+              if (input) input.classList.add('invalid');
+              if (err) err.textContent = t('wallet.minDeposit', money(minDeposit));
+              return false;
+            }
+            if (value > balance) {
+              if (input) input.classList.add('invalid');
+              if (err) err.textContent = t('wallet.insufficient', money(balance));
+              return false;
+            }
+            try {
+              await api('/api/wallet/bank/deposit', { method: 'POST', body: { amount: value } });
+              toast(t('wallet.bankSuccess'), 'ok');
+              await refreshAfterAction();
+              return true;
+            } catch (error) {
+              if (err) err.textContent = errorText(error);
+              else toast(errorText(error), 'err');
+              return false;
+            }
+          },
+        },
+      ],
+    });
+    const input = $('#bank-amount');
+    if (input) {
+      input.addEventListener('input', () => {
+        input.classList.remove('invalid');
+        const err = $('[data-error]', $('#modal-root'));
+        if (err) err.textContent = '';
+      });
+      setTimeout(() => input.focus(), 30);
+    }
+  }
+
+  function openBankWithdraw() {
+    if (!state.session || !modules().bank) return;
+    const bank = state.overview && state.overview.bank ? state.overview.bank : { principal: 0, interest: 0 };
+    const principal = Number(bank.principal || 0);
+    const interest = Number(bank.interest || 0);
+    if (principal <= 0) {
+      toast(t('wallet.withdrawNone'), 'err');
+      return;
+    }
+    const body = `<div class="kv-list">
+<div class="kv"><span>${esc(t('wallet.principal'))}</span><b>¥${esc(money(principal))}</b></div>
+<div class="kv"><span>${esc(t('wallet.interest'))}</span><b>¥${esc(money(interest))}</b></div>
+<div class="kv total"><span>${esc(t('wallet.bankTotal'))}</span><b>¥${esc(money(principal + interest))}</b></div>
+</div>
+<div class="callout info">${icon('info')}<span>${esc(t('wallet.withdrawCallout'))}</span></div>`;
+    showModal({
+      title: t('wallet.withdrawTitle'),
+      desc: t('wallet.withdrawDesc'),
+      body,
+      actions: [
+        { id: 'cancel', label: t('common.cancel'), cls: 'btn-ghost' },
+        {
+          id: 'ok',
+          label: t('wallet.withdrawOk'),
+          cls: 'btn-primary',
+          pendingLabel: t('wallet.withdrawPending'),
+          onClick: async () => {
+            try {
+              await api('/api/wallet/bank/withdraw', { method: 'POST', body: {} });
+              toast(t('wallet.withdrawSuccess'), 'ok');
+              await refreshAfterAction();
+              return true;
+            } catch (error) {
+              toast(errorText(error), 'err');
+              return false;
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  function itemCardHtml(item) {
+    const price = Number(item.price || 0);
+    const quantity = Number(item.quantity || 0);
+    const unit = Number(item.unitPrice || 0);
+    return `<article class="item-card">
+<div class="item-top">
+${tileHtml(item.name)}
+<div class="item-info">
+<div class="item-name">${esc(item.name)}</div>
+<div class="item-by">${esc(t('market.itemBy', item.seller || '-', intFmt(quantity)))}</div>
+</div>
+</div>
+<div class="item-foot">
+<div>
+<div class="price"><span class="cur">¥</span>${esc(money(price))}</div>
+<div class="price-sub">${esc(t('market.unitPrice', money(unit)))}</div>
+</div>
+<button class="btn btn-ghost btn-sm" type="button" data-buy-listing="${esc(item.id)}">${esc(t('market.buy'))}</button>
+</div>
+</article>`;
+  }
+
+  function renderMarket() {
+    if (!state.session) return;
+    if (!modules().market) {
+      navigate('overview');
+      return;
+    }
+    const view = $('#view');
+    const tab = state.marketTab;
+    const tabs = ['items', 'stores', 'quote']
+      .map(
+        (key) =>
+          `<button type="button" data-tab="${key}" class="${tab === key ? 'active' : ''}">${esc(t(`market.tab.${key}`))}</button>`,
+      )
+      .join('');
+    let toolbarExtra = '';
+    if (tab === 'items') {
+      const options = ['new', 'price_asc', 'price_desc', 'name']
+        .map(
+          (key) =>
+            `<option value="${key}" ${state.marketSort === key ? 'selected' : ''}>${esc(t(`market.sort.${key}`))}</option>`,
+        )
+        .join('');
+      toolbarExtra = `<div class="market-search">${icon('search')}<input class="input" id="market-search" type="text" maxlength="64" placeholder="${esc(t('market.searchPlaceholder'))}" value="${esc(state.marketQuery)}" aria-label="${esc(t('market.searchLabel'))}"></div>
+<div class="select-wrap"><select class="select" id="market-sort" aria-label="${esc(t('market.sortLabel'))}">${options}</select>${icon('chevron')}</div>
+<span class="market-count" id="market-count"></span>`;
+    } else if (tab === 'stores') {
+      toolbarExtra = `<span class="market-count" id="market-count"></span>`;
+    }
+    let body = '';
+    if (tab === 'items') {
+      body = `<div class="market-grid" id="market-grid"><div class="empty market-empty">${esc(t('common.loading'))}</div></div><div class="market-more" id="market-more"></div>`;
+    } else if (tab === 'stores') {
+      body = `<div class="store-list" id="store-list"><div class="empty">${esc(t('common.loading'))}</div></div><div id="store-detail"></div>`;
+    } else {
+      body = `<div class="stack">
+<section class="card">
+<div class="card-head"><div><h2 class="card-title">${esc(t('market.quoteTitle'))}</h2><p class="card-sub">${esc(t('market.quoteSub'))}</p></div></div>
+<form class="card-body stack" id="quote-form" novalidate>
+<div class="field">
+<label class="field-label" for="quote-item">${esc(t('market.itemName'))}</label>
+<div class="input-wrap">${icon('search', 'input-lead')}<input class="input has-lead" id="quote-item" type="text" maxlength="64" autocomplete="off" placeholder="${esc(t('market.quotePlaceholder'))}"></div>
+</div>
+<button class="btn btn-primary" type="submit">${esc(t('market.quoteSearch'))}</button>
+</form>
+<div class="card-body" id="quote-result"></div>
+</section>
+<section class="card">
+<div class="card-head"><div><h2 class="card-title">${esc(t('market.report'))}</h2><p class="card-sub">${esc(t('market.reportSub'))}</p></div></div>
+<div class="card-body" id="report-result"><div class="empty">${esc(t('common.loading'))}</div></div>
+</section>
+</div>`;
+    }
+    view.innerHTML = `${pageHead(t('market.title'), t('market.sub'))}
+<div class="stack">
+<div class="market-toolbar">
+<div class="seg" id="market-tabs">${tabs}</div>
+${toolbarExtra}
+</div>
+<div id="market-body">${body}</div>
+</div>`;
+    $$('#market-tabs button').forEach((button) =>
+      button.addEventListener('click', () => {
+        state.marketTab = button.dataset.tab;
+        renderMarket();
+      }),
+    );
+    if (tab === 'items') {
+      const search = $('#market-search');
+      const sort = $('#market-sort');
+      let timer = null;
+      if (search) {
+        search.addEventListener('input', () => {
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            state.marketQuery = search.value.trim();
+            loadMarket(true);
+          }, 250);
+        });
+        search.addEventListener('keydown', (event) => {
+          if (event.key !== 'Enter') return;
+          event.preventDefault();
+          clearTimeout(timer);
+          state.marketQuery = search.value.trim();
+          loadMarket(true);
+        });
+      }
+      if (sort) {
+        sort.addEventListener('change', () => {
+          state.marketSort = sort.value;
+          loadMarket(true);
+        });
+      }
+      loadMarket(true);
+    } else if (tab === 'stores') {
+      loadStoresAll();
+    } else {
+      wireQuotePanel();
+      loadReport();
+    }
+  }
+
+  function renderMarketGrid() {
     const grid = $('#market-grid');
     const more = $('#market-more');
     if (!grid || !more) return;
     const count = $('#market-count');
-    if (count) count.textContent = String(state.marketItems.length);
-    if (!state.marketItems.length) {
-      grid.innerHTML = `<div class="empty">${esc(t('market.empty'))}</div>`;
-    } else {
-      grid.innerHTML = state.marketItems
-        .map(
-          (item) => `<article class="item-card">
-<div class="item-top">
-<div class="item-tile">${glyph(glyphFor(item.name))}</div>
-<div class="item-info">
-<div class="item-name">${esc(item.name)}</div>
-<div class="item-by">${esc(t('market.seller', item.seller))}</div>
-</div>
-</div>
-<div class="item-foot">
-<div><div class="price">${esc(money(item.price))}</div><div class="price-sub">${esc(t('market.unitPrice', money(item.unitPrice)))} · ${esc(t('market.quantity', item.quantity))}</div></div>
-<button class="btn btn-ghost btn-sm" type="button" data-action="buy" data-id="${esc(item.id)}" data-name="${esc(item.name)}" data-qty="${esc(item.quantity)}" data-price="${esc(item.price)}">${esc(t('market.buy'))}</button>
-</div>
-</article>`,
-        )
-        .join('');
-    }
+    if (count) count.textContent = t('market.countItems', state.marketItems.length);
+    grid.innerHTML = state.marketItems.length
+      ? state.marketItems.map((item) => itemCardHtml(item)).join('')
+      : `<div class="empty market-empty">${esc(t('market.empty'))}</div>`;
     more.innerHTML = state.marketHasMore
       ? `<button class="btn btn-ghost btn-sm" type="button" id="market-load-more">${esc(t('market.loadMore'))}</button>`
       : '';
-    const button = $('#market-load-more');
-    if (button) button.addEventListener('click', () => loadMarket(false));
-    $$('[data-action="buy"]', grid).forEach((btn) =>
-      btn.addEventListener('click', () => {
-        const item = {
-          id: btn.dataset.id,
-          name: btn.dataset.name,
-          quantity: Number(btn.dataset.qty),
-          price: Number(btn.dataset.price),
-        };
-        openModal({
-          title: t('market.buyTitle'),
-          desc: t('market.buyDesc', item.name, item.quantity, money(item.price)),
-          confirmText: t('market.buyOk'),
-          onConfirm: () => buyListing(item),
-        });
+    const loadMore = $('#market-load-more');
+    if (loadMore) loadMore.addEventListener('click', () => loadMarket(false));
+    $$('[data-buy-listing]', grid).forEach((button) =>
+      button.addEventListener('click', () => {
+        const item = state.marketItems.find((entry) => entry.id === button.dataset.buyListing);
+        if (item) openBuyModal(item);
       }),
     );
   }
+
   async function loadMarket(reset) {
+    if (!state.session) return;
+    if (reset) {
+      state.marketItems = [];
+      state.marketCursor = '';
+      state.marketHasMore = false;
+    }
+    const seq = ++state.marketSeq;
     try {
-      const query = new URLSearchParams({ limit: '20', sort: state.marketSort });
+      const query = new URLSearchParams({ limit: '20', sort: state.marketSort || 'new' });
       if (state.marketQuery) query.set('q', state.marketQuery);
       if (!reset && state.marketCursor) query.set('before', state.marketCursor);
       const data = await api(`/api/market/items?${query.toString()}`);
-      if (reset) state.marketItems = [];
+      if (seq !== state.marketSeq || !state.session || state.page !== 'market' || state.marketTab !== 'items') return;
       state.marketItems.push(...(data.items || []));
       state.marketCursor = data.nextCursor || '';
       state.marketHasMore = !!data.hasMore;
-      if (state.page === 'market' && state.marketTab === 'items') renderMarketItems();
+      renderMarketGrid();
     } catch (err) {
-      if (state.page === 'market') toast(errorText(err), 'err');
+      if (seq === state.marketSeq && state.session && state.page === 'market' && state.marketTab === 'items') {
+        const grid = $('#market-grid');
+        if (grid && !state.marketItems.length) grid.innerHTML = `<div class="empty market-empty">${esc(errorText(err))}</div>`;
+        toast(errorText(err), 'err');
+      }
     }
   }
-  async function buyListing(item) {
-    try {
-      await api(`/api/market/items/${encodeURIComponent(item.id)}/buy`, {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey() },
-        body: {},
-      });
-      toast(t('market.buySuccess'), 'ok');
-      loadMarket(true);
-      loadOverviewQuietly();
-    } catch (err) {
-      toast(errorText(err), 'err');
-    }
-  }
-  async function loadStores() {
-    try {
-      const data = await api('/api/market/stores');
-      state.marketStores = data.stores || [];
-      if (state.page === 'market' && state.marketTab === 'stores') renderStores();
-    } catch (err) {
-      if (state.page === 'market') toast(errorText(err), 'err');
-    }
-  }
-  function renderStores() {
-    const list = $('#store-list');
-    if (!list) return;
-    const count = $('#market-count');
-    if (count) count.textContent = String(state.marketStores.length);
-    list.innerHTML = state.marketStores.length
-      ? state.marketStores
-          .map(
-            (store) => `<div class="store-card">
-<div class="item-tile">${icon('bag')}</div>
-<div class="store-main">
-<div class="store-name">${esc(store.name)}</div>
-<div class="store-desc">${esc(store.introduce)}</div>
+
+  function openBuyModal(item) {
+    const balance = state.overview ? Number(state.overview.balance) : null;
+    const price = Number(item.price || 0);
+    const quantity = Number(item.quantity || 0);
+    const after = balance != null ? balance - price : null;
+    const insufficient = after != null && after < 0;
+    const body = `<div class="kv-list">
+<div class="kv"><span>${esc(t('market.item'))}</span><b>${esc(item.name)} ×${esc(intFmt(quantity))}</b></div>
+<div class="kv"><span>${esc(t('market.seller'))}</span><b>${avatar(item.seller || '?', 'sm')}${esc(item.seller || '-')}</b></div>
+${after != null ? `<div class="kv"><span>${esc(t('market.afterBalance'))}</span><b>¥${esc(money(after))}</b></div>` : ''}
+<div class="kv total"><span>${esc(t('market.total'))}</span><b>¥${esc(money(price))}</b></div>
 </div>
-<div class="store-stats"><span class="store-stat">${esc(t('market.owner', store.owner))}</span></div>
-</div>`,
-          )
-          .join('')
-      : `<div class="empty">${esc(t('market.noStores'))}</div>`;
-  }
-  async function loadMyMarketItems() {
-    try {
-      const data = await api('/api/market/my/items');
-      state.marketMyItems = data.items || [];
-      if (state.page === 'market' && state.marketTab === 'my') renderMyMarketItems();
-    } catch (err) {
-      if (state.page === 'market') toast(errorText(err), 'err');
-    }
-  }
-  function renderMyMarketItems() {
-    const grid = $('#my-market-grid');
-    if (!grid) return;
-    grid.innerHTML = state.marketMyItems.length
-      ? state.marketMyItems
-          .map(
-            (item) => `<article class="item-card">
-<div class="item-top">
-<div class="item-tile">${glyph(glyphFor(item.name))}</div>
-<div class="item-info">
-<div class="item-name">${esc(item.name)}</div>
-<div class="item-by">${esc(t('market.quantity', item.quantity))}</div>
-</div>
-</div>
-<div class="item-foot">
-<div><div class="price">${esc(money(item.price))}</div></div>
-<button class="btn btn-ghost btn-sm" type="button" data-action="offshelf" data-id="${esc(item.id)}">${esc(t('market.offshelf'))}</button>
-</div>
-</article>`,
-          )
-          .join('')
-      : `<div class="empty">${esc(t('market.myEmpty'))}</div>`;
-    $$('[data-action="offshelf"]', grid).forEach((btn) =>
-      btn.addEventListener('click', () => offshelfListing(btn.dataset.id)),
-    );
-  }
-  async function loadInventory() {
-    try {
-      const data = await api('/api/market/inventory');
-      state.marketInventory = data.items || [];
-    } catch (err) {
-      state.marketInventory = [];
-    }
-    ['#sell-slot', '#wanted-slot', '#auction-slot', '#store-upload-slot'].forEach((sel) => {
-      const el = $(sel);
-      if (el) el.innerHTML = inventoryOptions();
+${
+  insufficient
+    ? `<div class="callout">${icon('shield')}<span>${esc(t('market.insufficient', money(balance)))}</span></div>`
+    : `<div class="callout info">${icon('bag')}<span>${esc(t('market.buyCallout'))}</span></div>`
+}`;
+    const key = idemKey();
+    showModal({
+      title: t('market.buyTitle'),
+      desc: t('market.buyDesc'),
+      body,
+      actions: [
+        { id: 'cancel', label: t('common.cancel'), cls: 'btn-ghost' },
+        {
+          id: 'ok',
+          label: t('market.buyOk'),
+          cls: 'btn-primary',
+          pendingLabel: t('market.buyPending'),
+          onClick: async () => {
+            try {
+              await api(`/api/market/items/${encodeURIComponent(item.id)}/buy`, {
+                method: 'POST',
+                headers: { 'Idempotency-Key': key },
+                body: {},
+              });
+              toast(t('market.buySuccess'), 'ok');
+              await loadOverviewQuietly();
+              if (state.session && state.page === 'market' && state.marketTab === 'items') await loadMarket(true);
+              return true;
+            } catch (err) {
+              toast(errorText(err), 'err');
+              return false;
+            }
+          },
+        },
+      ],
     });
   }
-  async function submitSellItem(event) {
-    event.preventDefault();
-    const slotEl = $('#sell-slot');
-    const opt = slotEl && slotEl.selectedOptions[0];
-    const slot = Number(slotEl ? slotEl.value : -1);
-    const name = ($('#sell-name')?.value || '').trim() || (opt ? opt.dataset.name : '');
-    const price = Number(($('#sell-price')?.value || '').trim());
-    const introduce = ($('#sell-introduce')?.value || '').trim();
-    if (!Number.isInteger(slot) || slot < 0 || !name || !Number.isInteger(price) || price < 1)
-      return toast(t('error.invalid_argument'), 'err');
-    try {
-      await api('/api/market/items', {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey() },
-        body: { slot, name, icon: (opt && opt.dataset.type) || 'minecraft:chest', introduce, price },
-      });
-      toast(t('market.sellSuccess'), 'ok');
-      $('#sell-name').value = '';
-      $('#sell-price').value = '';
-      $('#sell-introduce').value = '';
-      loadMyMarketItems();
-      loadInventory();
-    } catch (err) {
-      toast(errorText(err), 'err');
-    }
-  }
-  async function offshelfListing(id) {
-    try {
-      await api(`/api/market/items/${encodeURIComponent(id)}/offshelf`, {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey() },
-        body: {},
-      });
-      toast(t('market.offshelfSuccess'), 'ok');
-      loadMyMarketItems();
-    } catch (err) {
-      toast(errorText(err), 'err');
-    }
-  }
-  async function loadAllStores() {
+
+  async function loadStoresAll() {
+    const list = $('#store-list');
+    if (!list || !state.session) return;
     try {
       const data = await api('/api/market/stores/all');
-      state.marketStoreList = data.stores || [];
-      if (state.page === 'market' && state.marketTab === 'stores') renderAllStores();
+      if (!state.session || state.page !== 'market' || state.marketTab !== 'stores') return;
+      state.marketStores = data.stores || [];
+      const count = $('#market-count');
+      if (count) count.textContent = t('market.countStores', state.marketStores.length);
+      renderStoreList();
+      renderStoreDetail();
     } catch (err) {
-      if (state.page === 'market') toast(errorText(err), 'err');
+      if (state.page === 'market' && state.marketTab === 'stores') {
+        list.innerHTML = `<div class="card"><div class="empty">${esc(errorText(err))}</div></div>`;
+        toast(errorText(err), 'err');
+      }
     }
   }
-  function renderAllStores() {
+
+  function renderStoreList() {
     const list = $('#store-list');
     if (!list) return;
-    const count = $('#market-count');
-    if (count) count.textContent = String(state.marketStoreList.length);
-    list.innerHTML = state.marketStoreList.length
-      ? state.marketStoreList
-          .map(
-            (store) => `<div class="store-card">
-<div class="item-tile">${icon('bag')}</div>
-<div class="store-main"><div class="store-name">${esc(store.name)}</div><div class="store-desc">${esc(store.introduce)}</div></div>
-<div class="store-stats"><span class="store-stat">${esc(t('market.owner', store.owner))}</span></div>
+    if (!state.marketStores.length) {
+      list.innerHTML = `<div class="card"><div class="empty">${esc(t('market.noStores'))}</div></div>`;
+      return;
+    }
+    list.innerHTML = state.marketStores
+      .map((store) => {
+        const desc = t('market.owner', store.owner || '-') + (store.introduce ? ` · ${store.introduce}` : '');
+        return `<article class="card store-card">
+${avatar(store.owner || '?', 'lg')}
+<div class="store-main">
+<div class="store-name">${esc(store.name)}</div>
+<div class="store-desc">${esc(desc)}</div>
+</div>
 <button class="btn btn-ghost btn-sm" type="button" data-store-id="${esc(store.id)}">${esc(t('market.viewStore'))}</button>
-</div>`,
-          )
-          .join('')
-      : `<div class="empty">${esc(t('market.noStores'))}</div>`;
-    $$('[data-store-id]', list).forEach((btn) =>
-      btn.addEventListener('click', () => loadStoreDetail(btn.dataset.storeId)),
+</article>`;
+      })
+      .join('');
+    $$('[data-store-id]', list).forEach((button) =>
+      button.addEventListener('click', () => loadStoreDetail(button.dataset.storeId)),
     );
   }
+
   async function loadStoreDetail(id) {
     try {
       const [detail, reviews] = await Promise.all([
         api(`/api/market/stores/${encodeURIComponent(id)}/items`),
         api(`/api/market/stores/${encodeURIComponent(id)}/reviews`),
       ]);
+      if (!state.session || state.page !== 'market' || state.marketTab !== 'stores') return;
       state.marketStoreDetail = detail;
       state.marketStoreReviews = reviews.reviews || [];
-      if (state.page === 'market' && state.marketTab === 'stores') renderStoreDetail();
+      renderStoreDetail();
     } catch (err) {
       toast(errorText(err), 'err');
     }
   }
+
   function renderStoreDetail() {
     const root = $('#store-detail');
     if (!root) return;
@@ -1058,492 +1435,316 @@ ${MARKET_TABS.map(
       return;
     }
     const store = detail.store || {};
-    const items = (detail.items || [])
-      .map(
-        (item) => `<div class="store-card">
-<div class="store-main"><div class="store-name">${esc(item.name)}</div><div class="store-desc">${esc(item.introduce)}</div></div>
-<div class="store-stats"><span class="store-stat">${esc(money(item.price))}</span></div>
-<input class="input input-sm store-count" type="number" min="1" value="1" data-role="buy-count">
-<button class="btn btn-ghost btn-sm" type="button" data-store-buy="${esc(item.id)}">${esc(t('market.buy'))}</button>
-<button class="btn btn-ghost btn-sm" type="button" data-store-offshelf="${esc(item.id)}">${esc(t('market.offshelf'))}</button>
-</div>`,
-      )
-      .join('');
-    const reviews = state.marketStoreReviews.length
-      ? state.marketStoreReviews
+    const items = detail.items || [];
+    const reviews = state.marketStoreReviews || [];
+    const itemRows = items.length
+      ? items
           .map(
-            (review) => `<div class="store-card">
-<div class="store-main"><div class="store-name">${esc(review.buyerName)} · ${esc(review.rating)}★</div><div class="store-desc">${esc(review.content)}</div></div>
-</div>`,
+            (item) => `<article class="card store-card">
+${tileHtml(item.name)}
+<div class="store-main">
+<div class="store-name">${esc(item.name)}</div>
+<div class="store-desc">${esc(item.introduce || '')}</div>
+</div>
+<div class="store-stats"><div class="store-stat"><span>${esc(t('market.price'))}</span><b>¥${esc(money(item.price))}</b></div></div>
+<input class="input input-sm store-count" type="number" min="1" max="9999" value="1" aria-label="${esc(t('market.buyCount'))}">
+<button class="btn btn-primary btn-sm" type="button" data-buy-store="${esc(item.id)}">${esc(t('market.buy'))}</button>
+</article>`,
           )
           .join('')
-      : `<div class="empty">${esc(t('market.noReviews'))}</div>`;
-    root.innerHTML = `<section class="card store-detail-card">
-<div class="card-head"><div><div class="card-title">${esc(store.name || store.id)}</div><div class="card-sub">${esc(t('market.owner', store.owner || ''))}</div></div></div>
+      : `<div class="card"><div class="empty">${esc(t('market.noStoreItems'))}</div></div>`;
+    const reviewRows = reviews.length
+      ? reviews
+          .map(
+            (review) => `<article class="card store-card">
+${avatar(review.buyerName || '?', 'lg')}
+<div class="store-main">
+<div class="store-name">${esc(review.buyerName || '-')}<span class="tag tag-amber">${esc(t('market.ratingStars', review.rating))}</span></div>
+<div class="store-desc">${esc(review.content || '')}${review.time ? ` · ${esc(dateTime(review.time))}` : ''}</div>
+</div>
+</article>`,
+          )
+          .join('')
+      : `<div class="card"><div class="empty">${esc(t('market.noReviews'))}</div></div>`;
+    root.innerHTML = `<section class="card">
+<div class="card-head">
+<div><h2 class="card-title">${esc(store.name || store.id || '')}</h2><p class="card-sub">${esc(t('market.owner', store.owner || '-'))}${store.introduce ? ` · ${esc(store.introduce)}` : ''}</p></div>
+<button class="btn btn-ghost btn-sm" type="button" id="store-back">${esc(t('market.backStores'))}</button>
+</div>
 <div class="card-body stack">
-<div class="store-list">${items || `<div class="empty">${esc(t('market.noStoreItems'))}</div>`}</div>
-<form class="market-form" id="store-upload-form">
-<div class="field"><label class="field-label">${esc(t('market.inventory'))}</label><div class="select-wrap"><select class="select" id="store-upload-slot">${inventoryOptions()}</select></div></div>
-<div class="field"><label class="field-label">${esc(t('market.itemName'))}</label><input class="input" id="store-upload-name" maxlength="64"></div>
-<div class="field"><label class="field-label">${esc(t('market.priceLabel'))}</label><input class="input" id="store-upload-price" inputmode="numeric"></div>
-<div class="field"><label class="field-label">${esc(t('market.introduce'))}</label><input class="input" id="store-upload-introduce" maxlength="256"></div>
-<button class="btn btn-primary" type="submit">${esc(t('market.uploadStoreItem'))}</button>
-</form>
-<div class="card-title">${esc(t('market.reviews'))}</div>
-<div class="store-list">${reviews}</div>
-<form class="market-form" id="store-review-form">
-<div class="field"><label class="field-label">${esc(t('market.rating'))}</label><select class="select" id="store-review-rating">${[5, 4, 3, 2, 1].map((n) => `<option value="${n}">${n}★</option>`).join('')}</select></div>
-<div class="field"><label class="field-label">${esc(t('market.reviewContent'))}</label><input class="input" id="store-review-content" maxlength="256"></div>
-<button class="btn btn-ghost" type="submit">${esc(t('market.addReview'))}</button>
-</form>
+<div class="card-sub">${esc(t('market.storeItems'))}</div>
+<div class="store-list">${itemRows}</div>
+<div class="card-sub">${esc(t('market.reviews'))} · ${esc(t('market.reviewCount', reviews.length))}</div>
+<div class="store-list">${reviewRows}</div>
 </div>
 </section>`;
-    $$('[data-store-buy]', root).forEach((btn) =>
-      btn.addEventListener('click', () => {
-        const input = btn.parentElement.querySelector('[data-role="buy-count"]');
-        buyStoreItem(btn.dataset.storeBuy, Number(input ? input.value : 1));
-      }),
-    );
-    $$('[data-store-offshelf]', root).forEach((btn) =>
-      btn.addEventListener('click', () => offshelfStoreItem(btn.dataset.storeOffshelf)),
-    );
-    $('#store-upload-form')?.addEventListener('submit', submitUploadStoreItem);
-    $('#store-review-form')?.addEventListener('submit', submitStoreReview);
-  }
-  async function submitCreateStore(event) {
-    event.preventDefault();
-    const name = ($('#store-name')?.value || '').trim();
-    if (!name) return toast(t('error.invalid_argument'), 'err');
-    try {
-      await api('/api/market/stores', {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey() },
-        body: {
-          name,
-          icon: ($('#store-icon')?.value || '').trim() || 'minecraft:chest',
-          introduce: ($('#store-introduce')?.value || '').trim(),
-        },
+    const back = $('#store-back');
+    if (back) {
+      back.addEventListener('click', () => {
+        state.marketStoreDetail = null;
+        state.marketStoreReviews = [];
+        renderStoreDetail();
       });
-      toast(t('market.storeCreateSuccess'), 'ok');
-      $('#store-create-form').hidden = true;
-      loadAllStores();
-    } catch (err) {
-      toast(errorText(err), 'err');
     }
-  }
-  async function dissolveStore() {
-    try {
-      await api('/api/market/stores', {
-        method: 'DELETE',
-        headers: { 'Idempotency-Key': idemKey() },
-        body: {},
-      });
-      toast(t('market.storeDissolveSuccess'), 'ok');
-      state.marketStoreDetail = null;
-      renderStoreDetail();
-      loadAllStores();
-    } catch (err) {
-      toast(errorText(err), 'err');
-    }
-  }
-  async function submitUploadStoreItem(event) {
-    event.preventDefault();
-    const slotEl = $('#store-upload-slot');
-    const opt = slotEl && slotEl.selectedOptions[0];
-    const slot = Number(slotEl ? slotEl.value : -1);
-    const name = ($('#store-upload-name')?.value || '').trim() || (opt ? opt.dataset.name : '');
-    const price = Number(($('#store-upload-price')?.value || '').trim());
-    if (!Number.isInteger(slot) || slot < 0 || !name || !Number.isInteger(price) || price < 1)
-      return toast(t('error.invalid_argument'), 'err');
-    try {
-      await api('/api/market/stores/items', {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey() },
-        body: {
-          slot,
-          name,
-          icon: (opt && opt.dataset.type) || 'minecraft:chest',
-          introduce: ($('#store-upload-introduce')?.value || '').trim(),
-          price,
-        },
-      });
-      toast(t('market.uploadSuccess'), 'ok');
-      loadStoreDetail(state.marketStoreDetail.store.id);
-      loadInventory();
-    } catch (err) {
-      toast(errorText(err), 'err');
-    }
-  }
-  async function buyStoreItem(id, count) {
-    if (!Number.isInteger(count) || count < 1) return toast(t('error.invalid_argument'), 'err');
-    try {
-      await api(`/api/market/stores/items/${encodeURIComponent(id)}/buy`, {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey() },
-        body: { count },
-      });
-      toast(t('market.storeBuySuccess'), 'ok');
-      loadStoreDetail(state.marketStoreDetail.store.id);
-    } catch (err) {
-      toast(errorText(err), 'err');
-    }
-  }
-  async function offshelfStoreItem(id) {
-    try {
-      await api(`/api/market/stores/items/${encodeURIComponent(id)}/offshelf`, {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey() },
-        body: {},
-      });
-      toast(t('market.offshelfSuccess'), 'ok');
-      loadStoreDetail(state.marketStoreDetail.store.id);
-    } catch (err) {
-      toast(errorText(err), 'err');
-    }
-  }
-  async function submitStoreReview(event) {
-    event.preventDefault();
-    const storeId = state.marketStoreDetail && state.marketStoreDetail.store ? state.marketStoreDetail.store.id : '';
-    if (!storeId) return;
-    const content = ($('#store-review-content')?.value || '').trim();
-    if (!content) return toast(t('error.invalid_argument'), 'err');
-    try {
-      await api(`/api/market/stores/${encodeURIComponent(storeId)}/reviews`, {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey() },
-        body: { rating: Number($('#store-review-rating')?.value || 5), content },
-      });
-      toast(t('market.reviewSuccess'), 'ok');
-      $('#store-review-content').value = '';
-      loadStoreDetail(storeId);
-    } catch (err) {
-      toast(errorText(err), 'err');
-    }
-  }
-  async function loadWanted() {
-    try {
-      const data = await api('/api/market/wanted');
-      state.marketWanted = data.orders || [];
-      if (state.page === 'market' && state.marketTab === 'wanted') renderWanted();
-    } catch (err) {
-      if (state.page === 'market') toast(errorText(err), 'err');
-    }
-  }
-  function renderWanted() {
-    const list = $('#wanted-list');
-    if (!list) return;
-    list.innerHTML = state.marketWanted.length
-      ? state.marketWanted
-          .map(
-            (order) => `<article class="item-card">
-<div class="item-top"><div class="item-tile">${glyph(glyphFor(order.itemName))}</div><div class="item-info"><div class="item-name">${esc(order.itemName)}</div><div class="item-by">${esc(order.buyerName)} · ${esc(money(order.unitPrice))} × ${esc(order.amountTotal - order.amountFilled)}</div></div></div>
-<div class="item-foot">
-<input class="input input-sm store-count" type="number" min="1" value="1" data-role="wanted-amount">
-<button class="btn btn-ghost btn-sm" type="button" data-wanted-fill="${esc(order.id)}">${esc(t('market.fill'))}</button>
-<button class="btn btn-ghost btn-sm" type="button" data-wanted-cancel="${esc(order.id)}">${esc(t('market.cancel'))}</button>
-</div>
-</article>`,
-          )
-          .join('')
-      : `<div class="empty">${esc(t('market.noWanted'))}</div>`;
-    $$('[data-wanted-fill]', list).forEach((btn) =>
-      btn.addEventListener('click', () => {
-        const input = btn.parentElement.querySelector('[data-role="wanted-amount"]');
-        fillWanted(btn.dataset.wantedFill, Number(input ? input.value : 1));
-      }),
-    );
-    $$('[data-wanted-cancel]', list).forEach((btn) =>
-      btn.addEventListener('click', () => cancelWanted(btn.dataset.wantedCancel)),
-    );
-  }
-  async function submitCreateWanted(event) {
-    event.preventDefault();
-    const slotEl = $('#wanted-slot');
-    const opt = slotEl && slotEl.selectedOptions[0];
-    const slot = Number(slotEl ? slotEl.value : -1);
-    const name = ($('#wanted-name')?.value || '').trim() || (opt ? opt.dataset.name : '');
-    const unitPrice = Number(($('#wanted-price')?.value || '').trim());
-    const amount = Number(($('#wanted-amount')?.value || '').trim());
-    if (
-      !Number.isInteger(slot) ||
-      slot < 0 ||
-      !name ||
-      !Number.isInteger(unitPrice) ||
-      unitPrice < 1 ||
-      !Number.isInteger(amount) ||
-      amount < 1
-    )
-      return toast(t('error.invalid_argument'), 'err');
-    try {
-      await api('/api/market/wanted', {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey() },
-        body: { slot, name, unitPrice, amount },
-      });
-      toast(t('market.wantedCreateSuccess'), 'ok');
-      loadWanted();
-      loadInventory();
-    } catch (err) {
-      toast(errorText(err), 'err');
-    }
-  }
-  async function fillWanted(id, amount) {
-    if (!Number.isInteger(amount) || amount < 1) return toast(t('error.invalid_argument'), 'err');
-    try {
-      await api(`/api/market/wanted/${encodeURIComponent(id)}/fill`, {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey() },
-        body: { amount },
-      });
-      toast(t('market.fillSuccess'), 'ok');
-      loadWanted();
-    } catch (err) {
-      toast(errorText(err), 'err');
-    }
-  }
-  async function cancelWanted(id) {
-    try {
-      await api(`/api/market/wanted/${encodeURIComponent(id)}/cancel`, {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey() },
-        body: {},
-      });
-      toast(t('market.cancelSuccess'), 'ok');
-      loadWanted();
-    } catch (err) {
-      toast(errorText(err), 'err');
-    }
-  }
-  async function loadAuctions() {
-    try {
-      const data = await api('/api/market/auctions');
-      state.marketAuctions = data.auctions || [];
-      if (state.page === 'market' && state.marketTab === 'auctions') renderAuctions();
-    } catch (err) {
-      if (state.page === 'market') toast(errorText(err), 'err');
-    }
-  }
-  function renderAuctions() {
-    const list = $('#auction-list');
-    if (!list) return;
-    list.innerHTML = state.marketAuctions.length
-      ? state.marketAuctions
-          .map(
-            (order) => `<article class="item-card">
-<div class="item-top"><div class="item-tile">${glyph(glyphFor(order.itemName))}</div><div class="item-info"><div class="item-name">${esc(order.itemName)}</div><div class="item-by">${esc(order.sellerName)} · ${esc(money(order.currentPrice || order.startPrice))} · ${esc(t('market.bids', order.bidCount))}</div></div></div>
-<div class="item-foot">
-<input class="input input-sm store-count" type="number" min="1" value="${esc(order.currentPrice || order.startPrice)}" data-role="bid-price">
-<button class="btn btn-ghost btn-sm" type="button" data-auction-bid="${esc(order.id)}">${esc(t('market.bid'))}</button>
-</div>
-</article>`,
-          )
-          .join('')
-      : `<div class="empty">${esc(t('market.noAuctions'))}</div>`;
-    $$('[data-auction-bid]', list).forEach((btn) =>
-      btn.addEventListener('click', () => {
-        const input = btn.parentElement.querySelector('[data-role="bid-price"]');
-        bidAuction(btn.dataset.auctionBid, Number(input ? input.value : 0));
-      }),
-    );
-  }
-  async function submitCreateAuction(event) {
-    event.preventDefault();
-    const slotEl = $('#auction-slot');
-    const opt = slotEl && slotEl.selectedOptions[0];
-    const slot = Number(slotEl ? slotEl.value : -1);
-    const name = ($('#auction-name')?.value || '').trim() || (opt ? opt.dataset.name : '');
-    const startPrice = Number(($('#auction-price')?.value || '').trim());
-    const durationSeconds = Number(($('#auction-duration')?.value || '').trim());
-    if (
-      !Number.isInteger(slot) ||
-      slot < 0 ||
-      !name ||
-      !Number.isInteger(startPrice) ||
-      startPrice < 1 ||
-      !Number.isInteger(durationSeconds) ||
-      durationSeconds < 60
-    )
-      return toast(t('error.invalid_argument'), 'err');
-    try {
-      await api('/api/market/auctions', {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey() },
-        body: { slot, name, startPrice, durationSeconds },
-      });
-      toast(t('market.auctionCreateSuccess'), 'ok');
-      loadAuctions();
-      loadInventory();
-    } catch (err) {
-      toast(errorText(err), 'err');
-    }
-  }
-  async function bidAuction(id, price) {
-    if (!Number.isInteger(price) || price < 1) return toast(t('error.invalid_argument'), 'err');
-    try {
-      await api(`/api/market/auctions/${encodeURIComponent(id)}/bid`, {
-        method: 'POST',
-        headers: { 'Idempotency-Key': idemKey() },
-        body: { price },
-      });
-      toast(t('market.bidSuccess'), 'ok');
-      loadAuctions();
-    } catch (err) {
-      toast(errorText(err), 'err');
-    }
-  }
-  async function submitQuote(event) {
-    event.preventDefault();
-    const item = ($('#quote-item')?.value || '').trim();
-    if (!item) return;
-    try {
-      const data = await api(`/api/market/quote?item=${encodeURIComponent(item)}`);
-      state.marketQuote = data;
-      renderQuote();
-    } catch (err) {
-      toast(errorText(err), 'err');
-    }
-  }
-  function renderQuote() {
-    const root = $('#quote-result');
-    if (!root) return;
-    const q = state.marketQuote;
-    if (!q) {
-      root.innerHTML = '';
-      return;
-    }
-    root.innerHTML = q.found
-      ? `<div class="card"><div class="card-body kv-list">
-<div class="kv"><span>${esc(t('market.quoteItem', q.item))}</span><b>${esc(money(q.lastPrice))}</b></div>
-<div class="kv"><span>7D</span><b>${esc(money(q.avg7d))}</b></div>
-<div class="kv"><span>30D</span><b>${esc(money(q.avg30d))} (${esc(money(q.min30d))} - ${esc(money(q.max30d))})</b></div>
-<div class="kv"><span>${esc(t('market.trades30d'))}</span><b>${esc(q.count30d)}</b></div>
-</div></div>`
-      : `<div class="empty">${esc(t('market.noQuote'))}</div>`;
-  }
-  async function loadReport() {
-    try {
-      const data = await api('/api/market/report?days=7');
-      state.marketReport = data;
-      if (state.page === 'market' && state.marketTab === 'quote') renderReport();
-    } catch (err) {
-      if (state.page === 'market') toast(errorText(err), 'err');
-    }
-  }
-  function renderReport() {
-    const root = $('#report-result');
-    if (!root) return;
-    const r = state.marketReport;
-    if (!r) {
-      root.innerHTML = '';
-      return;
-    }
-    const top = (rows) =>
-      (rows || [])
-        .map((row) => `<div class="kv"><span>${esc(row.name)}</span><b>${esc(money(row.value))}</b></div>`)
-        .join('') || `<div class="empty">${esc(t('common.empty'))}</div>`;
-    root.innerHTML = `<div class="card"><div class="card-body stack">
-<div class="kv-list">
-<div class="kv"><span>${esc(t('market.reportCount'))}</span><b>${esc(r.count)}</b></div>
-<div class="kv"><span>${esc(t('market.reportTurnover'))}</span><b>${esc(money(r.turnover))}</b></div>
-<div class="kv"><span>${esc(t('market.reportTax'))}</span><b>${esc(money(r.tax))}</b></div>
-<div class="kv"><span>${esc(t('market.reportSellers'))}</span><b>${esc(r.activeSellers)}</b></div>
-</div>
-<div class="card-sub">${esc(t('market.topVolume'))}</div>
-<div class="kv-list">${top(r.topVolume)}</div>
-<div class="card-sub">${esc(t('market.topTurnover'))}</div>
-<div class="kv-list">${top(r.topTurnover)}</div>
-</div></div>`;
-  }
-  function renderChat() {
-    const view = $('#view');
-    const canSend = !!state.session.modules.chat;
-    const maxLength = Number(state.session.config.chatMaxLength || 256);
-    view.innerHTML = `${pageHead(t('chat.title'), t('chat.sub'))}
-<section class="card chat-card">
-<div class="chat-main">
-<div class="chat-head"><div class="chat-title">${esc(t('chat.title'))}</div><span class="chat-head-note" id="chat-hint">${esc(t('chat.hint'))}</span></div>
-<div class="chat-stream" id="chat-stream"></div>
-${
-  canSend
-    ? `<form class="chat-composer" id="chat-form">
-<div class="composer-box">
-<textarea id="chat-input" rows="1" maxlength="${esc(maxLength)}" placeholder="${esc(t('chat.placeholder'))}" aria-label="${esc(t('chat.placeholder'))}"></textarea>
-<div class="composer-bar">
-<span class="composer-hint">${esc(t('chat.hint'))}</span>
-<div class="composer-right">
-<span class="composer-count" id="chat-count">0 / ${esc(maxLength)}</span>
-<button class="send-btn" type="submit" id="chat-send" aria-label="${esc(t('chat.send'))}" disabled>${icon('send')}</button>
-</div>
-</div>
-</div>
-</form>`
-    : `<div class="card-body"><div class="hint">${esc(t('error.module_disabled'))}</div></div>`
-}
-</div>
-<aside class="chat-side">
-<div class="side-title">${esc(t('chat.online'))} <span id="chat-online-count">${esc(state.online)}</span></div>
-<div class="online-list" id="chat-online"></div>
-</aside>
-</section>`;
-    renderChatStream();
-    renderChatOnline();
-    const form = $('#chat-form');
-    const input = $('#chat-input');
-    if (form && input) {
-      const count = $('#chat-count');
-      const button = $('#chat-send');
-      const update = () => {
-        const length = Array.from(input.value).length;
-        if (count) count.textContent = t('chat.count', length, maxLength);
-        if (button) button.disabled = input.value.trim().length === 0 || length > maxLength;
-      };
-      input.addEventListener('input', update);
-      input.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter' && !event.shiftKey) {
-          event.preventDefault();
-          if (!button.disabled) form.requestSubmit();
+    $$('[data-buy-store]', root).forEach((button) =>
+      button.addEventListener('click', () => {
+        const item = items.find((entry) => entry.id === button.dataset.buyStore);
+        if (!item) return;
+        const card = button.closest('.store-card');
+        const input = card ? card.querySelector('input') : null;
+        const count = Number(input ? input.value : 1);
+        if (!Number.isInteger(count) || count < 1 || count > 9999) {
+          toast(t('error.invalid_argument'), 'err');
+          return;
         }
-      });
+        openStoreBuyModal(item, store, count);
+      }),
+    );
+  }
+
+  function openStoreBuyModal(item, store, count) {
+    const price = Number(item.price || 0);
+    const total = price * count;
+    const body = `<div class="kv-list">
+<div class="kv"><span>${esc(t('market.store'))}</span><b>${esc(store.name || store.id || '')}</b></div>
+<div class="kv"><span>${esc(t('market.item'))}</span><b>${esc(item.name)} ×${esc(intFmt(count))}</b></div>
+<div class="kv"><span>${esc(t('market.unitPriceLabel'))}</span><b>¥${esc(money(price))}</b></div>
+<div class="kv total"><span>${esc(t('market.total'))}</span><b>¥${esc(money(total))}</b></div>
+</div>
+<div class="callout info">${icon('bag')}<span>${esc(t('market.storeBuyCallout'))}</span></div>`;
+    const key = idemKey();
+    showModal({
+      title: t('market.storeBuyTitle'),
+      desc: t('market.storeBuyDesc'),
+      body,
+      actions: [
+        { id: 'cancel', label: t('common.cancel'), cls: 'btn-ghost' },
+        {
+          id: 'ok',
+          label: t('market.storeBuyOk'),
+          cls: 'btn-primary',
+          pendingLabel: t('market.storeBuyPending'),
+          onClick: async () => {
+            try {
+              await api(`/api/market/stores/items/${encodeURIComponent(item.id)}/buy`, {
+                method: 'POST',
+                headers: { 'Idempotency-Key': key },
+                body: { count },
+              });
+              toast(t('market.storeBuySuccess'), 'ok');
+              await loadOverviewQuietly();
+              if (state.session && state.page === 'market' && state.marketTab === 'stores' && store.id) {
+                await loadStoreDetail(store.id);
+              }
+              return true;
+            } catch (err) {
+              toast(errorText(err), 'err');
+              return false;
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  function wireQuotePanel() {
+    const form = $('#quote-form');
+    if (form) {
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
-        const content = input.value.trim();
-        if (!content) return;
+        const input = $('#quote-item');
+        const item = input ? input.value.trim() : '';
+        if (!item) return;
         try {
-          const data = await api('/api/chat/messages', { method: 'POST', body: { content } });
-          input.value = '';
-          update();
-          if (data && data.message) appendChat(data.message);
+          const data = await api(`/api/market/quote?item=${encodeURIComponent(item)}`);
+          if (!state.session || state.page !== 'market' || state.marketTab !== 'quote') return;
+          state.marketQuote = data;
+          renderQuote();
         } catch (err) {
           toast(errorText(err), 'err');
         }
       });
-      update();
     }
+    renderQuote();
+  }
+
+  function renderQuote() {
+    const root = $('#quote-result');
+    if (!root) return;
+    const quote = state.marketQuote;
+    if (!quote) {
+      root.innerHTML = `<div class="empty">${esc(t('market.quoteHint'))}</div>`;
+      return;
+    }
+    if (!quote.found) {
+      root.innerHTML = `<div class="empty">${esc(t('market.noQuote'))}</div>`;
+      return;
+    }
+    root.innerHTML = `<div class="kv-list">
+<div class="kv"><span>${esc(t('market.quoteItem', quote.item || ''))}</span><b>¥${esc(money(quote.lastPrice))}</b></div>
+<div class="kv"><span>${esc(t('market.quoteAvg7d'))}</span><b>¥${esc(money(quote.avg7d))}</b></div>
+<div class="kv"><span>${esc(t('market.quoteAvg30d'))}</span><b>¥${esc(money(quote.avg30d))}</b></div>
+<div class="kv"><span>${esc(t('market.quoteRange30d'))}</span><b>¥${esc(money(quote.min30d))} - ¥${esc(money(quote.max30d))}</b></div>
+<div class="kv"><span>${esc(t('market.trades30d'))}</span><b>${esc(quote.count30d)}</b></div>
+</div>`;
+  }
+
+  async function loadReport() {
+    if (!state.session) return;
+    try {
+      const data = await api('/api/market/report?days=7');
+      if (!state.session || state.page !== 'market' || state.marketTab !== 'quote') return;
+      state.marketReport = data;
+      renderReport();
+    } catch (err) {
+      const root = $('#report-result');
+      if (root && state.page === 'market' && state.marketTab === 'quote') {
+        root.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
+      }
+    }
+  }
+
+  function renderReport() {
+    const root = $('#report-result');
+    if (!root) return;
+    const report = state.marketReport;
+    if (!report) {
+      root.innerHTML = `<div class="empty">${esc(t('common.loading'))}</div>`;
+      return;
+    }
+    const top = (rows) =>
+      (rows || []).length
+        ? `<div class="kv-list">${rows
+            .map((row) => `<div class="kv"><span>${esc(row.name)}</span><b>¥${esc(money(row.value))}</b></div>`)
+            .join('')}</div>`
+        : `<div class="empty">${esc(t('common.empty'))}</div>`;
+    root.innerHTML = `<div class="stack">
+<div class="kv-list">
+<div class="kv"><span>${esc(t('market.reportCount'))}</span><b>${esc(report.count)}</b></div>
+<div class="kv"><span>${esc(t('market.reportTurnover'))}</span><b>¥${esc(money(report.turnover))}</b></div>
+<div class="kv"><span>${esc(t('market.reportTax'))}</span><b>¥${esc(money(report.tax))}</b></div>
+<div class="kv"><span>${esc(t('market.reportSellers'))}</span><b>${esc(report.activeSellers)}</b></div>
+</div>
+<div class="card-sub">${esc(t('market.topVolume'))}</div>
+${top(report.topVolume)}
+<div class="card-sub">${esc(t('market.topTurnover'))}</div>
+${top(report.topTurnover)}
+</div>`;
+  }
+
+  function chatMessageHtml(message) {
+    const me = state.session && message.uuid === state.session.player.uuid;
+    return `<div class="msg ${me ? 'me' : ''}">
+${avatar(message.name || '?')}
+<div class="msg-body">
+<div class="msg-meta">
+<span class="msg-name">${esc(message.name || '?')}</span>
+${me ? `<span class="tag tag-brand">${esc(t('chat.me'))}</span>` : ''}
+<span class="msg-time">${esc(timeShort(message.time))}</span>
+</div>
+<div class="msg-text">${esc(message.content || '')}</div>
+</div>
+</div>`;
+  }
+
+  function renderChat() {
+    if (!state.session) return;
+    const view = $('#view');
+    const canSend = !!modules().chat;
+    const maxLength = Math.max(1, Number(config().chatMaxLength || 256));
+    view.innerHTML = `${pageHead(t('chat.title'), t('chat.sub'), t('chat.onlineAside', state.online), 'chat-aside')}
+<section class="card chat-card">
+<div class="chat-main">
+<div class="chat-head"><div class="chat-title">${icon('chat')}${esc(t('chat.title'))}<span class="tag tag-green">${esc(t('chat.realtime'))}</span></div><div class="chat-head-note"><i class="dot"></i>${esc(t('chat.hint'))}</div></div>
+<div class="chat-stream" id="chat-stream"><div class="empty">${esc(t('common.loading'))}</div></div>
+${
+  canSend
+    ? `<div class="chat-composer"><form class="composer-box" id="chat-form">
+<textarea id="chat-input" rows="1" maxlength="${esc(maxLength)}" placeholder="${esc(t('chat.placeholder'))}" aria-label="${esc(t('chat.placeholder'))}"></textarea>
+<div class="composer-bar">
+<span class="composer-hint"><kbd>Enter</kbd> ${esc(t('chat.hintSend'))} <kbd>Shift</kbd> + <kbd>Enter</kbd> ${esc(t('chat.hintNewline'))}</span>
+<span class="composer-right"><span class="composer-count" id="chat-count">0 / ${esc(maxLength)}</span><button class="send-btn" type="submit" id="chat-send" aria-label="${esc(t('chat.send'))}" disabled>${icon('send')}</button></span>
+</div>
+</form></div>`
+    : `<div class="card-body"><div class="hint">${esc(t('error.module_disabled'))}</div></div>`
+}
+</div>
+<aside class="chat-side">
+<div class="side-title"><span>${esc(t('chat.online'))}</span><b id="chat-online-count">${esc(state.online)}</b></div>
+<div id="chat-online"></div>
+<p class="chat-side-note">${esc(t('chat.sideNote'))}</p>
+</aside>
+</section>`;
+    wireChatComposer(maxLength, canSend);
+    renderChatOnline();
+    renderChatStream();
     loadChat(true);
   }
+
+  function wireChatComposer(maxLength, canSend) {
+    if (!canSend) return;
+    const form = $('#chat-form');
+    const input = $('#chat-input');
+    const button = $('#chat-send');
+    const count = $('#chat-count');
+    if (!form || !input || !button) return;
+    const autoGrow = () => {
+      input.style.height = 'auto';
+      input.style.height = `${Math.min(input.scrollHeight, 110)}px`;
+    };
+    const update = () => {
+      const length = Array.from(input.value).length;
+      if (count) count.textContent = t('chat.count', length, maxLength);
+      button.disabled = input.value.trim().length === 0 || length > maxLength;
+      autoGrow();
+    };
+    input.addEventListener('input', update);
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        if (!button.disabled) form.requestSubmit();
+      }
+    });
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const content = input.value.trim();
+      if (!content) return;
+      button.disabled = true;
+      try {
+        const data = await api('/api/chat/messages', { method: 'POST', body: { content } });
+        input.value = '';
+        update();
+        if (data && data.message) appendChat(data.message);
+      } catch (err) {
+        toast(errorText(err), 'err');
+        update();
+      }
+    });
+    update();
+  }
+
   function renderChatStream() {
     const stream = $('#chat-stream');
     if (!stream) return;
-    stream.innerHTML = state.chat.length
-      ? state.chat
-          .map((message) => {
-            const me = state.session && message.uuid === state.session.player.uuid;
-            return `<div class="msg ${me ? 'me' : ''}">
-${avatar(message.name)}
-<div class="msg-body">
-<div class="msg-meta"><span class="msg-name">${esc(message.name)}</span><span class="msg-time">${esc(timeShort(message.time))}</span></div>
-<div class="msg-text">${esc(message.content)}</div>
-</div>
-</div>`;
-          })
-          .join('')
-      : `<div class="empty">${esc(t('chat.empty'))}</div>`;
+    const more = state.chatHasMore
+      ? `<div class="chat-more"><button class="btn btn-ghost btn-sm" type="button" id="chat-load-more">${esc(t('chat.loadMore'))}</button></div>`
+      : '';
+    stream.innerHTML =
+      more +
+      (state.chat.length
+        ? state.chat.map((message) => chatMessageHtml(message)).join('')
+        : `<div class="empty">${esc(t('chat.empty'))}</div>`);
+    const loadMore = $('#chat-load-more');
+    if (loadMore) loadMore.addEventListener('click', () => loadChat(false));
     stream.scrollTop = stream.scrollHeight;
   }
+
   function renderChatOnline() {
     const list = $('#chat-online');
     const count = $('#chat-online-count');
     if (count) count.textContent = String(state.online);
+    const aside = $('#chat-aside');
+    if (aside) aside.textContent = t('chat.onlineAside', state.online);
     if (!list) return;
     if (!state.onlineNames.length) {
       list.innerHTML = `<div class="empty">${esc(t('chat.onlineEmpty'))}</div>`;
@@ -1552,162 +1753,207 @@ ${avatar(message.name)}
     list.innerHTML = state.onlineNames
       .map(
         (name) =>
-          `<div class="online-row">${avatar(name)}<span class="online-name">${esc(name)}</span><span class="online-state">${icon('check')}</span></div>`,
+          `<div class="member">${avatar(name, 'sm')}<span class="member-name">${esc(name)}</span><i class="member-state"></i></div>`,
       )
       .join('');
   }
+
   async function loadChat(reset) {
+    if (!state.session) return;
     try {
       const query = new URLSearchParams({ limit: '50' });
       if (!reset && state.chatBefore) query.set('before', state.chatBefore);
       const data = await api(`/api/chat/history?${query.toString()}`);
+      if (!state.session || state.page !== 'chat') return;
       const messages = data.messages || [];
       if (reset) state.chat = messages;
       else state.chat = messages.concat(state.chat);
-      state.chatBefore = messages.length ? messages[0].id : '';
+      state.chatBefore = messages.length ? messages[0].id : state.chatBefore;
       state.chatHasMore = !!data.hasMore;
-      if (state.page === 'chat') renderChatStream();
+      renderChatStream();
+      renderChatOnline();
     } catch (err) {
-      if (state.page === 'chat') toast(errorText(err), 'err');
+      if (state.session && state.page === 'chat') {
+        const stream = $('#chat-stream');
+        if (stream && !state.chat.length) stream.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
+        else toast(errorText(err), 'err');
+      }
     }
   }
+
   function appendChat(message) {
     if (!message || state.chat.some((item) => item.id === message.id)) return;
     state.chat.push(message);
     if (state.chat.length > 200) state.chat.shift();
     if (state.page === 'chat') renderChatStream();
   }
+
   function renderRanking() {
+    if (!state.session) return;
     const view = $('#view');
-    view.innerHTML = `${pageHead(t('ranking.title'), t('ranking.sub'))}
+    const tab = state.rankTab;
+    view.innerHTML = `${pageHead(t('ranking.title'), t('ranking.sub'), t('ranking.aside'))}
+<div class="stack">
+<div class="seg" id="rank-tabs">
+<button type="button" data-tab="wealth" class="${tab === 'wealth' ? 'active' : ''}">${esc(t('ranking.wealth'))}</button>
+<button type="button" data-tab="stores" class="${tab === 'stores' ? 'active' : ''}">${esc(t('ranking.stores'))}</button>
+</div>
 <section class="card">
-<div class="card-head"><div class="seg" id="rank-tabs">
-<button type="button" data-tab="wealth" class="active">${esc(t('ranking.wealth'))}</button>
-<button type="button" data-tab="stores">${esc(t('ranking.stores'))}</button>
-</div></div>
-<div id="rank-body"></div>
-</section>`;
-    $$('#rank-tabs button').forEach((btn) =>
-      btn.addEventListener('click', () => {
-        $$('#rank-tabs button').forEach((node) => node.classList.toggle('active', node === btn));
-        if (btn.dataset.tab === 'wealth') loadWealthRanking();
-        else loadStoreRanking();
+<div class="rank-list" id="rank-body"><div class="empty">${esc(t('common.loading'))}</div></div>
+<div class="rank-foot" id="rank-foot"></div>
+</section>
+</div>`;
+    $$('#rank-tabs button').forEach((button) =>
+      button.addEventListener('click', () => {
+        state.rankTab = button.dataset.tab;
+        renderRanking();
       }),
     );
-    loadWealthRanking();
+    if (tab === 'wealth') loadWealthRanking();
+    else loadStoreRanking();
   }
-  function applyRankWidths() {
-    $$('[data-pct]').forEach((node) => {
+
+  function applyRankWidths(root = document) {
+    $$('[data-pct]', root).forEach((node) => {
       const value = Math.max(0, Math.min(100, Number(node.dataset.pct) || 0));
       node.style.setProperty('width', `${value}%`);
     });
   }
+
   async function loadWealthRanking() {
     const body = $('#rank-body');
-    if (!body) return;
-    body.innerHTML = `<div class="empty">${esc(t('common.loading'))}</div>`;
+    if (!body || !state.session) return;
     try {
       const data = await api('/api/ranking/wealth');
+      if (!state.session || state.page !== 'ranking' || state.rankTab !== 'wealth') return;
       const entries = data.entries || [];
       state.wealthRanking = entries;
       if (!entries.length) {
         body.innerHTML = `<div class="empty">${esc(t('ranking.empty'))}</div>`;
+        const foot = $('#rank-foot');
+        if (foot) foot.innerHTML = `${icon('clock')}${esc(t('ranking.footWealth'))}`;
         return;
       }
       const max = Math.max(1, ...entries.map((entry) => Number(entry.balance || 0)));
       const me = state.session.player.name;
-      body.innerHTML = `<div class="rank-list">${entries
-        .map(
-          (entry) => `<div class="rank-row ${entry.name === me ? 'me' : ''}">
+      body.innerHTML = entries
+        .map((entry, index) => {
+          const isMe = entry.name === me;
+          const pct = Math.max(8, Math.round((Number(entry.balance || 0) / max) * 100));
+          return `<div class="rank-row ${isMe ? 'me' : ''} ${index < 3 ? 'top' : ''}">
 <span class="rank-no">${esc(entry.rank)}</span>
-${avatar(entry.name)}
-<div class="rank-main"><div class="rank-name">${esc(entry.name)}</div><div class="rank-bar"><i class="rank-fill" data-pct="${esc((Number(entry.balance || 0) / max) * 100)}"></i></div></div>
-<span class="rank-value mono">${esc(money(entry.balance))}</span>
-</div>`,
-        )
-        .join('')}</div>`;
-      applyRankWidths();
+<div class="rank-who">${avatar(entry.name)}<span class="rank-name">${esc(entry.name)}${isMe ? `<span class="tag tag-brand">${esc(t('ranking.me'))}</span>` : ''}</span></div>
+<div class="rank-bar"><span class="rank-fill" data-pct="${pct}"></span></div>
+<span class="rank-value">¥${esc(money(entry.balance))}</span>
+</div>`;
+        })
+        .join('');
+      const foot = $('#rank-foot');
+      if (foot) foot.innerHTML = `${icon('clock')}${esc(t('ranking.footWealth'))}`;
+      applyRankWidths(body);
     } catch (err) {
-      body.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
+      if (state.session && state.page === 'ranking') body.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
     }
   }
+
   async function loadStoreRanking() {
     const body = $('#rank-body');
-    if (!body) return;
-    body.innerHTML = `<div class="empty">${esc(t('common.loading'))}</div>`;
+    if (!body || !state.session) return;
     try {
       const data = await api('/api/ranking/stores');
+      if (!state.session || state.page !== 'ranking' || state.rankTab !== 'stores') return;
       const stores = data.stores || [];
       state.storeRanking = stores;
       if (!stores.length) {
         body.innerHTML = `<div class="empty">${esc(t('ranking.empty'))}</div>`;
+        const foot = $('#rank-foot');
+        if (foot) foot.innerHTML = `${icon('clock')}${esc(t('ranking.footStores'))}`;
         return;
       }
-      body.innerHTML = `<div class="store-list">${stores
-        .map(
-          (store) => `<div class="store-card">
-<span class="rank-no">${esc(store.rank)}</span>
-<div class="item-tile">${icon('bag')}</div>
-<div class="store-main"><div class="store-name">${esc(store.name)}</div><div class="store-desc">${esc(store.introduce)}</div></div>
-<div class="store-stats"><span class="store-stat">${esc(t('market.owner', store.owner))}</span></div>
-</div>`,
-        )
-        .join('')}</div>`;
+      const total = stores.length;
+      body.innerHTML = stores
+        .map((store, index) => {
+          const pct = Math.max(8, Math.round(((total - index) / total) * 100));
+          return `<div class="rank-row ${index < 3 ? 'top' : ''}">
+<span class="rank-no">${esc(store.rank || index + 1)}</span>
+<div class="rank-who">${avatar(store.owner || '?')}<span class="rank-name">${esc(store.name)}</span></div>
+<div class="rank-bar"><span class="rank-fill" data-pct="${pct}"></span></div>
+<span class="rank-value">${esc(store.owner || '-')}</span>
+</div>`;
+        })
+        .join('');
+      const foot = $('#rank-foot');
+      if (foot) foot.innerHTML = `${icon('clock')}${esc(t('ranking.footStores'))}`;
+      applyRankWidths(body);
     } catch (err) {
-      body.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
+      if (state.session && state.page === 'ranking') body.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
     }
   }
+
   async function renderNotices() {
+    if (!state.session) return;
     const view = $('#view');
-    view.innerHTML = `${pageHead(t('notice.title'), t('notice.sub'))}<div class="stack" id="notice-list"><div class="empty">${esc(t('common.loading'))}</div></div>`;
+    view.innerHTML = `${pageHead(t('notice.title'), t('notice.sub'))}<div class="stack" id="notice-list"><div class="card"><div class="empty">${esc(t('common.loading'))}</div></div></div>`;
     try {
       const data = await api('/api/notices');
+      if (!state.session || state.page !== 'notices') return;
       state.notices = data.notices || [];
       const list = $('#notice-list');
       if (!list) return;
       list.innerHTML = state.notices.length
         ? state.notices
             .map(
-              (item) => `<section class="card notice-card">
-<div class="card-head"><div><div class="card-title">${esc(item.title || item.id)}</div><div class="card-sub">${esc(t('notice.priority', item.priority || 0))}</div></div>${
-                item.popup ? `<span class="tag tag-green">${esc(t('notice.popup'))}</span>` : ''
-              }</div>
+              (item) => `<article class="card">
+<div class="card-head"><div><h2 class="card-title">${esc(item.title || item.id || '')}</h2><p class="card-sub">${esc(t('notice.priority', item.priority || 0))}</p></div>${item.popup ? `<span class="tag tag-green">${esc(t('notice.popup'))}</span>` : ''}</div>
 <div class="card-body notice-content">${(item.content || []).map((line) => `<p>${esc(line)}</p>`).join('') || `<div class="empty">${esc(t('notice.emptyContent'))}</div>`}</div>
-</section>`,
+</article>`,
             )
             .join('')
         : `<div class="card"><div class="empty">${esc(t('notice.empty'))}</div></div>`;
     } catch (err) {
+      if (!state.session || state.page !== 'notices') return;
       const list = $('#notice-list');
       if (list) list.innerHTML = `<div class="card"><div class="empty">${esc(errorText(err))}</div></div>`;
     }
   }
+
   async function renderAdmin() {
+    if (!state.session) return;
+    if (!state.session.admin) {
+      navigate('overview');
+      return;
+    }
     const view = $('#view');
     view.innerHTML = `${pageHead(t('admin.title'), t('admin.sub'))}
+<div class="stack">
 <section class="card">
-<div class="card-head"><div><div class="card-title">${esc(t('admin.sessions'))}</div><div class="card-sub">${esc(t('admin.sessionsSub'))}</div></div></div>
-<div id="admin-sessions" class="ledger"><div class="empty">${esc(t('common.loading'))}</div></div>
+<div class="card-head"><div><h2 class="card-title">${esc(t('admin.sessions'))}</h2><p class="card-sub">${esc(t('admin.sessionsSub'))}</p></div></div>
+<div class="ledger" id="admin-sessions"><div class="empty">${esc(t('common.loading'))}</div></div>
 </section>
 <section class="card">
-<div class="card-head"><div><div class="card-title">${esc(t('admin.audit'))}</div><div class="card-sub">${esc(t('admin.auditSub'))}</div></div></div>
-<div id="admin-audit" class="ledger"><div class="empty">${esc(t('common.loading'))}</div></div>
+<div class="card-head"><div><h2 class="card-title">${esc(t('admin.audit'))}</h2><p class="card-sub">${esc(t('admin.auditSub'))}</p></div></div>
+<div class="ledger" id="admin-audit"><div class="empty">${esc(t('common.loading'))}</div></div>
 <div class="card-body"><button class="btn btn-ghost btn-block" type="button" id="admin-audit-more" hidden>${esc(t('common.more'))}</button></div>
-</section>`;
-    $('#admin-audit-more').addEventListener('click', () => loadAdminAudit(false));
+</section>
+</div>`;
+    const more = $('#admin-audit-more');
+    if (more) more.addEventListener('click', () => loadAdminAudit(false));
     await Promise.all([loadAdminSessions(), loadAdminAudit(true)]);
   }
+
   async function loadAdminSessions() {
     const target = $('#admin-sessions');
-    if (!target) return;
+    if (!target || !state.session) return;
     try {
       const data = await api('/api/admin/sessions');
+      if (!state.session || state.page !== 'admin') return;
       state.adminSessions = data.sessions || [];
       renderAdminSessions();
     } catch (err) {
       target.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
     }
   }
+
   function renderAdminSessions() {
     const target = $('#admin-sessions');
     if (!target) return;
@@ -1717,63 +1963,71 @@ ${avatar(entry.name)}
     }
     target.innerHTML = state.adminSessions
       .map(
-        (s) => `<div class="ledger-row">
-<span class="ticon ${s.online ? 'green' : 'gray'}">${icon('shield')}</span>
+        (session) => `<div class="ledger-row">
+<span class="ticon ${session.online ? 'green' : 'gray'}">${icon('shield')}</span>
 <div class="ledger-main">
-<div class="ledger-title">${esc(s.name)}${s.admin ? ` <span class="tag tag-amber">${esc(t('admin.adminTag'))}</span>` : ''}</div>
-<div class="ledger-meta">${esc(s.uuid)} · ${esc(t('admin.sessionMeta', dateTime(s.createdAt), dateTime(s.expireAt), dateTime(s.lastSeenAt)))}</div>
+<div class="ledger-title">${esc(session.name)}${session.admin ? ` <span class="tag tag-amber">${esc(t('admin.adminTag'))}</span>` : ''}</div>
+<div class="ledger-meta">${esc(session.uuid)} · ${esc(t('admin.sessionMeta', dateTime(session.createdAt), dateTime(session.expireAt), dateTime(session.lastSeenAt)))}</div>
 </div>
-<button class="btn btn-ghost btn-sm" type="button" data-revoke-player="${esc(s.uuid)}" data-player="${esc(s.name)}">${esc(t('admin.revokeAll'))}</button>
-<button class="btn btn-sm" type="button" data-revoke-session="${esc(s.id)}" data-player="${esc(s.name)}">${esc(t('admin.revoke'))}</button>
+<button class="btn btn-ghost btn-sm" type="button" data-revoke-player="${esc(session.uuid)}" data-player="${esc(session.name)}">${esc(t('admin.revokeAll'))}</button>
+<button class="btn btn-sm" type="button" data-revoke-session="${esc(session.id)}" data-player="${esc(session.name)}">${esc(t('admin.revoke'))}</button>
 </div>`,
       )
       .join('');
-    $$('[data-revoke-session]', target).forEach((btn) =>
-      btn.addEventListener('click', () => {
-        openModal({
+    $$('[data-revoke-session]', target).forEach((button) =>
+      button.addEventListener('click', () => {
+        confirmDialog({
           title: t('admin.revokeTitle'),
-          desc: t('admin.revokeDesc', btn.dataset.player),
-          confirmText: t('admin.revoke'),
-          onConfirm: () => revokeSession(btn.dataset.revokeSession),
+          desc: t('admin.revokeDesc', button.dataset.player),
+          confirmLabel: t('admin.revoke'),
+          onConfirm: () => revokeSession(button.dataset.revokeSession),
         });
       }),
     );
-    $$('[data-revoke-player]', target).forEach((btn) =>
-      btn.addEventListener('click', () => {
-        openModal({
+    $$('[data-revoke-player]', target).forEach((button) =>
+      button.addEventListener('click', () => {
+        confirmDialog({
           title: t('admin.revokePlayerTitle'),
-          desc: t('admin.revokePlayerDesc', btn.dataset.player),
-          confirmText: t('admin.revokeAll'),
-          onConfirm: () => revokePlayer(btn.dataset.revokePlayer),
+          desc: t('admin.revokePlayerDesc', button.dataset.player),
+          confirmLabel: t('admin.revokeAll'),
+          onConfirm: () => revokePlayer(button.dataset.revokePlayer),
         });
       }),
     );
   }
+
   async function revokeSession(id) {
     try {
       await api(`/api/admin/sessions/${encodeURIComponent(id)}/revoke`, { method: 'POST', body: {} });
       toast(t('admin.revoked'), 'ok');
       await Promise.all([loadAdminSessions(), loadAdminAudit(true)]);
+      return true;
     } catch (err) {
       toast(errorText(err), 'err');
+      return false;
     }
   }
+
   async function revokePlayer(uuid) {
     try {
       await api(`/api/admin/players/${encodeURIComponent(uuid)}/revoke`, { method: 'POST', body: {} });
       toast(t('admin.revoked'), 'ok');
       await Promise.all([loadAdminSessions(), loadAdminAudit(true)]);
+      return true;
     } catch (err) {
       toast(errorText(err), 'err');
+      return false;
     }
   }
+
   async function loadAdminAudit(reset) {
     const target = $('#admin-audit');
-    if (!target) return;
+    if (!target || !state.session) return;
     try {
       const query = new URLSearchParams({ limit: '50' });
       if (!reset && state.adminAuditCursor) query.set('before', state.adminAuditCursor);
       const data = await api(`/api/admin/audit?${query.toString()}`);
+      if (!state.session || state.page !== 'admin') return;
       const entries = data.entries || [];
       if (reset) state.adminAudit = [];
       state.adminAudit.push(...entries);
@@ -1784,6 +2038,7 @@ ${avatar(entry.name)}
       target.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
     }
   }
+
   function renderAdminAudit() {
     const target = $('#admin-audit');
     if (!target) return;
@@ -1805,70 +2060,99 @@ ${avatar(entry.name)}
       )
       .join('');
   }
+
   function renderSettings() {
+    if (!state.session) return;
     const view = $('#view');
     const session = state.session;
-    const modules = session.modules;
-    const rows = ['wallet', 'transfer', 'bank', 'market', 'chat', 'notice']
+    const mods = modules();
+    const name = session.player.name;
+    const langOptions = Object.entries(state.locales)
+      .map(
+        ([code, name]) =>
+          `<option value="${esc(code)}" ${state.lang === code ? 'selected' : ''}>${esc(name)}</option>`,
+      )
+      .join('');
+    const moduleRows = ['wallet', 'transfer', 'bank', 'market', 'chat', 'notice']
       .map(
         (key) => `<div class="setting-row">
-<div class="setting-main"><div class="setting-label">${esc(t(`settings.module.${key}`))}</div></div>
-<div class="setting-value"><span class="tag ${modules[key] ? 'tag-green' : 'tag-gray'}">${esc(t(modules[key] ? 'settings.enabled' : 'settings.disabled'))}</span></div>
+<div class="setting-main"><div class="setting-label">${esc(t(`settings.module.${key}`))}</div><div class="setting-desc">${esc(t(`settings.moduleDesc.${key}`))}</div></div>
+<span class="tag ${mods[key] ? 'tag-green' : 'tag-gray'}">${esc(t(mods[key] ? 'settings.enabled' : 'settings.disabled'))}</span>
 </div>`,
       )
       .join('');
     view.innerHTML = `${pageHead(t('settings.title'), t('settings.sub'))}
-<div class="two-col">
-<section class="card">
-<div class="card-head"><div class="card-title">${esc(t('settings.account'))}</div></div>
-<div class="card-body">
-<div class="profile">
-${avatar(session.player.name, 'lg')}
-<div class="profile-meta"><span class="profile-name">${esc(session.player.name)}</span><span class="profile-sub">${esc(session.player.uuid)}</span></div>
-</div>
-<div class="kv-list">
-<div class="kv"><span>${esc(t('settings.status'))}</span><b>${esc(t(session.online ? 'settings.online' : 'settings.offline'))}</b></div>
-<div class="kv"><span>${esc(t('settings.uuid'))}</span><b class="mono">${esc(session.player.uuid)}</b></div>
-</div>
-<div class="hint">${esc(t('settings.expires', dateTime(session.expiresAt)))}</div>
-</div>
-</section>
 <div class="stack">
 <section class="card">
-<div class="card-head"><div class="card-title">${esc(t('settings.language'))}</div></div>
-<div class="card-body">
-<div class="select-wrap"><select class="select" id="lang-select">
-<option value="zh_CN" ${state.lang === 'zh_CN' ? 'selected' : ''}>${esc(t('settings.lang.zh'))}</option>
-<option value="en_US" ${state.lang === 'en_US' ? 'selected' : ''}>${esc(t('settings.lang.en'))}</option>
-</select></div>
+<div class="card-head"><div><h2 class="card-title">${esc(t('settings.account'))}</h2><p class="card-sub">${esc(t('settings.accountSub'))}</p></div></div>
+<div class="setting-row">
+<div class="setting-main"><div class="setting-label">${esc(t('settings.player'))}</div><div class="setting-desc">${esc(t('settings.playerDesc'))}</div></div>
+<span class="setting-value">${avatar(name, 'sm')} ${esc(name)}</span>
+</div>
+<div class="setting-row">
+<div class="setting-main"><div class="setting-label">${esc(t('settings.uuid'))}</div><div class="setting-desc">${esc(t('settings.uuidDesc'))}</div></div>
+<span class="setting-value mono">${esc(session.player.uuid)}</span>
+</div>
+<div class="setting-row">
+<div class="setting-main"><div class="setting-label">${esc(t('settings.status'))}</div><div class="setting-desc">${esc(t('settings.expires', dateTime(session.expiresAt)))}</div></div>
+<span class="tag ${session.online ? 'tag-green' : 'tag-gray'}">${esc(t(session.online ? 'settings.online' : 'settings.offline'))}</span>
+</div>
+<div class="setting-row">
+<div class="setting-main"><div class="setting-label">${esc(t('settings.logout'))}</div><div class="setting-desc">${esc(t('settings.logoutDesc'))}</div></div>
+<button class="btn btn-danger btn-sm" type="button" data-action="logout">${esc(t('settings.logout'))}</button>
 </div>
 </section>
 <section class="card">
-<div class="card-head"><div class="card-title">${esc(t('settings.modules'))}</div></div>
-${rows}
+<div class="card-head"><div><h2 class="card-title">${esc(t('settings.preferences'))}</h2><p class="card-sub">${esc(t('settings.preferencesSub'))}</p></div></div>
+<div class="setting-row">
+<div class="setting-main"><div class="setting-label">${esc(t('settings.language'))}</div><div class="setting-desc">${esc(t('settings.languageDesc'))}</div></div>
+<div class="select-wrap"><select class="select" id="lang-select" aria-label="${esc(t('settings.language'))}">${langOptions}</select>${icon('chevron')}</div>
+</div>
+<div class="setting-row">
+<div class="setting-main"><div class="setting-label">${esc(t('settings.notify'))}</div><div class="setting-desc">${esc(t('settings.notifyDesc'))}</div></div>
+<button class="toggle ${state.notify ? 'on' : ''}" type="button" role="switch" aria-pressed="${state.notify}" aria-label="${esc(t('settings.notify'))}" data-action="toggle-notify"></button>
+</div>
+<div class="setting-row">
+<div class="setting-main"><div class="setting-label">${esc(t('settings.syncTip'))}</div><div class="setting-desc">${esc(t('settings.syncTipDesc'))}</div></div>
+<button class="toggle ${state.syncTip ? 'on' : ''}" type="button" role="switch" aria-pressed="${state.syncTip}" aria-label="${esc(t('settings.syncTip'))}" data-action="toggle-sync"></button>
+</div>
 </section>
 <section class="card">
-<div class="card-head"><div><div class="card-title">${esc(t('settings.logout'))}</div><div class="card-sub">${esc(t('settings.logoutDesc'))}</div></div></div>
-<div class="card-body"><button class="btn btn-danger btn-block" type="button" id="settings-logout">${esc(t('settings.logout'))}</button></div>
+<div class="card-head"><div><h2 class="card-title">${esc(t('settings.modules'))}</h2><p class="card-sub">${esc(t('settings.modulesSub'))}</p></div></div>
+${moduleRows}
 </section>
+<section class="card">
+<div class="card-head"><div><h2 class="card-title">${esc(t('settings.about'))}</h2><p class="card-sub">${esc(t('settings.aboutSub'))}</p></div></div>
+<div class="setting-row">
+<div class="setting-main"><div class="setting-label">${esc(t('settings.product'))}</div><div class="setting-desc">${esc(t('settings.productDesc'))}</div></div>
+<span class="setting-value">LOICollectionA</span>
 </div>
+<div class="setting-row">
+<div class="setting-main"><div class="setting-label">${esc(t('settings.endpoint'))}</div><div class="setting-desc">${esc(t('settings.endpointDesc'))}</div></div>
+<span class="setting-value mono">${esc(location.origin)}</span>
+</div>
+<div class="setting-row">
+<div class="setting-main"><div class="setting-label">${esc(t('settings.protocol'))}</div><div class="setting-desc">${esc(t('settings.protocolDesc'))}</div></div>
+<span class="setting-value">${esc(t('settings.protocolValue'))}</span>
+</div>
+</section>
 </div>`;
-    $('#lang-select').addEventListener('change', async (event) => {
-      const lang = event.target.value;
-      localStorage.setItem('loi_lang', lang);
-      await loadDict(lang);
-      applyStaticI18n();
-      navigate('settings');
-    });
-    $('#settings-logout').addEventListener('click', () =>
-      openModal({
-        title: t('settings.logout'),
-        desc: t('settings.logoutDesc'),
-        confirmText: t('settings.logoutOk'),
-        onConfirm: doLogout,
-      }),
-    );
+    const select = $('#lang-select');
+    if (select) {
+      select.addEventListener('change', async (event) => {
+        const lang = event.target.value;
+        try {
+          localStorage.setItem('loi_lang', lang);
+        } catch (err) {
+          /* ignore */
+        }
+        await loadDict(lang);
+        applyStaticI18n();
+        renderSettings();
+      });
+    }
   }
+
   async function doLogout() {
     try {
       await api('/api/auth/logout', { method: 'POST', body: {} });
@@ -1877,17 +2161,20 @@ ${rows}
     }
     closeWs();
     state.session = null;
-    state.ledger = [];
-    state.marketItems = [];
-    state.chat = [];
+    resetSessionState();
+    history.replaceState(null, '', location.pathname);
     showBind();
+    return true;
   }
+
   function expireSession() {
     closeWs();
     state.session = null;
+    resetSessionState();
     toast(t('toast.sessionExpired'), 'err');
     showBind();
   }
+
   function connectWs() {
     closeWs();
     if (!state.session) return;
@@ -1914,7 +2201,7 @@ ${rows}
       } catch (err) {
         return;
       }
-      handleWsEvent(payload.event, payload.data);
+      handleWsEvent(payload.event, payload.data || {});
     });
     socket.addEventListener('close', () => {
       if (state.wsPing) {
@@ -1922,6 +2209,7 @@ ${rows}
         state.wsPing = null;
       }
       if (state.ws === socket) state.ws = null;
+      if (state.ws && state.ws !== socket) return;
       if (!state.session || state.wsClosedByUser) return;
       api('/api/session', { noAuthRedirect: true }).catch((err) => {
         if (err && err.code === 'unauthorized') expireSession();
@@ -1932,6 +2220,7 @@ ${rows}
       }, delay);
     });
   }
+
   function closeWs() {
     state.wsClosedByUser = true;
     if (state.wsPing) {
@@ -1947,41 +2236,50 @@ ${rows}
       state.ws = null;
     }
   }
+
   function handleWsEvent(event, data) {
     if (!event) return;
     if (event === 'chat.message') {
-      appendChat(data);
+      if (state.page === 'chat') {
+        appendChat(data);
+      } else if (state.notify && state.session && data.uuid !== state.session.player.uuid && data.name) {
+        toast(t('toast.chatMessage', data.name), 'ok');
+      }
     } else if (event === 'presence') {
       state.online = Number(data.online || 0);
-      state.onlineNames = Array.isArray(data.players) ? data.players : [];
+      state.onlineNames = Array.isArray(data.players)
+        ? data.players.map((player) => (typeof player === 'string' ? player : player && player.name ? player.name : '')).filter(Boolean)
+        : [];
       updateTopbar();
-      if (state.page === 'chat') renderChatOnline();
+      if (state.page === 'overview') updateOnlineCard();
+      else if (state.page === 'chat') renderChatOnline();
     } else if (event === 'wallet.transfer') {
       if (!state.session) return;
       const me = state.session.player.uuid;
-      if (data.toUuid === me) toast(t('toast.transferIn', data.fromName, money(data.amount)), 'ok');
-      else if (data.fromUuid === me) toast(t('toast.transferOut', data.toName, money(data.amount)), 'ok');
+      if (data.toUuid === me) toast(t('toast.transferIn', data.fromName || '-', money(data.amount)), 'ok');
+      else if (data.fromUuid === me) toast(t('toast.transferOut', data.toName || '-', money(data.amount)), 'ok');
       else return;
-      if (state.page === 'overview') renderOverview();
-      else if (state.page === 'wallet') {
-        loadLedger(true);
-        loadOverviewQuietly();
-      } else loadOverviewQuietly();
+      loadOverviewQuietly().then(() => {
+        if (!state.session) return;
+        if (state.page === 'overview') renderOverview();
+        else if (state.page === 'wallet') renderWallet();
+      });
     } else if (event === 'market.sold') {
       if (!state.session) return;
       const me = state.session.player.uuid;
       if (data.buyerUuid === me || data.sellerUuid === me) {
-        toast(t('toast.marketSold', data.itemName, money(data.price)), 'ok');
-        if (state.page === 'market') loadMarket(true);
+        toast(t('toast.marketSold', data.itemName || '-', money(data.price)), 'ok');
+        if (state.page === 'market' && state.marketTab === 'items') loadMarket(true);
         loadOverviewQuietly();
       }
     } else if (event === 'delivery.queued') {
       if (!state.session) return;
-      toast(t('toast.deliveryQueued', data.itemName), 'ok');
+      if (state.syncTip) toast(t('toast.deliveryQueued', data.itemName || '-'), 'ok');
     } else if (event === 'session.expired') {
       expireSession();
     }
   }
+
   function wireCodeBoxes() {
     const boxes = $$('.code-box');
     boxes.forEach((box, index) => {
@@ -1990,10 +2288,15 @@ ${rows}
           .replace(/[^a-zA-Z0-9]/g, '')
           .toUpperCase()
           .slice(0, 1);
+        box.classList.toggle('filled', Boolean(box.value));
+        const error = $('#bind-error');
+        if (error) error.textContent = '';
         if (box.value && index + 1 < boxes.length) boxes[index + 1].focus();
       });
       box.addEventListener('keydown', (event) => {
         if (event.key === 'Backspace' && !box.value && index > 0) boxes[index - 1].focus();
+        if (event.key === 'ArrowLeft' && index > 0) boxes[index - 1].focus();
+        if (event.key === 'ArrowRight' && index + 1 < boxes.length) boxes[index + 1].focus();
         if (event.key === 'Enter') submitBind();
       });
       box.addEventListener('paste', (event) => {
@@ -2004,50 +2307,99 @@ ${rows}
           .toUpperCase()
           .slice(0, boxes.length);
         Array.from(text).forEach((ch, offset) => {
-          if (boxes[index + offset]) boxes[index + offset].value = ch;
+          if (!boxes[index + offset]) return;
+          boxes[index + offset].value = ch;
+          boxes[index + offset].classList.add('filled');
         });
         const next = boxes[Math.min(boxes.length - 1, index + text.length)];
         if (next) next.focus();
       });
+      box.addEventListener('focus', () => box.select());
     });
   }
+
+  let bindBusy = false;
+
   async function submitBind() {
+    if (bindBusy) return;
     const error = $('#bind-error');
     if (error) error.textContent = '';
-    const code = $$('.code-box')
+    const boxes = $$('.code-box');
+    const code = boxes
       .map((box) => box.value)
       .join('')
       .trim();
-    if (code.length !== $$('.code-box').length) {
+    if (code.length !== boxes.length) {
       if (error) error.textContent = t('bind.error.invalid');
       return;
     }
+    bindBusy = true;
+    const button = $('#bind-submit');
+    if (button) {
+      button.disabled = true;
+      button.textContent = t('bind.pending');
+    }
     try {
       await api('/api/auth/bind', { method: 'POST', body: { code }, noAuthRedirect: true });
-      const session = await api('/api/session');
+      const session = await api('/api/session', { noAuthRedirect: true });
       state.session = session;
+      bindBusy = false;
+      if (button) {
+        button.disabled = false;
+        button.textContent = t('bind.submit');
+      }
       enterApp();
     } catch (err) {
+      bindBusy = false;
+      if (button) {
+        button.disabled = false;
+        button.textContent = t('bind.submit');
+      }
       if (error) error.textContent = errorText(err);
     }
   }
+
+  function persistPreference(key, value) {
+    try {
+      localStorage.setItem(key, value ? '1' : '0');
+    } catch (err) {
+      /* ignore */
+    }
+  }
+
   function bindGlobalEvents() {
-    $('#bind-submit').addEventListener('click', submitBind);
     document.addEventListener('click', (event) => {
       const target = event.target instanceof Element ? event.target : null;
-      const action = target ? target.closest('[data-action]') : null;
+      if (!target) return;
+      const action = target.closest('[data-action]');
       if (!action) return;
       const name = action.dataset.action;
       if (name === 'quick-transfer') {
-        if (!state.session || !state.session.modules.transfer) return;
-        navigate('wallet');
+        if (!state.session || !modules().transfer) return;
+        if (state.page !== 'wallet') navigate('wallet');
+        setTimeout(() => {
+          const input = $('#wl-target');
+          if (input) input.focus();
+        }, 30);
       } else if (name === 'logout') {
-        openModal({
+        confirmDialog({
           title: t('settings.logout'),
           desc: t('settings.logoutDesc'),
-          confirmText: t('settings.logoutOk'),
+          confirmLabel: t('settings.logoutOk'),
+          danger: true,
           onConfirm: doLogout,
         });
+      } else if (name === 'bank-deposit') {
+        openBankDeposit();
+      } else if (name === 'bank-withdraw') {
+        openBankWithdraw();
+      } else if (name === 'toggle-notify' || name === 'toggle-sync') {
+        const key = name === 'toggle-notify' ? 'notify' : 'syncTip';
+        state[key] = !state[key];
+        persistPreference(key === 'notify' ? 'loi_notify' : 'loi_sync_tip', state[key]);
+        action.classList.toggle('on', state[key]);
+        action.setAttribute('aria-pressed', String(state[key]));
+        toast(t(state[key] ? 'settings.tipOn' : 'settings.tipOff'), 'ok');
       }
     });
     $$('#nav .nav-item').forEach((link) =>
@@ -2057,14 +2409,22 @@ ${rows}
       }),
     );
     window.addEventListener('hashchange', () => {
-      const page = location.hash.replace('#/', '') || 'overview';
-      if (state.session && page !== state.page) navigate(page);
+      if (!state.session) return;
+      const page = location.hash.replace(/^#\//, '') || 'overview';
+      if (page !== state.page) navigate(page);
     });
   }
+
   async function boot() {
-    state.lang =
-      localStorage.getItem('loi_lang') ||
-      (navigator.language && navigator.language.startsWith('zh') ? 'zh_CN' : 'en_US');
+    try {
+      state.notify = localStorage.getItem('loi_notify') !== '0';
+      state.syncTip = localStorage.getItem('loi_sync_tip') !== '0';
+      state.lang =
+        localStorage.getItem('loi_lang') ||
+        (navigator.language && navigator.language.startsWith('zh') ? 'zh_CN' : 'en_US');
+    } catch (err) {
+      state.lang = navigator.language && navigator.language.startsWith('zh') ? 'zh_CN' : 'en_US';
+    }
     await loadDict(state.lang);
     applyStaticI18n();
     wireCodeBoxes();
@@ -2077,6 +2437,7 @@ ${rows}
       showBind(err.code === 'network' ? 'bind.error.network' : '');
     }
   }
+
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
   else boot();
 })();

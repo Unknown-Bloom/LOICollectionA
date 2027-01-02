@@ -1,17 +1,16 @@
 # 网页控制台（WebPlugin）
 
-`WebPlugin` 为玩家提供浏览器入口：绑定游戏账号后，可在网页查看余额、流水、排行榜，进行转账、银行存取、购买市场挂单与全服聊天。网页与游戏内共用同一套业务逻辑，所有会修改游戏状态的写操作都在游戏线程执行。
+`WebPlugin` 为玩家提供浏览器入口：绑定游戏账号后，可在网页查看余额、流水、排行榜，进行转账、银行存取、购买市场挂单与全服聊天。网页与游戏内共用同一套业务逻辑，所有会修改游戏状态的写操作都在游戏线程执行。网页仅提供购买能力：不提供上架、下架、发布商品、创建/解散商店、提交评价、求购或拍卖等发布与供应类接口。
 
 ## 架构
 
 ```
 浏览器 ──HTTP/WS──► WebServer（oatpp 1.4.0 + oatpp-websocket 1.4.0）
                       ├─ WebController  控制器工厂，按领域注册多个 ApiController
-                      │    ├─ WebAuthController           绑定、会话、WebSocket 握手
+                      │    ├─ WebAuthController           绑定、会话、多语言、WebSocket 握手
                       │    ├─ WebWalletController         总览、流水、转账、银行
-                      │    ├─ WebMarketListingController  挂单、背包、行情、报告
-                      │    ├─ WebMarketStoreController    商店、商品、评价
-                      │    ├─ WebMarketTradeController    求购、拍卖
+                      │    ├─ WebMarketListingController  挂单浏览与购买、行情、报告
+                      │    ├─ WebMarketStoreController    商店、商品浏览与购买、评价查看
                       │    ├─ WebCommunityController      聊天、公告、榜单
                       │    ├─ WebAdminController          管理员会话管理与审计日志
                       │    └─ WebStaticController         静态资源
@@ -25,8 +24,9 @@
 ```
 
 - 读路径（挂单、商店榜、流水、聊天历史、排行榜快照）在 executor 线程完成，不进入游戏线程。
-- 写路径（转账、银行存取、市场购买、聊天发送、背包读取）通过 `WebDispatch` 投递到游戏线程，协程以 `oatpp::async::Lock::waitAsync()` 挂起而不占用线程；超时返回 `504 request_timeout`，队列达到上限（默认 256）直接返回 `503 queue_full` 背压；游戏线程稍后完成时仍会写回幂等终态。
+- 写路径（转账、银行存取、市场购买、聊天发送）通过 `WebDispatch` 投递到游戏线程，协程以 `oatpp::async::Lock::waitAsync()` 挂起而不占用线程；超时返回 `504 request_timeout`，队列达到上限（默认 256）直接返回 `503 queue_full` 背压；游戏线程稍后完成时仍会写回幂等终态。
 - 浏览器静态资源从插件目录 `web/` 在启动时读入内存，带 ETag 直出；未启用模块时不监听端口、不创建 `web.db`、不注册命令与事件监听。
+- 网页文案与插件其它语言文案共用 `assets/common/lang/*.json`，以 `web.` 前缀区分命名空间；`/api/i18n/:locale` 返回去掉前缀的网页文案、当前/默认语言与可用语言列表，网页静态资源中不再保留独立语言文件。
 - 控制器与支持层均使用 pimpl（`struct Impl` + `std::unique_ptr<Impl>`）隐藏实现细节；DTO 按领域拆分为 `include/server/Plugins/web/dto/WebDto*.h`，由 `WebDto.h` 汇总。oatpp 头文件仅出现在 `modules/server/Plugins/web/**.cpp`、内部 `detail/` 头与 `dto/` 头，公共模块头（`WebPlugin.h`、`WebSchema.h`）与 `Global.h` 不包含 oatpp。
 - oatpp 1.4.0 与 oatpp-websocket 1.4.0 通过项目内本地包仓库 `scripts/third_party/xmake-repo` 固定源码提交与 SHA-256。
 
@@ -63,6 +63,7 @@
 | POST | `/api/auth/bind` | 绑定码换取会话 |
 | POST | `/api/auth/logout` | 注销当前会话 |
 | GET | `/api/session` | 会话信息、模块开关与前端配置 |
+| GET | `/api/i18n/:locale` | 网页文案（合并自插件语言文件）、当前/默认语言与可用语言列表，无需登录 |
 | GET | `/api/overview` | 余额、银行、排名、在线人数、最近 5 条流水与服务器状态（当前节点、CPU/内存/运行时间） |
 | GET | `/api/wallet/ledger?before=&limit=` | 流水分页，游标为 `(time_ns, id)` |
 | POST | `/api/wallet/transfer` | 转账，需 `Idempotency-Key` |
@@ -71,21 +72,11 @@
 | GET | `/api/notices` | 公告列表（按优先级排序，含正文与弹窗标记） |
 | GET | `/api/market/items?q=&sort=&before=&limit=` | 挂单搜索、排序与分页 |
 | POST | `/api/market/items/:id/buy` | 购买挂单，需 `Idempotency-Key`，物品进入待领取队列 |
-| GET | `/api/market/my/items` | 当前玩家挂单 |
-| POST | `/api/market/items` | 从背包上架挂单，需在线与 `Idempotency-Key` |
-| POST | `/api/market/items/:id/offshelf` | 下架挂单并退回物品，需在线与 `Idempotency-Key` |
-| GET | `/api/market/inventory` | 当前玩家可上架背包物品，需在线 |
 | GET | `/api/market/stores` | 商店榜快照 |
 | GET | `/api/market/stores/all` | 全部商店列表 |
 | GET | `/api/market/stores/:id/items` | 商店详情与商品列表 |
-| POST/DELETE | `/api/market/stores` | 创建/解散商店，需在线与 `Idempotency-Key` |
-| POST | `/api/market/stores/items` | 上传商店商品，需在线与 `Idempotency-Key` |
-| POST | `/api/market/stores/items/:id/offshelf` / `buy` | 下架/购买商店商品，需在线与 `Idempotency-Key` |
-| GET/POST | `/api/market/stores/:id/reviews` | 查看已审核评价 / 提交评价，写操作需在线与 `Idempotency-Key` |
-| GET/POST | `/api/market/wanted` | 求购列表 / 发布求购，写操作需在线与 `Idempotency-Key` |
-| POST | `/api/market/wanted/:id/fill` / `cancel` | 供货/取消求购，需在线与 `Idempotency-Key` |
-| GET/POST | `/api/market/auctions` | 拍卖列表 / 发布拍卖，写操作需在线与 `Idempotency-Key` |
-| POST | `/api/market/auctions/:id/bid` | 拍卖出价，需在线与 `Idempotency-Key` |
+| POST | `/api/market/stores/items/:id/buy` | 购买商店商品，需玩家在线与 `Idempotency-Key` |
+| GET | `/api/market/stores/:id/reviews` | 查看商店已审核评价 |
 | GET | `/api/market/quote?item=` | 物品行情报价 |
 | GET | `/api/market/report?days=` | 市场成交报告与成交量/成交额排行 |
 | GET | `/api/chat/history?before=&limit=` | 内存聊天历史（服务启动后） |

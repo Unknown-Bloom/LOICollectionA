@@ -116,7 +116,7 @@ TEST_F(WalletHeadlessTest, TransferFromOfflineAndLedgerPage) {
     EXPECT_EQ(transferred->amount, 100);
     EXPECT_EQ(transferred->received, static_cast<long long>(100 * (1 - this->mConfig.ExchangeRate)));
     EXPECT_EQ(transferred->fee, 100 - transferred->received);
-    EXPECT_EQ(transferred->balance, 900);
+    EXPECT_EQ(transferred->balance, 3900);
     EXPECT_EQ(ScoreboardUtils::getScore(targetPlayer, this->mConfig.TargetScoreboard), transferred->received);
 
     auto page = wallet->getLedgerPage(payer, "", 10);

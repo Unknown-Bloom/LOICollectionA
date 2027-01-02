@@ -44,6 +44,8 @@ public:
 
     [[nodiscard]] const Translations* findTable(std::string_view local) const;
 
+    [[nodiscard]] Translations snapshot(std::string_view local) const;
+
     [[nodiscard]] std::string get(std::string_view local, std::string_view key) const;
 
     [[nodiscard]] std::vector<std::string> locales() const;

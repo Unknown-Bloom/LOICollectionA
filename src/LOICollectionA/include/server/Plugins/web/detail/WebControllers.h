@@ -36,11 +36,6 @@ namespace LOICollection::server::Plugins {
             std::shared_ptr<oatpp::data::mapping::ObjectMapper> mapper
         );
 
-        LOICOLLECTION_A_NDAPI std::shared_ptr<oatpp::web::server::api::ApiController> createWebMarketTradeController(
-            WebRuntime runtime,
-            std::shared_ptr<oatpp::data::mapping::ObjectMapper> mapper
-        );
-
         LOICOLLECTION_A_NDAPI std::shared_ptr<oatpp::web::server::api::ApiController> createWebCommunityController(
             WebRuntime runtime,
             std::shared_ptr<oatpp::data::mapping::ObjectMapper> mapper

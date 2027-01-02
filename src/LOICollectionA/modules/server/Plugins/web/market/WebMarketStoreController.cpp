@@ -33,25 +33,9 @@ namespace LOICollection::server::Plugins::WebDetail {
 
             std::shared_ptr<OutgoingResponse> handleAllStores(const std::shared_ptr<IncomingRequest>& request);
 
-            std::shared_ptr<OutgoingResponse> finishMarketAction(const std::shared_ptr<WebDispatchSlot>& slot);
-
             std::shared_ptr<OutgoingResponse> handleStoreDetail(const std::shared_ptr<IncomingRequest>& request);
 
-            std::shared_ptr<OutgoingResponse> startCreateStore(
-                const std::shared_ptr<IncomingRequest>& request,
-                const oatpp::String& body,
-                std::shared_ptr<WebDispatchSlot>& slot
-            );
-
-            std::shared_ptr<OutgoingResponse> startDissolveStore(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot);
-
-            std::shared_ptr<OutgoingResponse> startUploadStoreItem(
-                const std::shared_ptr<IncomingRequest>& request,
-                const oatpp::String& body,
-                std::shared_ptr<WebDispatchSlot>& slot
-            );
-
-            std::shared_ptr<OutgoingResponse> startOffshelfStoreItem(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot);
+            std::shared_ptr<OutgoingResponse> finishMarketAction(const std::shared_ptr<WebDispatchSlot>& slot);
 
             std::shared_ptr<OutgoingResponse> startBuyStoreItem(
                 const std::shared_ptr<IncomingRequest>& request,
@@ -60,12 +44,6 @@ namespace LOICollection::server::Plugins::WebDetail {
             );
 
             std::shared_ptr<OutgoingResponse> handleStoreReviews(const std::shared_ptr<IncomingRequest>& request);
-
-            std::shared_ptr<OutgoingResponse> startAddStoreReview(
-                const std::shared_ptr<IncomingRequest>& request,
-                const oatpp::String& body,
-                std::shared_ptr<WebDispatchSlot>& slot
-            );
 
         private:
             struct Impl;
@@ -88,102 +66,6 @@ namespace LOICollection::server::Plugins::WebDetail {
 
                 Action act() override {
                     return _return(controller->handleStoreDetail(request));
-                }
-            };
-
-            ENDPOINT_ASYNC("POST", "/api/market/stores", CreateStore) {
-                ENDPOINT_ASYNC_INIT(CreateStore)
-
-                std::shared_ptr<WebDispatchSlot> mSlot;
-
-                Action act() override {
-                    if (!hasRequestBody(request))
-                        return onBody(oatpp::String());
-                    return request->readBodyToStringAsync().callbackTo(&CreateStore::onBody);
-                }
-
-                Action onBody(const oatpp::String& body) {
-                    if (auto immediate = controller->startCreateStore(request, body, mSlot))
-                        return _return(immediate);
-                    return yieldTo(&CreateStore::awaitResult);
-                }
-
-                Action awaitResult() {
-                    if (!WebDispatch::done(mSlot))
-                        return WebDispatch::waitAsync(mSlot);
-                    return _return(controller->finishMarketAction(mSlot));
-                }
-            };
-
-            ENDPOINT_ASYNC("DELETE", "/api/market/stores", DissolveStore) {
-                ENDPOINT_ASYNC_INIT(DissolveStore)
-
-                std::shared_ptr<WebDispatchSlot> mSlot;
-
-                Action act() override {
-                    if (!hasRequestBody(request))
-                        return onBody(oatpp::String());
-                    return request->readBodyToStringAsync().callbackTo(&DissolveStore::onBody);
-                }
-
-                Action onBody(const oatpp::String&) {
-                    if (auto immediate = controller->startDissolveStore(request, mSlot))
-                        return _return(immediate);
-                    return yieldTo(&DissolveStore::awaitResult);
-                }
-
-                Action awaitResult() {
-                    if (!WebDispatch::done(mSlot))
-                        return WebDispatch::waitAsync(mSlot);
-                    return _return(controller->finishMarketAction(mSlot));
-                }
-            };
-
-            ENDPOINT_ASYNC("POST", "/api/market/stores/items", UploadStoreItem) {
-                ENDPOINT_ASYNC_INIT(UploadStoreItem)
-
-                std::shared_ptr<WebDispatchSlot> mSlot;
-
-                Action act() override {
-                    if (!hasRequestBody(request))
-                        return onBody(oatpp::String());
-                    return request->readBodyToStringAsync().callbackTo(&UploadStoreItem::onBody);
-                }
-
-                Action onBody(const oatpp::String& body) {
-                    if (auto immediate = controller->startUploadStoreItem(request, body, mSlot))
-                        return _return(immediate);
-                    return yieldTo(&UploadStoreItem::awaitResult);
-                }
-
-                Action awaitResult() {
-                    if (!WebDispatch::done(mSlot))
-                        return WebDispatch::waitAsync(mSlot);
-                    return _return(controller->finishMarketAction(mSlot));
-                }
-            };
-
-            ENDPOINT_ASYNC("POST", "/api/market/stores/items/{id}/offshelf", OffshelfStoreItem) {
-                ENDPOINT_ASYNC_INIT(OffshelfStoreItem)
-
-                std::shared_ptr<WebDispatchSlot> mSlot;
-
-                Action act() override {
-                    if (!hasRequestBody(request))
-                        return onBody(oatpp::String());
-                    return request->readBodyToStringAsync().callbackTo(&OffshelfStoreItem::onBody);
-                }
-
-                Action onBody(const oatpp::String&) {
-                    if (auto immediate = controller->startOffshelfStoreItem(request, mSlot))
-                        return _return(immediate);
-                    return yieldTo(&OffshelfStoreItem::awaitResult);
-                }
-
-                Action awaitResult() {
-                    if (!WebDispatch::done(mSlot))
-                        return WebDispatch::waitAsync(mSlot);
-                    return _return(controller->finishMarketAction(mSlot));
                 }
             };
 
@@ -216,30 +98,6 @@ namespace LOICollection::server::Plugins::WebDetail {
 
                 Action act() override {
                     return _return(controller->handleStoreReviews(request));
-                }
-            };
-
-            ENDPOINT_ASYNC("POST", "/api/market/stores/{id}/reviews", AddStoreReview) {
-                ENDPOINT_ASYNC_INIT(AddStoreReview)
-
-                std::shared_ptr<WebDispatchSlot> mSlot;
-
-                Action act() override {
-                    if (!hasRequestBody(request))
-                        return onBody(oatpp::String());
-                    return request->readBodyToStringAsync().callbackTo(&AddStoreReview::onBody);
-                }
-
-                Action onBody(const oatpp::String& body) {
-                    if (auto immediate = controller->startAddStoreReview(request, body, mSlot))
-                        return _return(immediate);
-                    return yieldTo(&AddStoreReview::awaitResult);
-                }
-
-                Action awaitResult() {
-                    if (!WebDispatch::done(mSlot))
-                        return WebDispatch::waitAsync(mSlot);
-                    return _return(controller->finishMarketAction(mSlot));
                 }
             };
 
@@ -317,82 +175,6 @@ namespace LOICollection::server::Plugins::WebDetail {
                 return this->context.ok(dto);
             }
 
-            std::shared_ptr<OutgoingResponse> startCreateStore(
-                const std::shared_ptr<IncomingRequest>& request,
-                const oatpp::String& body,
-                std::shared_ptr<WebDispatchSlot>& slot
-            ) {
-                auto parsed = parseJson<WebStoreCreateRequest>(this->context.mapper(), body);
-                if (!parsed.has_value())
-                    return this->context.failInvalid("Invalid request body");
-
-                std::string name = WebAuth::sanitizeText(toStd(parsed.value()->name), 64);
-                std::string icon = WebAuth::sanitizeText(toStd(parsed.value()->icon), 64);
-                std::string introduce = WebAuth::sanitizeText(toStd(parsed.value()->introduce), 256);
-                if (name.empty())
-                    return this->context.failInvalid("Store name is empty");
-
-                return this->context.startMarketPlayerAction(request, slot, "market_store_create", "market_store_create",
-                    [name, icon, introduce](Player& player, const WebRuntime& runtime) -> WebDispatchOutcome {
-                        auto market = MarketPlugin::getShared();
-                        return marketActionResult(
-                            market->createStore(player, name, icon.empty() ? "minecraft:chest" : icon, introduce),
-                            runtime.plugin
-                        );
-                    });
-            }
-
-            std::shared_ptr<OutgoingResponse> startDissolveStore(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
-                return this->context.startMarketPlayerAction(request, slot, "market_store_dissolve", "market_store_dissolve",
-                    [](Player& player, const WebRuntime& runtime) -> WebDispatchOutcome {
-                        auto market = MarketPlugin::getShared();
-                        return marketActionResult(market->dissolveStore(player), runtime.plugin);
-                    });
-            }
-
-            std::shared_ptr<OutgoingResponse> startUploadStoreItem(
-                const std::shared_ptr<IncomingRequest>& request,
-                const oatpp::String& body,
-                std::shared_ptr<WebDispatchSlot>& slot
-            ) {
-                auto parsed = parseJson<WebStoreUploadRequest>(this->context.mapper(), body);
-                if (!parsed.has_value())
-                    return this->context.failInvalid("Invalid request body");
-
-                auto dto = parsed.value();
-                int slotIndex = dto->slot ? static_cast<int>(*dto->slot) : -1;
-                long long price = dto->price ? static_cast<long long>(*dto->price) : 0;
-                if (slotIndex < 0 || !WebAuth::isValidAmount(price))
-                    return this->context.failInvalid("Invalid store item arguments");
-
-                std::string name = WebAuth::sanitizeText(toStd(dto->name), 64);
-                std::string icon = WebAuth::sanitizeText(toStd(dto->icon), 64);
-                std::string introduce = WebAuth::sanitizeText(toStd(dto->introduce), 256);
-                if (name.empty())
-                    return this->context.failInvalid("Item name is empty");
-
-                return this->context.startMarketPlayerAction(request, slot, "market_store_upload", "market_store_upload",
-                    [slotIndex, name, icon, introduce, price](Player& player, const WebRuntime& runtime) -> WebDispatchOutcome {
-                        auto market = MarketPlugin::getShared();
-                        return marketActionResult(
-                            market->uploadStoreItem(player, slotIndex, name, icon.empty() ? "minecraft:chest" : icon, introduce, static_cast<int>(price)),
-                            runtime.plugin
-                        );
-                    });
-            }
-
-            std::shared_ptr<OutgoingResponse> startOffshelfStoreItem(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
-                std::string id = toStd(request->getPathVariable("id"));
-                if (!WebAuth::isValidListingId(id))
-                    return this->context.failInvalid("Invalid store item id");
-
-                return this->context.startMarketPlayerAction(request, slot, "market_store_offshelf", "market_store_offshelf",
-                    [id](Player& player, const WebRuntime& runtime) -> WebDispatchOutcome {
-                        auto market = MarketPlugin::getShared();
-                        return marketActionResult(market->offshelfStoreItem(player, id, true), runtime.plugin);
-                    });
-            }
-
             std::shared_ptr<OutgoingResponse> startBuyStoreItem(
                 const std::shared_ptr<IncomingRequest>& request,
                 const oatpp::String& body,
@@ -450,31 +232,6 @@ namespace LOICollection::server::Plugins::WebDetail {
                 dto->data = data;
                 return this->context.ok(dto);
             }
-
-            std::shared_ptr<OutgoingResponse> startAddStoreReview(
-                const std::shared_ptr<IncomingRequest>& request,
-                const oatpp::String& body,
-                std::shared_ptr<WebDispatchSlot>& slot
-            ) {
-                std::string storeId = toStd(request->getPathVariable("id"));
-                if (!WebAuth::isValidListingId(storeId))
-                    return this->context.failInvalid("Invalid store id");
-
-                auto parsed = parseJson<WebStoreReviewRequest>(this->context.mapper(), body);
-                if (!parsed.has_value())
-                    return this->context.failInvalid("Invalid request body");
-
-                int rating = parsed.value()->rating ? static_cast<int>(*parsed.value()->rating) : 0;
-                std::string content = WebAuth::sanitizeText(toStd(parsed.value()->content), 256);
-                if (rating < 1 || rating > 5 || content.empty())
-                    return this->context.failInvalid("Invalid review arguments");
-
-                return this->context.startMarketPlayerAction(request, slot, "market_store_review", "market_store_review",
-                    [storeId, rating, content](Player& player, const WebRuntime& runtime) -> WebDispatchOutcome {
-                        auto market = MarketPlugin::getShared();
-                        return marketActionResult(market->addReview(player, storeId, rating, content), runtime.plugin);
-                    });
-            }
         };
 
         WebMarketStoreController::WebMarketStoreController(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper)
@@ -486,36 +243,12 @@ namespace LOICollection::server::Plugins::WebDetail {
             return this->mImpl->handleAllStores(request);
         }
 
-        std::shared_ptr<OutgoingResponse> WebMarketStoreController::finishMarketAction(const std::shared_ptr<WebDispatchSlot>& slot) {
-            return this->mImpl->context.finishMarketAction(slot);
-        }
-
         std::shared_ptr<OutgoingResponse> WebMarketStoreController::handleStoreDetail(const std::shared_ptr<IncomingRequest>& request) {
             return this->mImpl->handleStoreDetail(request);
         }
 
-        std::shared_ptr<OutgoingResponse> WebMarketStoreController::startCreateStore(
-            const std::shared_ptr<IncomingRequest>& request,
-            const oatpp::String& body,
-            std::shared_ptr<WebDispatchSlot>& slot
-        ) {
-            return this->mImpl->startCreateStore(request, body, slot);
-        }
-
-        std::shared_ptr<OutgoingResponse> WebMarketStoreController::startDissolveStore(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
-            return this->mImpl->startDissolveStore(request, slot);
-        }
-
-        std::shared_ptr<OutgoingResponse> WebMarketStoreController::startUploadStoreItem(
-            const std::shared_ptr<IncomingRequest>& request,
-            const oatpp::String& body,
-            std::shared_ptr<WebDispatchSlot>& slot
-        ) {
-            return this->mImpl->startUploadStoreItem(request, body, slot);
-        }
-
-        std::shared_ptr<OutgoingResponse> WebMarketStoreController::startOffshelfStoreItem(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
-            return this->mImpl->startOffshelfStoreItem(request, slot);
+        std::shared_ptr<OutgoingResponse> WebMarketStoreController::finishMarketAction(const std::shared_ptr<WebDispatchSlot>& slot) {
+            return this->mImpl->context.finishMarketAction(slot);
         }
 
         std::shared_ptr<OutgoingResponse> WebMarketStoreController::startBuyStoreItem(
@@ -528,14 +261,6 @@ namespace LOICollection::server::Plugins::WebDetail {
 
         std::shared_ptr<OutgoingResponse> WebMarketStoreController::handleStoreReviews(const std::shared_ptr<IncomingRequest>& request) {
             return this->mImpl->handleStoreReviews(request);
-        }
-
-        std::shared_ptr<OutgoingResponse> WebMarketStoreController::startAddStoreReview(
-            const std::shared_ptr<IncomingRequest>& request,
-            const oatpp::String& body,
-            std::shared_ptr<WebDispatchSlot>& slot
-        ) {
-            return this->mImpl->startAddStoreReview(request, body, slot);
         }
     }
 

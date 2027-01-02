@@ -12,12 +12,11 @@ namespace LOICollection::server::Plugins {
         std::shared_ptr<oatpp::data::mapping::ObjectMapper> mapper
     ) {
         std::vector<std::shared_ptr<oatpp::web::server::api::ApiController>> controllers;
-        controllers.reserve(8);
+        controllers.reserve(7);
         controllers.push_back(WebDetail::createWebAuthController(runtime, mapper));
         controllers.push_back(WebDetail::createWebWalletController(runtime, mapper));
         controllers.push_back(WebDetail::createWebMarketListingController(runtime, mapper));
         controllers.push_back(WebDetail::createWebMarketStoreController(runtime, mapper));
-        controllers.push_back(WebDetail::createWebMarketTradeController(runtime, mapper));
         controllers.push_back(WebDetail::createWebCommunityController(runtime, mapper));
         controllers.push_back(WebDetail::createWebAdminController(runtime, mapper));
         controllers.push_back(WebDetail::createWebStaticController(runtime, mapper));

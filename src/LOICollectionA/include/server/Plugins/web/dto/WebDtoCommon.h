@@ -89,4 +89,18 @@ class WebSessionResponse : public oatpp::DTO {
     DTO_FIELD(Object<WebSessionData>, data);
 };
 
+class WebI18nData : public oatpp::DTO {
+    DTO_INIT(WebI18nData, DTO)
+    DTO_FIELD(String, locale);
+    DTO_FIELD(String, defaultLocale);
+    DTO_FIELD(Fields<String>, locales);
+    DTO_FIELD(Fields<String>, messages);
+};
+
+class WebI18nResponse : public oatpp::DTO {
+    DTO_INIT(WebI18nResponse, DTO)
+    DTO_FIELD(Boolean, ok) = true;
+    DTO_FIELD(Object<WebI18nData>, data);
+};
+
 #include OATPP_CODEGEN_END(DTO)

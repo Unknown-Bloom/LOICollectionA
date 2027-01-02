@@ -13,6 +13,7 @@
 #include <oatpp-websocket/Handshaker.hpp>
 
 #include "LOICollectionA/utils/core/SystemUtils.h"
+#include "LOICollectionA/utils/I18nUtils.h"
 
 #include "LOICollectionA/include/server/Plugins/WebPlugin.h"
 
@@ -41,6 +42,8 @@ namespace LOICollection::server::Plugins::WebDetail {
             std::shared_ptr<OutgoingResponse> handleLogout(const std::shared_ptr<IncomingRequest>& request);
 
             std::shared_ptr<OutgoingResponse> handleSession(const std::shared_ptr<IncomingRequest>& request);
+
+            std::shared_ptr<OutgoingResponse> handleI18n(const std::shared_ptr<IncomingRequest>& request);
 
             std::shared_ptr<OutgoingResponse> handleWsUpgrade(const std::shared_ptr<IncomingRequest>& request);
 
@@ -85,6 +88,14 @@ namespace LOICollection::server::Plugins::WebDetail {
 
                 Action act() override {
                     return _return(controller->handleSession(request));
+                }
+            };
+
+            ENDPOINT_ASYNC("GET", "/api/i18n/{locale}", I18n) {
+                ENDPOINT_ASYNC_INIT(I18n)
+
+                Action act() override {
+                    return _return(controller->handleI18n(request));
                 }
             };
 
@@ -267,6 +278,40 @@ namespace LOICollection::server::Plugins::WebDetail {
                 return this->context.ok(dto);
             }
 
+            std::shared_ptr<OutgoingResponse> handleI18n(const std::shared_ptr<IncomingRequest>& request) {
+                observer<I18nUtils> i18n = I18nUtils::getInstance().get();
+                if (!i18n)
+                    return this->context.failInternal();
+
+                std::string requested = toStd(request->getPathVariable("locale"));
+                std::string locale = i18n->has(requested) ? requested : i18n->defaultLocale;
+                if (!i18n->has(locale)) {
+                    auto available = i18n->locales();
+                    if (available.empty())
+                        return this->context.failInternal();
+                    locale = available.front();
+                }
+
+                auto data = WebI18nData::createShared();
+                data->locale = locale.c_str();
+                data->defaultLocale = i18n->defaultLocale.c_str();
+                data->locales = data->locales.createShared();
+                for (const auto& code : i18n->locales()) {
+                    std::string name = i18n->get(code, "name");
+                    data->locales[oatpp::String(code)] = oatpp::String(name == "name" ? code : name);
+                }
+                data->messages = data->messages.createShared();
+                for (const auto& [key, value] : i18n->snapshot(locale)) {
+                    if (key.starts_with("web."))
+                        data->messages[oatpp::String(key.substr(4))] = oatpp::String(value);
+                }
+
+                auto dto = WebI18nResponse::createShared();
+                dto->ok = true;
+                dto->data = data;
+                return this->context.ok(dto);
+            }
+
             std::shared_ptr<OutgoingResponse> handleWsUpgrade(const std::shared_ptr<IncomingRequest>& request) {
                 const auto& runtime = this->context.runtime();
                 auto auth = this->context.authenticate(request);
@@ -320,6 +365,10 @@ namespace LOICollection::server::Plugins::WebDetail {
 
         std::shared_ptr<OutgoingResponse> WebAuthController::handleSession(const std::shared_ptr<IncomingRequest>& request) {
             return this->mImpl->handleSession(request);
+        }
+
+        std::shared_ptr<OutgoingResponse> WebAuthController::handleI18n(const std::shared_ptr<IncomingRequest>& request) {
+            return this->mImpl->handleI18n(request);
         }
 
         std::shared_ptr<OutgoingResponse> WebAuthController::handleWsUpgrade(const std::shared_ptr<IncomingRequest>& request) {

@@ -1,19 +1,9 @@
 #include <algorithm>
-#include <any>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include <ll/api/io/Logger.h>
-#include <ll/api/service/Bedrock.h>
-
-#include <mc/world/level/Level.h>
-#include <mc/world/actor/player/Player.h>
-#include <mc/world/actor/player/PlayerInventory.h>
-#include <mc/world/actor/player/Inventory.h>
-#include <mc/world/item/ItemStack.h>
 
 #include <oatpp/macro/codegen.hpp>
 #include <oatpp/web/protocol/http/incoming/Request.hpp>
@@ -50,25 +40,9 @@ namespace LOICollection::server::Plugins::WebDetail {
 
             std::shared_ptr<OutgoingResponse> handleMarketItems(const std::shared_ptr<IncomingRequest>& request);
 
-            std::shared_ptr<OutgoingResponse> finishMarketAction(const std::shared_ptr<WebDispatchSlot>& slot);
-
             std::shared_ptr<OutgoingResponse> startMarketBuy(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot);
 
             std::shared_ptr<OutgoingResponse> finishMarketBuy(const std::shared_ptr<WebDispatchSlot>& slot);
-
-            std::shared_ptr<OutgoingResponse> handleMyMarketItems(const std::shared_ptr<IncomingRequest>& request);
-
-            std::shared_ptr<OutgoingResponse> startSellItem(
-                const std::shared_ptr<IncomingRequest>& request,
-                const oatpp::String& body,
-                std::shared_ptr<WebDispatchSlot>& slot
-            );
-
-            std::shared_ptr<OutgoingResponse> startOffshelfItem(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot);
-
-            std::shared_ptr<OutgoingResponse> startMarketInventory(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot);
-
-            std::shared_ptr<OutgoingResponse> finishMarketInventory(const std::shared_ptr<WebDispatchSlot>& slot);
 
             std::shared_ptr<OutgoingResponse> handleQuote(const std::shared_ptr<IncomingRequest>& request);
 
@@ -111,80 +85,6 @@ namespace LOICollection::server::Plugins::WebDetail {
                     if (!WebDispatch::done(mSlot))
                         return WebDispatch::waitAsync(mSlot);
                     return _return(controller->finishMarketBuy(mSlot));
-                }
-            };
-
-            ENDPOINT_ASYNC("GET", "/api/market/my/items", MyMarketItems) {
-                ENDPOINT_ASYNC_INIT(MyMarketItems)
-
-                Action act() override {
-                    return _return(controller->handleMyMarketItems(request));
-                }
-            };
-
-            ENDPOINT_ASYNC("POST", "/api/market/items", SellMarketItem) {
-                ENDPOINT_ASYNC_INIT(SellMarketItem)
-
-                std::shared_ptr<WebDispatchSlot> mSlot;
-
-                Action act() override {
-                    if (!hasRequestBody(request))
-                        return onBody(oatpp::String());
-                    return request->readBodyToStringAsync().callbackTo(&SellMarketItem::onBody);
-                }
-
-                Action onBody(const oatpp::String& body) {
-                    if (auto immediate = controller->startSellItem(request, body, mSlot))
-                        return _return(immediate);
-                    return yieldTo(&SellMarketItem::awaitResult);
-                }
-
-                Action awaitResult() {
-                    if (!WebDispatch::done(mSlot))
-                        return WebDispatch::waitAsync(mSlot);
-                    return _return(controller->finishMarketAction(mSlot));
-                }
-            };
-
-            ENDPOINT_ASYNC("POST", "/api/market/items/{id}/offshelf", OffshelfMarketItem) {
-                ENDPOINT_ASYNC_INIT(OffshelfMarketItem)
-
-                std::shared_ptr<WebDispatchSlot> mSlot;
-
-                Action act() override {
-                    if (!hasRequestBody(request))
-                        return onBody(oatpp::String());
-                    return request->readBodyToStringAsync().callbackTo(&OffshelfMarketItem::onBody);
-                }
-
-                Action onBody(const oatpp::String&) {
-                    if (auto immediate = controller->startOffshelfItem(request, mSlot))
-                        return _return(immediate);
-                    return yieldTo(&OffshelfMarketItem::awaitResult);
-                }
-
-                Action awaitResult() {
-                    if (!WebDispatch::done(mSlot))
-                        return WebDispatch::waitAsync(mSlot);
-                    return _return(controller->finishMarketAction(mSlot));
-                }
-            };
-
-            ENDPOINT_ASYNC("GET", "/api/market/inventory", MarketInventory) {
-                ENDPOINT_ASYNC_INIT(MarketInventory)
-
-                std::shared_ptr<WebDispatchSlot> mSlot;
-
-                Action act() override {
-                    if (auto immediate = controller->startMarketInventory(request, mSlot))
-                        return _return(immediate);
-                    return yieldTo(&MarketInventory::awaitResult);
-                }
-
-                Action awaitResult() {
-                    if (!WebDispatch::done(mSlot))
-                        return WebDispatch::waitAsync(mSlot);
-                    return _return(controller->finishMarketInventory(mSlot));
                 }
             };
 
@@ -358,148 +258,6 @@ namespace LOICollection::server::Plugins::WebDetail {
                 return this->context.failDispatch(WebDispatch::take(slot));
             }
 
-            std::shared_ptr<OutgoingResponse> handleMyMarketItems(const std::shared_ptr<IncomingRequest>& request) const {
-                auto auth = this->context.authenticate(request);
-                if (!auth.has_value())
-                    return this->context.failAuth(auth.error());
-
-                auto market = MarketPlugin::getShared();
-                if (!this->context.marketEnabled())
-                    return this->context.failDisabled("Market is disabled");
-
-                auto listings = market->getListingsBySeller(auth.value().session.uuid);
-                if (!listings.has_value())
-                    return this->context.failMarket(listings.error());
-
-                auto items = oatpp::List<oatpp::Object<WebMarketItem>>::createShared();
-                for (const auto& entry : listings.value())
-                    items->push_back(listingDto(entry));
-
-                auto data = WebMarketItemsData::createShared();
-                data->items = items;
-                data->nextCursor = "";
-                data->hasMore = false;
-
-                auto dto = WebMarketItemsResponse::createShared();
-                dto->ok = true;
-                dto->data = data;
-                return this->context.ok(dto);
-            }
-
-            std::shared_ptr<OutgoingResponse> startSellItem(
-                const std::shared_ptr<IncomingRequest>& request,
-                const oatpp::String& body,
-                std::shared_ptr<WebDispatchSlot>& slot
-            ) {
-                auto parsed = parseJson<WebSellItemRequest>(this->context.mapper(), body);
-                if (!parsed.has_value())
-                    return this->context.failInvalid("Invalid request body");
-
-                auto dto = parsed.value();
-                int slotIndex = dto->slot ? static_cast<int>(*dto->slot) : -1;
-                long long price = dto->price ? static_cast<long long>(*dto->price) : 0;
-                if (slotIndex < 0 || !WebAuth::isValidAmount(price))
-                    return this->context.failInvalid("Invalid listing arguments");
-
-                std::string name = WebAuth::sanitizeText(toStd(dto->name), 64);
-                std::string icon = WebAuth::sanitizeText(toStd(dto->icon), 64);
-                std::string introduce = WebAuth::sanitizeText(toStd(dto->introduce), 256);
-                if (name.empty())
-                    return this->context.failInvalid("Item name is empty");
-
-                return this->context.startMarketPlayerAction(request, slot, "market_sell", "market_sell",
-                    [slotIndex, name, icon, introduce, price](Player& player, const WebRuntime& runtime) -> WebDispatchOutcome {
-                        auto market = MarketPlugin::getShared();
-                        return marketActionResult(
-                            market->sellItem(player, slotIndex, name, icon.empty() ? "minecraft:chest" : icon, introduce, static_cast<int>(price)),
-                            runtime.plugin
-                        );
-                    });
-            }
-
-            std::shared_ptr<OutgoingResponse> startOffshelfItem(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
-                std::string id = toStd(request->getPathVariable("id"));
-                if (!WebAuth::isValidListingId(id))
-                    return this->context.failInvalid("Invalid listing id");
-
-                return this->context.startMarketPlayerAction(request, slot, "market_offshelf", "market_offshelf",
-                    [id](Player& player, const WebRuntime& runtime) -> WebDispatchOutcome {
-                        auto market = MarketPlugin::getShared();
-                        return marketActionResult(market->offshelfItem(player, id, true), runtime.plugin);
-                    });
-            }
-
-            std::shared_ptr<OutgoingResponse> startMarketInventory(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
-                const auto& runtime = this->context.runtime();
-                auto auth = this->context.authenticate(request);
-                if (!auth.has_value())
-                    return this->context.failAuth(auth.error());
-
-                if (!this->context.marketEnabled())
-                    return this->context.failDisabled("Market is disabled");
-                if (!runtime.dispatch)
-                    return this->context.failInternal();
-
-                std::string uuid = auth.value().session.uuid;
-                slot = runtime.dispatch->submit([runtime, uuid]() -> WebDispatchOutcome {
-                    auto level = ll::service::getLevel();
-                    if (!level)
-                        return dispatchError(500, "internal_error", "Internal error");
-
-                    auto player = level->getPlayer(mce::UUID::fromString(uuid));
-                    if (!player)
-                        return dispatchError(409, "player_offline", "Player must be online on this node");
-
-                    auto market = MarketPlugin::getShared();
-                    auto prohibited = market->getProhibitedItems();
-                    InventoryPayload payload;
-                    if (player->mInventory && player->mInventory->mInventory) {
-                        auto& inventory = *player->mInventory->mInventory;
-                        for (int slotIndex = 0; slotIndex < inventory.getContainerSize(); ++slotIndex) {
-                            auto stack = inventory.getItem(slotIndex);
-                            if (!stack || stack.isNull())
-                                continue;
-                            std::string type = stack.getTypeName();
-                            if (std::find(prohibited.begin(), prohibited.end(), type) != prohibited.end())
-                                continue;
-                            payload.items.push_back(InventoryItemPayload{
-                                slotIndex,
-                                stack.getName(),
-                                type,
-                                static_cast<int>(stack.mCount)
-                            });
-                        }
-                    }
-                    return dispatchPayload(std::move(payload));
-                });
-                return nullptr;
-            }
-
-            std::shared_ptr<OutgoingResponse> finishMarketInventory(const std::shared_ptr<WebDispatchSlot>& slot) const {
-                auto outcome = WebDispatch::take(slot);
-                if (!outcome.ok)
-                    return this->context.failDispatch(outcome);
-
-                auto payload = std::any_cast<InventoryPayload>(std::move(outcome.payload));
-                auto items = oatpp::List<oatpp::Object<WebInventoryItem>>::createShared();
-                for (const auto& entry : payload.items) {
-                    auto item = WebInventoryItem::createShared();
-                    item->slot = entry.slot;
-                    item->name = entry.name.c_str();
-                    item->type = entry.type.c_str();
-                    item->count = entry.count;
-                    items->push_back(item);
-                }
-
-                auto data = WebInventoryData::createShared();
-                data->items = items;
-
-                auto dto = WebInventoryResponse::createShared();
-                dto->ok = true;
-                dto->data = data;
-                return this->context.ok(dto);
-            }
-
             std::shared_ptr<OutgoingResponse> handleQuote(const std::shared_ptr<IncomingRequest>& request) const {
                 auto auth = this->context.authenticate(request);
                 if (!auth.has_value())
@@ -590,40 +348,12 @@ namespace LOICollection::server::Plugins::WebDetail {
             return this->mImpl->handleMarketItems(request);
         }
 
-        std::shared_ptr<OutgoingResponse> WebMarketListingController::finishMarketAction(const std::shared_ptr<WebDispatchSlot>& slot) {
-            return this->mImpl->context.finishMarketAction(slot);
-        }
-
         std::shared_ptr<OutgoingResponse> WebMarketListingController::startMarketBuy(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
             return this->mImpl->startMarketBuy(request, slot);
         }
 
         std::shared_ptr<OutgoingResponse> WebMarketListingController::finishMarketBuy(const std::shared_ptr<WebDispatchSlot>& slot) {
             return this->mImpl->finishMarketBuy(slot);
-        }
-
-        std::shared_ptr<OutgoingResponse> WebMarketListingController::handleMyMarketItems(const std::shared_ptr<IncomingRequest>& request) {
-            return this->mImpl->handleMyMarketItems(request);
-        }
-
-        std::shared_ptr<OutgoingResponse> WebMarketListingController::startSellItem(
-            const std::shared_ptr<IncomingRequest>& request,
-            const oatpp::String& body,
-            std::shared_ptr<WebDispatchSlot>& slot
-        ) {
-            return this->mImpl->startSellItem(request, body, slot);
-        }
-
-        std::shared_ptr<OutgoingResponse> WebMarketListingController::startOffshelfItem(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
-            return this->mImpl->startOffshelfItem(request, slot);
-        }
-
-        std::shared_ptr<OutgoingResponse> WebMarketListingController::startMarketInventory(const std::shared_ptr<IncomingRequest>& request, std::shared_ptr<WebDispatchSlot>& slot) {
-            return this->mImpl->startMarketInventory(request, slot);
-        }
-
-        std::shared_ptr<OutgoingResponse> WebMarketListingController::finishMarketInventory(const std::shared_ptr<WebDispatchSlot>& slot) {
-            return this->mImpl->finishMarketInventory(slot);
         }
 
         std::shared_ptr<OutgoingResponse> WebMarketListingController::handleQuote(const std::shared_ptr<IncomingRequest>& request) {

@@ -38,24 +38,12 @@ namespace LOICollection::server::Plugins::WebDetail {
                 return { 404, "not_found", "Listing not found" };
             if (ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::StoreNotFound)
                 || ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::StoreItemNotFound)
-                || ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::StoreReviewNotFound)
-                || ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::WantedNotFound)
-                || ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::AuctionNotFound))
+                || ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::StoreReviewNotFound))
                 return { 404, "not_found", "Market entry not found" };
             if (ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::StoreAlreadyExists))
                 return { 409, "already_exists", "Store already exists" };
             if (ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::StoreCostInsufficient))
                 return { 409, "insufficient_balance", "Insufficient balance" };
-            if (ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::WantedExpired))
-                return { 409, "wanted_expired", "Wanted order has expired" };
-            if (ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::WantedFilled))
-                return { 409, "wanted_filled", "Wanted order is already filled" };
-            if (ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::WantedFrozenFundFailed))
-                return { 409, "wanted_frozen_fund_failed", "Failed to freeze funds" };
-            if (ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::AuctionBidTooLow))
-                return { 409, "bid_too_low", "Bid is too low" };
-            if (ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::AuctionOutbidRefundFailed))
-                return { 500, "internal_error", "Internal error" };
             if (ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::CompensationRequired))
                 return { 500, "internal_error", "Internal error" };
             if (ec == MarketPlugin::makeErrorCode(MarketPluginErrorCode::TaxRateInvalid))
@@ -196,36 +184,5 @@ namespace LOICollection::server::Plugins::WebDetail {
         review->content = rowField(row, "content").c_str();
         review->time = rowLong(row, "time") / 1000000000LL;
         return review;
-    }
-
-    oatpp::Object<WebWantedOrder> wantedDto(const std::string& id, const std::unordered_map<std::string, std::string>& row) {
-        auto order = WebWantedOrder::createShared();
-        order->id = id.c_str();
-        order->buyerUuid = rowField(row, "wanted_uuid").c_str();
-        order->buyerName = rowField(row, "wanted_name").c_str();
-        order->itemName = rowField(row, "item_name").c_str();
-        order->itemType = rowField(row, "item_type").c_str();
-        order->unitPrice = rowLong(row, "unit_price");
-        order->amountTotal = static_cast<int>(rowLong(row, "amount_total"));
-        order->amountFilled = static_cast<int>(rowLong(row, "amount_filled"));
-        order->expireAt = rowLong(row, "expire_at");
-        return order;
-    }
-
-    oatpp::Object<WebAuctionOrder> auctionDto(const std::string& id, const std::unordered_map<std::string, std::string>& row) {
-        auto order = WebAuctionOrder::createShared();
-        order->id = id.c_str();
-        order->sellerUuid = rowField(row, "seller_uuid").c_str();
-        order->sellerName = rowField(row, "seller_name").c_str();
-        order->itemName = rowField(row, "item_name").c_str();
-        order->itemType = rowField(row, "item_type").c_str();
-        order->startPrice = rowLong(row, "start_price");
-        order->currentPrice = rowLong(row, "current_price");
-        order->bidderUuid = rowField(row, "bidder_uuid").c_str();
-        order->bidderName = rowField(row, "bidder_name").c_str();
-        order->bidCount = static_cast<int>(rowLong(row, "bid_count"));
-        order->endAt = rowLong(row, "end_at");
-        order->settled = rowField(row, "settled") == "1" || rowField(row, "settled") == "true";
-        return order;
     }
 }

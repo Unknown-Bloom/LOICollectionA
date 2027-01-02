@@ -59,6 +59,16 @@ TEST_F(I18nUtilsTest, LoadLocalesFromDirectory) {
     EXPECT_FALSE(this->i18n->has("fr-FR"));
 }
 
+TEST_F(I18nUtilsTest, SnapshotReturnsTableCopy) {
+    auto snapshot = this->i18n->snapshot("zh-CN");
+    EXPECT_EQ(snapshot.at("greeting"), "你好");
+    EXPECT_EQ(snapshot.size(), 2u);
+    EXPECT_FALSE(snapshot.contains("missing"));
+    EXPECT_TRUE(this->i18n->snapshot("fr-FR").empty());
+    snapshot["greeting"] = "changed";
+    EXPECT_EQ(this->i18n->get("zh-CN", "greeting"), "你好");
+}
+
 TEST_F(I18nUtilsTest, GetTranslationExistingKey) {
     EXPECT_EQ(this->tr("zh-CN", "greeting"), "你好");
     EXPECT_EQ(this->tr("en-US", "greeting"), "Hello");

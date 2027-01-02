@@ -118,8 +118,7 @@ namespace LOICollection::server::Plugins {
             return ll::Unexpected(tx.error());
 
         auto& batch = tx.value();
-        auto written = batch.set(delivery.id, PlayerDeliveryCol::id, delivery.id)
-            .and_then([&batch, &delivery]() -> ll::Expected<void> { return batch.set(delivery.id, PlayerDeliveryCol::uuid, delivery.uuid); })
+        auto written = batch.set(delivery.id, PlayerDeliveryCol::uuid, delivery.uuid)
             .and_then([&batch, &delivery]() -> ll::Expected<void> { return batch.set(delivery.id, PlayerDeliveryCol::name, delivery.name); })
             .and_then([&batch, &delivery]() -> ll::Expected<void> { return batch.set(delivery.id, PlayerDeliveryCol::type, delivery.type); })
             .and_then([&batch, &delivery]() -> ll::Expected<void> { return batch.set(delivery.id, PlayerDeliveryCol::data, delivery.data); })
