@@ -267,6 +267,29 @@ namespace Config {
         } DatabaseInfo;
     };
 
+    struct C_Web {
+        bool ModuleEnabled = false;
+        std::string ListenAddress = "127.0.0.1";
+        int ListenPort = 8130;
+        int ProcessorThreads = 2;
+        int IoThreads = 2;
+        int MaxConnections = 64;
+        int DispatchTimeoutMs = 3000;
+        int BindCodeTtlSeconds = 300;
+        int BindCodeMaxAttempts = 5;
+        int SessionTtlHours = 72;
+        int MaxSessionsPerPlayer = 3;
+        bool CookieSecure = true;
+        std::string PublicUrl;
+        std::vector<std::string> TrustedProxies{};
+        bool AllowTransfer = true;
+        bool AllowMarket = true;
+        bool AllowChat = true;
+        bool AllowBank = true;
+        int ChatMaxLength = 256;
+        int ChatHistorySize = 200;
+    };
+
     struct C_ServerPlugins {
         C_Blacklist Blacklist;
 
@@ -288,6 +311,8 @@ namespace Config {
         C_Market Market;
         C_BehaviorEvent BehaviorEvent;
         C_Statistics Statistics;
+
+        C_Web Web;
     };
 
     struct C_BasicHook {

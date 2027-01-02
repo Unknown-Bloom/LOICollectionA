@@ -685,5 +685,8 @@
     "statistics.gui.title": "§e§lLOICollection -> §bPlayer Statistics§r",
     "statistics.gui.label": "§aLeaderboard",
     "statistics.gui.specific.label": "§aCurrently viewing §r{0} §aleaderboard §b(showing top §r{1} §bplayers)",
-    "statistics.gui.specific.line": "{0}. {1} -> {2}"
+    "statistics.gui.specific.line": "{0}. {1} -> {2}",
+    "commands.web.description": "§e§lLOICollection -> §bWeb Console",
+    "commands.web.bind.code": "§aBind code: §e{0}§a, valid for §e{1} §aseconds, do not share it",
+    "commands.web.bind.failed": "§cFailed to create bind code, please try again"
 }

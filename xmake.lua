@@ -58,6 +58,8 @@ add_requires(
 
 if not is_server then
     add_requires("imgui v1.92.9+b", {configs = {shared = false, win32 = true, dx11 = true}})
+else
+    add_requires("oatpp 1.3.0", "oatpp-websocket 1.3.0")
 end
 
 set_toolchains("clang-cl")
@@ -175,6 +177,8 @@ target("LOICollectionA")
         add_packages("imgui")
 
         add_syslinks("windowsapp", "user32", "d3d11", "d3d12", "dxgi", "ole32")
+    else
+        add_packages("oatpp", "oatpp-websocket")
     end
 
     set_exceptions("none")

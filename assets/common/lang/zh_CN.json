@@ -685,5 +685,8 @@
     "statistics.gui.title": "§e§lLOICollection -> §b玩家数据统计§r",
     "statistics.gui.label": "§a统计排行榜如下",
     "statistics.gui.specific.label": "§a目前正在查看 §r{0} §a排行榜 §b(只显示前 §r{1} §b名玩家)",
-    "statistics.gui.specific.line": "{0}. {1} -> {2}"
+    "statistics.gui.specific.line": "{0}. {1} -> {2}",
+    "commands.web.description": "§e§lLOICollection -> §b网页控制台",
+    "commands.web.bind.code": "§a绑定码: §e{0}§a，有效期 §e{1} §a秒，请勿分享给他人",
+    "commands.web.bind.failed": "§c生成绑定码失败，请稍后重试"
 }

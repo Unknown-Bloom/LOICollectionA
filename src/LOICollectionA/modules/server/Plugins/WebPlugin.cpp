@@ -1,0 +1,357 @@
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include <fmt/core.h>
+
+#include <ll/api/Expected.h>
+#include <ll/api/io/Logger.h>
+#include <ll/api/io/LoggerRegistry.h>
+#include <ll/api/service/Bedrock.h>
+#include <ll/api/thread/ServerThreadExecutor.h>
+#include <ll/api/command/Command.h>
+#include <ll/api/command/CommandHandle.h>
+#include <ll/api/command/CommandRegistrar.h>
+#include <ll/api/event/EventBus.h>
+#include <ll/api/event/ListenerBase.h>
+#include <ll/api/event/player/PlayerJoinEvent.h>
+#include <ll/api/event/player/PlayerDisconnectEvent.h>
+
+#include <mc/world/level/Level.h>
+#include <mc/world/actor/player/Player.h>
+
+#include <mc/server/commands/CommandOrigin.h>
+#include <mc/server/commands/CommandOutput.h>
+#include <mc/server/commands/CommandPermissionLevel.h>
+
+#include "LOICollectionA/LOICollectionA.h"
+#include "LOICollectionA/ConfigPlugin.h"
+
+#include "LOICollectionA/base/ServiceProvider.h"
+#include "LOICollectionA/base/Wrapper.h"
+
+#include "LOICollectionA/coro/TimerManager.h"
+
+#include "LOICollectionA/utils/I18nUtils.h"
+#include "LOICollectionA/utils/core/SystemUtils.h"
+
+#include "LOICollectionA/data/sqlite/block/BlockRepository.h"
+
+#include "LOICollectionA/include/server/Plugins/WebPlugin.h"
+#include "LOICollectionA/include/server/Plugins/wallet/WalletPlugin.h"
+#include "LOICollectionA/include/server/Plugins/market/MarketPlugin.h"
+
+#include "LOICollectionA/modules/server/Plugins/web/WebAuth.h"
+#include "LOICollectionA/modules/server/Plugins/web/WebDispatch.h"
+#include "LOICollectionA/modules/server/Plugins/web/WebHub.h"
+#include "LOICollectionA/modules/server/Plugins/web/WebServer.h"
+#include "LOICollectionA/modules/server/Plugins/web/WebStore.h"
+
+using I18nUtilsTools::tr;
+
+namespace LOICollection::server::Plugins {
+    struct WebPlugin::Impl {
+        std::shared_ptr<TimerManager> mTimerManager;
+
+        std::atomic<bool> mRegistered{ false };
+        std::atomic<bool> mLoaded{ false };
+
+        Config::C_Web options;
+
+        std::shared_ptr<BlockRepository> db;
+        std::shared_ptr<ll::io::Logger> logger;
+
+        std::unique_ptr<WebStore> mStore;
+        std::unique_ptr<WebAuth> mAuth;
+        std::shared_ptr<WebHub> mHub;
+        std::unique_ptr<WebDispatch> mDispatch;
+        std::unique_ptr<WebRateLimiter> mLimiter;
+        std::unique_ptr<WebServer> mServer;
+
+        ll::event::ListenerPtr PlayerJoinEventListener;
+        ll::event::ListenerPtr PlayerDisconnectEventListener;
+
+        mutable std::shared_mutex mSnapshotMutex;
+        std::vector<std::string> mOnlineNames;
+        std::unordered_set<std::string> mOnlineUuids;
+        std::vector<std::pair<std::string, long long>> mWealthRanking;
+        std::vector<WebStoreSnapshot> mStoreRanking;
+
+        Impl() : mTimerManager(std::make_shared<TimerManager>(ll::thread::ServerThreadExecutor::getDefault())) {}
+    };
+
+    WebPlugin::WebPlugin() : mImpl(std::make_unique<Impl>()) {}
+
+    WebPlugin::~WebPlugin() = default;
+
+    std::shared_ptr<WebPlugin> WebPlugin::getShared() {
+        static auto instance = std::shared_ptr<WebPlugin>(new WebPlugin());
+        return instance;
+    }
+
+    std::error_code WebPlugin::makeErrorCode(WebPluginErrorCode e) {
+        static WebPluginErrorCategory cat;
+        return std::error_code{ static_cast<int>(e), cat };
+    }
+
+    std::shared_ptr<ll::io::Logger> WebPlugin::getLogger() {
+        return this->mImpl->logger;
+    }
+
+    const Config::C_Web& WebPlugin::getOptions() const {
+        return this->mImpl->options;
+    }
+
+    bool WebPlugin::isValid() {
+        return this->mImpl->mLoaded.load(std::memory_order_acquire)
+            && this->mImpl->mServer
+            && this->mImpl->mServer->isRunning();
+    }
+
+    bool WebPlugin::isPlayerOnline(const std::string& uuid) const {
+        std::shared_lock lock(this->mImpl->mSnapshotMutex);
+        return this->mImpl->mOnlineUuids.contains(uuid);
+    }
+
+    int WebPlugin::getOnlineCount() const {
+        std::shared_lock lock(this->mImpl->mSnapshotMutex);
+        return static_cast<int>(this->mImpl->mOnlineNames.size());
+    }
+
+    std::vector<std::string> WebPlugin::getOnlineNames() const {
+        std::shared_lock lock(this->mImpl->mSnapshotMutex);
+        return this->mImpl->mOnlineNames;
+    }
+
+    std::vector<std::pair<std::string, long long>> WebPlugin::getWealthRankingSnapshot() const {
+        std::shared_lock lock(this->mImpl->mSnapshotMutex);
+        return this->mImpl->mWealthRanking;
+    }
+
+    std::vector<WebStoreSnapshot> WebPlugin::getStoreRankingSnapshot() const {
+        std::shared_lock lock(this->mImpl->mSnapshotMutex);
+        return this->mImpl->mStoreRanking;
+    }
+
+    void WebPlugin::refreshSnapshots() {
+        if (!this->mImpl->mLoaded.load(std::memory_order_acquire))
+            return;
+
+        std::vector<std::string> names;
+        std::unordered_set<std::string> uuids;
+
+        if (auto level = ll::service::getLevel()) {
+            level->forEachPlayer([&names, &uuids](Player& player) -> bool {
+                if (player.isSimulatedPlayer())
+                    return true;
+                names.push_back(player.getRealName());
+                uuids.insert(player.getUuid().asString());
+                return true;
+            });
+        }
+
+        std::vector<std::pair<std::string, long long>> wealth;
+        if (auto wallet = WalletPlugin::getShared(); wallet->isValid()) {
+            if (auto ranking = wallet->getWealthRanking(50); ranking.has_value())
+                wealth = std::move(ranking.value());
+        }
+
+        std::vector<WebStoreSnapshot> stores;
+        if (auto market = MarketPlugin::getShared(); market->isValid() && this->mImpl->options.AllowMarket) {
+            if (auto ranking = market->getStoreRanking(); ranking.has_value()) {
+                int count = 0;
+                for (const auto& id : ranking.value()) {
+                    if (count >= 20)
+                        break;
+
+                    auto row = market->getStore(id);
+                    if (!row.has_value() || row.value().empty())
+                        continue;
+
+                    const auto& fields = row.value();
+                    WebStoreSnapshot snapshot;
+                    snapshot.id = id;
+                    snapshot.name = fields.contains("name") ? fields.at("name") : "";
+                    snapshot.icon = fields.contains("icon") ? fields.at("icon") : "";
+                    snapshot.owner = fields.contains("owner_name") ? fields.at("owner_name") : "";
+                    snapshot.introduce = fields.contains("introduce") ? fields.at("introduce") : "";
+                    stores.push_back(std::move(snapshot));
+                    ++count;
+                }
+            }
+        }
+
+        std::unique_lock lock(this->mImpl->mSnapshotMutex);
+        this->mImpl->mOnlineNames = std::move(names);
+        this->mImpl->mOnlineUuids = std::move(uuids);
+        this->mImpl->mWealthRanking = std::move(wealth);
+        this->mImpl->mStoreRanking = std::move(stores);
+    }
+
+    void WebPlugin::registeryCommand() {
+        ll::command::CommandHandle& command = ll::command::CommandRegistrar::getInstance(false)
+            .getOrCreateCommand("web", tr({}, "commands.web.description"), CommandPermissionLevel::Any, CommandFlagValue::NotCheat | CommandFlagValue::Async);
+        command.overload().text("bind").execute([this](CommandOrigin const& origin, CommandOutput& output) -> void {
+            Actor* entity = origin.getEntity();
+            if (entity == nullptr || !entity->isType(ActorType::Player))
+                return output.error(tr(origin.getLocaleCode(), "commands.generic.target"));
+            Player& player = *static_cast<Player*>(entity);
+
+            std::string uuid = player.getUuid().asString();
+            std::string name = player.getRealName();
+            std::string code = WebAuth::generateBindCode();
+            long long now = SystemUtils::getEpochSeconds();
+            long long ttl = std::max(1, this->mImpl->options.BindCodeTtlSeconds);
+
+            this->mImpl->mStore->createBindCode(WebAuth::hashSecret(code), uuid, name, now + ttl, now)
+                .transform([&origin, &output, code, ttl]() -> void {
+                    output.success(fmt::runtime(tr(origin.getLocaleCode(), "commands.web.bind.code")), code, ttl);
+                })
+                .or_else([this, &origin, &output](ll::Error e) -> ll::Expected<void> {
+                    if (this->mImpl->logger)
+                        e.log(*this->mImpl->logger);
+                    output.error(tr(origin.getLocaleCode(), "commands.web.bind.failed"));
+                    return {};
+                });
+        });
+    }
+
+    void WebPlugin::listenEvent() {
+        ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
+        this->mImpl->PlayerJoinEventListener = eventBus.emplaceListener<ll::event::PlayerJoinEvent>([this](ll::event::PlayerJoinEvent& event) mutable -> void {
+            if (event.self().isSimulatedPlayer())
+                return;
+            this->refreshSnapshots();
+        });
+        this->mImpl->PlayerDisconnectEventListener = eventBus.emplaceListener<ll::event::PlayerDisconnectEvent>([this](ll::event::PlayerDisconnectEvent& event) mutable -> void {
+            if (event.self().isSimulatedPlayer())
+                return;
+            this->refreshSnapshots();
+        });
+    }
+
+    void WebPlugin::unlistenEvent() {
+        ll::event::EventBus& eventBus = ll::event::EventBus::getInstance();
+        if (this->mImpl->PlayerJoinEventListener)
+            eventBus.removeListener(this->mImpl->PlayerJoinEventListener);
+        if (this->mImpl->PlayerDisconnectEventListener)
+            eventBus.removeListener(this->mImpl->PlayerDisconnectEventListener);
+        this->mImpl->PlayerJoinEventListener = nullptr;
+        this->mImpl->PlayerDisconnectEventListener = nullptr;
+    }
+
+    std::string WebPlugin::getName() {
+        return "WebPlugin";
+    }
+
+    modules::ModulePriority WebPlugin::getPriority() {
+        return modules::ModulePriority::Low;
+    }
+
+    ll::Expected<bool> WebPlugin::load() {
+        if (!ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get().ServerConfig.Plugins.Web.ModuleEnabled)
+            return false;
+
+        auto dataPath = std::filesystem::path(ServiceProvider::getInstance().getService<std::string>("DataPath")->data());
+
+        auto localDb = BlockRepository::open((dataPath / "web.db").string(), 4);
+        if (!localDb)
+            return ll::makeStringError(localDb.error().message());
+        this->mImpl->db = std::move(localDb.value());
+        this->mImpl->logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
+        this->mImpl->options = ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get().ServerConfig.Plugins.Web;
+
+        this->mImpl->mStore = std::make_unique<WebStore>(this->mImpl->db, this->mImpl->logger);
+        this->mImpl->mAuth = std::make_unique<WebAuth>(this->mImpl->mStore.get(), this->mImpl->options, this->mImpl->logger);
+        this->mImpl->mHub = std::make_shared<WebHub>(static_cast<std::size_t>(std::max(1, this->mImpl->options.ChatHistorySize)));
+        this->mImpl->mDispatch = std::make_unique<WebDispatch>(this->mImpl->options.DispatchTimeoutMs);
+        this->mImpl->mLimiter = std::make_unique<WebRateLimiter>(1024);
+        this->mImpl->mLoaded.store(true, std::memory_order_release);
+
+        return true;
+    }
+
+    ll::Expected<bool> WebPlugin::registry() {
+        if (!this->mImpl->options.ModuleEnabled)
+            return false;
+
+        auto created = this->mImpl->mStore->createTables();
+        if (!created.has_value())
+            return ll::Unexpected(created.error());
+
+        auto config = ServiceProvider::getInstance().getService<ReadOnlyWrapper<Config::C_Config>>("Config")->get();
+
+        WebRuntime runtime;
+        runtime.store = this->mImpl->mStore.get();
+        runtime.auth = this->mImpl->mAuth.get();
+        runtime.hub = this->mImpl->mHub.get();
+        runtime.dispatch = this->mImpl->mDispatch.get();
+        runtime.limiter = this->mImpl->mLimiter.get();
+        runtime.plugin = this;
+        runtime.config = config;
+        runtime.webRoot = std::filesystem::path(LOICollection::A::getInstance().getSelf().getModDir()) / "web";
+
+        this->mImpl->mServer = std::make_unique<WebServer>(std::move(runtime));
+        if (!this->mImpl->mServer->start())
+            return ll::makeStringError("failed to start web server");
+
+        this->registeryCommand();
+        this->listenEvent();
+        this->refreshSnapshots();
+
+        this->mImpl->mTimerManager->loopSchedule("web_snapshot_refresh", std::chrono::seconds(2), [this]() -> void {
+            this->refreshSnapshots();
+        });
+
+        this->mImpl->mRegistered.store(true, std::memory_order_release);
+        return true;
+    }
+
+    ll::Expected<bool> WebPlugin::unregistry() {
+        if (!this->mImpl->options.ModuleEnabled)
+            return false;
+
+        this->unlistenEvent();
+        this->mImpl->mTimerManager->cancelAndWaitAll();
+        if (this->mImpl->mServer)
+            this->mImpl->mServer->stop();
+
+        this->mImpl->mRegistered.store(false, std::memory_order_release);
+        return true;
+    }
+
+    ll::Expected<bool> WebPlugin::unload() {
+        if (!this->mImpl->options.ModuleEnabled)
+            return false;
+
+        if (this->mImpl->mRegistered.load(std::memory_order_acquire))
+            this->unlistenEvent();
+
+        this->mImpl->mTimerManager->cancelAndWaitAll();
+        if (this->mImpl->mServer) {
+            this->mImpl->mServer->stop();
+            this->mImpl->mServer.reset();
+        }
+
+        this->mImpl->mRegistered.store(false, std::memory_order_release);
+        this->mImpl->mLoaded.store(false, std::memory_order_release);
+
+        this->mImpl->mDispatch.reset();
+        this->mImpl->mHub.reset();
+        this->mImpl->mAuth.reset();
+        this->mImpl->mStore.reset();
+        this->mImpl->db.reset();
+        this->mImpl->logger.reset();
+        this->mImpl->options = {};
+
+        return true;
+    }
+}
