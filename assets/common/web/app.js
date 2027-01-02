@@ -1,2 +1,1069 @@
-const app = document.getElementById('app');
-if (app) app.textContent = 'LOICollection Web Console';
+(() => {
+'use strict';
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const icon = (name, cls = '') => `<svg class="ico ${cls}"><use href="#i-${name}"/></svg>`;
+const glyph = (name) => `<svg class="ico"><use href="#g-${name}"/></svg>`;
+const state = {
+lang: 'zh_CN',
+dict: {},
+session: null,
+page: 'overview',
+online: 0,
+onlineNames: [],
+overview: null,
+ledger: [],
+ledgerCursor: '',
+ledgerHasMore: false,
+ledgerFilter: 'all',
+marketTab: 'items',
+marketItems: [],
+marketCursor: '',
+marketHasMore: false,
+marketQuery: '',
+marketSort: 'new',
+marketStores: [],
+chat: [],
+chatBefore: '',
+chatHasMore: false,
+wealthRanking: [],
+storeRanking: [],
+ws: null,
+wsPing: null,
+wsRetry: 0,
+wsClosedByUser: false,
+};
+const locale = () => (state.lang === 'zh_CN' ? 'zh-CN' : 'en-US');
+const t = (key, ...args) => {
+let text = state.dict[key] ?? key;
+args.forEach((value, index) => { text = text.replaceAll(`{${index}}`, String(value)); });
+return text;
+};
+const errorText = (err) => {
+const code = err && err.code ? err.code : 'unknown';
+const key = `error.${code}`;
+if (state.dict[key]) return state.dict[key];
+return (err && err.message) || t('error.unknown');
+};
+const money = (value) => new Intl.NumberFormat(locale(), { maximumFractionDigits: 2 }).format(Number(value || 0));
+const timeShort = (ms) => new Intl.DateTimeFormat(locale(), { hour: '2-digit', minute: '2-digit' }).format(new Date(Number(ms || 0)));
+const dateTime = (seconds) => new Intl.DateTimeFormat(locale(), { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(Number(seconds || 0) * 1000));
+const colorClass = (name) => {
+let hash = 0;
+for (const ch of String(name || '?')) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+return `c${hash % 7}`;
+};
+const avatar = (name, size = '') => `<span class="avatar ${size} ${colorClass(name)}">${esc(String(name || '?').slice(0, 1).toUpperCase())}</span>`;
+const idemKey = () => {
+const bytes = new Uint8Array(16);
+crypto.getRandomValues(bytes);
+return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+};
+async function api(path, options = {}) {
+const init = { method: options.method || 'GET', credentials: 'same-origin', headers: { 'X-LOI-Client': 'web' } };
+if (options.headers) Object.assign(init.headers, options.headers);
+if (options.body !== undefined) {
+init.headers['Content-Type'] = 'application/json';
+init.body = JSON.stringify(options.body);
+}
+let response;
+try {
+response = await fetch(path, init);
+} catch (err) {
+throw { code: 'network', status: 0, message: String(err) };
+}
+let payload = null;
+try { payload = await response.json(); } catch (err) { payload = null; }
+if (response.status === 401) {
+if (state.session && !options.noAuthRedirect) expireSession();
+throw { code: 'unauthorized', status: 401 };
+}
+if (!response.ok || !payload || payload.ok === false) {
+const error = payload && payload.error ? payload.error : {};
+throw { code: error.code || 'internal_error', message: error.message || '', status: response.status };
+}
+return payload.data;
+}
+function toast(message, tone = '') {
+const root = $('#toast-root');
+if (!root) return;
+const node = document.createElement('div');
+node.className = `toast ${tone}`.trim();
+const dot = document.createElement('i');
+dot.className = 'dot';
+const text = document.createElement('span');
+text.textContent = message;
+node.appendChild(dot);
+node.appendChild(text);
+root.appendChild(node);
+setTimeout(() => node.remove(), 4200);
+}
+function openModal({ title, desc, confirmText, cancelText, onConfirm }) {
+const root = $('#modal-root');
+root.textContent = '';
+const overlay = document.createElement('div');
+overlay.className = 'overlay';
+const modal = document.createElement('div');
+modal.className = 'modal';
+modal.setAttribute('role', 'dialog');
+modal.setAttribute('aria-modal', 'true');
+const heading = document.createElement('h2');
+heading.className = 'modal-title';
+heading.textContent = title || '';
+modal.appendChild(heading);
+if (desc) {
+const p = document.createElement('p');
+p.className = 'modal-desc';
+p.textContent = desc;
+modal.appendChild(p);
+}
+const actions = document.createElement('div');
+actions.className = 'modal-actions';
+const cancel = document.createElement('button');
+cancel.type = 'button';
+cancel.className = 'btn btn-ghost';
+cancel.textContent = cancelText || t('common.cancel');
+const confirm = document.createElement('button');
+confirm.type = 'button';
+confirm.className = 'btn btn-primary';
+confirm.textContent = confirmText || t('common.confirm');
+actions.appendChild(cancel);
+actions.appendChild(confirm);
+modal.appendChild(actions);
+overlay.appendChild(modal);
+root.appendChild(overlay);
+const close = () => { root.textContent = ''; document.removeEventListener('keydown', onKey); };
+const onKey = (event) => { if (event.key === 'Escape') close(); };
+document.addEventListener('keydown', onKey);
+cancel.addEventListener('click', close);
+confirm.addEventListener('click', () => { close(); if (onConfirm) onConfirm(); });
+overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+confirm.focus();
+}
+function applyStaticI18n() {
+document.documentElement.lang = state.lang === 'zh_CN' ? 'zh-CN' : 'en';
+$$('[data-i18n]').forEach((node) => { node.textContent = t(node.dataset.i18n); });
+const bindTitle = $('#bind-title');
+if (bindTitle) bindTitle.textContent = t('bind.title');
+const bindDesc = $('#bind-desc');
+if (bindDesc) bindDesc.textContent = t('bind.desc');
+const bindSubmit = $('#bind-submit');
+if (bindSubmit) bindSubmit.textContent = t('bind.submit');
+const brandSub = $('#brand-sub');
+if (brandSub) brandSub.textContent = t('brand.sub');
+const quick = $('#quick-transfer-label');
+if (quick) quick.textContent = t('nav.quickTransfer');
+$$('.code-box').forEach((box, index) => box.setAttribute('aria-label', t('bind.codeLabel', index + 1)));
+updateTopbar();
+}
+function updateTopbar() {
+const count = $('#online-count');
+if (count) count.textContent = String(state.online || 0);
+const crumb = $('#crumb');
+if (crumb && state.page) crumb.textContent = t(`nav.${state.page}`);
+if (state.session) {
+const name = state.session.player.name;
+const sideAvatar = $('#side-avatar');
+if (sideAvatar) { sideAvatar.textContent = name.slice(0, 1).toUpperCase(); sideAvatar.className = `avatar ${colorClass(name)}`; }
+const sideName = $('#side-name');
+if (sideName) sideName.textContent = name;
+const sideState = $('#side-state');
+if (sideState) sideState.textContent = t(state.session.online ? 'settings.online' : 'settings.offline');
+const dot = $('#side-dot');
+if (dot) dot.classList.toggle('away', !state.session.online);
+}
+}
+async function loadDict(lang) {
+state.lang = lang;
+try {
+const response = await fetch(`/lang/${lang}.json`, { credentials: 'same-origin' });
+state.dict = await response.json();
+} catch (err) {
+state.dict = {};
+}
+}
+function showBind(errorKey = '') {
+$('#shell').hidden = true;
+$('#bind').hidden = false;
+const error = $('#bind-error');
+if (error) error.textContent = errorKey ? t(errorKey) : '';
+const first = $('.code-box');
+if (first) first.focus();
+}
+function enterApp() {
+$('#bind').hidden = true;
+$('#shell').hidden = false;
+state.page = 'overview';
+applyStaticI18n();
+updateNav();
+connectWs();
+navigate('overview');
+}
+function updateNav() {
+const modules = state.session ? state.session.modules : {};
+const allowed = {
+overview: true,
+wallet: !!modules.wallet,
+market: !!modules.market,
+chat: !!modules.chat,
+ranking: true,
+settings: true,
+};
+$$('#nav .nav-item').forEach((node) => {
+node.hidden = !allowed[node.dataset.page];
+});
+const quick = $('[data-action="quick-transfer"]');
+if (quick) quick.hidden = !modules.transfer;
+}
+function navigate(page) {
+const modules = state.session ? state.session.modules : {};
+const allowed = {
+overview: true,
+wallet: !!modules.wallet,
+market: !!modules.market,
+chat: !!modules.chat,
+ranking: true,
+settings: true,
+};
+if (!allowed[page]) page = 'overview';
+state.page = page;
+$$('#nav .nav-item').forEach((node) => node.classList.toggle('active', node.dataset.page === page));
+if (location.hash !== `#/${page}`) history.replaceState(null, '', `#/${page}`);
+updateTopbar();
+const view = $('#view');
+view.textContent = '';
+view.innerHTML = `<div class="empty">${esc(t('common.loading'))}</div>`;
+if (page === 'overview') renderOverview();
+else if (page === 'wallet') renderWallet();
+else if (page === 'market') renderMarket();
+else if (page === 'chat') renderChat();
+else if (page === 'ranking') renderRanking();
+else renderSettings();
+}
+function pageHead(title, sub) {
+return `<div class="page-head"><div><h1 class="page-title">${esc(title)}</h1><p class="page-sub">${esc(sub)}</p></div></div>`;
+}
+function ledgerTitle(entry) {
+if (entry.type === 'transfer') {
+return entry.direction === 'out'
+? t('ledger.transferOut', entry.toName || entry.toUuid)
+: t('ledger.transferIn', entry.fromName || entry.fromUuid);
+}
+if (entry.type === 'bank_deposit') return t('ledger.bankDeposit');
+if (entry.type === 'bank_withdraw') return t('ledger.bankWithdraw');
+if (entry.type === 'bank_interest') return t('ledger.bankInterest');
+if (entry.type && entry.type.startsWith('redenvelope')) return t('ledger.redEnvelope');
+if (entry.type === 'market' || entry.type === 'market_buy' || entry.type === 'market_sell') return t('ledger.market');
+return t('ledger.unknown');
+}
+function ledgerKind(entry) {
+if (entry.type === 'transfer') return 'transfer';
+if (entry.type === 'bank_deposit' || entry.type === 'bank_withdraw') return 'bank';
+if (entry.type === 'bank_interest') return 'interest';
+return 'market';
+}
+function ledgerSigned(entry) {
+const outgoing = entry.direction === 'out';
+if (entry.type === 'transfer') return outgoing ? -(entry.amount + (entry.fee || 0)) : entry.amount;
+if (entry.type === 'bank_deposit' || entry.type === 'bank_withdraw') return outgoing ? -entry.amount : entry.amount;
+if (entry.type === 'bank_interest') return entry.amount - (entry.fee || 0);
+return outgoing ? -entry.amount : entry.amount;
+}
+function ledgerRow(entry, compact = false) {
+const kind = ledgerKind(entry);
+const signed = ledgerSigned(entry);
+const tone = kind === 'transfer' ? (signed >= 0 ? 'in' : 'out') : kind;
+const tint = { in: 'blue', out: 'gray', market: 'amber', interest: 'green', bank: 'cyan' }[tone] || 'gray';
+const iconName = { in: 'in', out: 'out', market: 'bag', interest: 'trend', bank: 'bank' }[tone] || 'clock';
+const meta = [dateTime(entry.time)];
+if (entry.fee > 0) meta.push(t('ledger.fee', money(entry.fee)));
+return `<div class="ledger-row">
+<span class="ticon ${tint}">${icon(iconName)}</span>
+<div class="ledger-main">
+<div class="ledger-title">${esc(ledgerTitle(entry))}</div>
+<div class="ledger-meta">${esc(meta.join(' · '))}</div>
+</div>
+<span class="amount ${signed >= 0 ? 'plus' : 'minus'}">${signed >= 0 ? '+' : '−'}${esc(money(Math.abs(signed)))}</span>
+</div>`;
+}
+function transferForm(prefix) {
+return `<form id="${prefix}-form" class="card-body" novalidate>
+<div class="field">
+<label class="field-label" for="${prefix}-target">${esc(t('overview.target'))}</label>
+<input class="input" id="${prefix}-target" name="target" type="text" maxlength="32" autocomplete="off" spellcheck="false" placeholder="${esc(t('overview.targetPlaceholder'))}">
+</div>
+<div class="field">
+<label class="field-label" for="${prefix}-amount">${esc(t('overview.amount'))}</label>
+<input class="input" id="${prefix}-amount" name="amount" type="text" inputmode="numeric" autocomplete="off" placeholder="${esc(t('overview.amountPlaceholder'))}">
+</div>
+<div class="field">
+<label class="field-label" for="${prefix}-note">${esc(t('wallet.note'))}</label>
+<input class="input" id="${prefix}-note" name="note" type="text" maxlength="64" autocomplete="off" placeholder="${esc(t('wallet.notePlaceholder'))}">
+</div>
+<p class="field-error" id="${prefix}-error" role="alert"></p>
+<button class="btn btn-primary btn-block" type="submit">${esc(t('wallet.submit'))}</button>
+</form>`;
+}
+function wireTransferForm(prefix) {
+const form = $(`#${prefix}-form`);
+if (!form) return;
+form.addEventListener('submit', (event) => {
+event.preventDefault();
+if (!form.dataset.idem) form.dataset.idem = idemKey();
+submitTransfer(prefix, false, form.dataset.idem);
+});
+}
+async function submitTransfer(prefix, confirmed, key) {
+const form = $(`#${prefix}-form`);
+const errEl = $(`#${prefix}-error`);
+if (!form || !errEl) return;
+errEl.textContent = '';
+const target = $(`#${prefix}-target`).value.trim();
+const amount = Number($(`#${prefix}-amount`).value.trim());
+const noteInput = $(`#${prefix}-note`);
+const note = noteInput ? noteInput.value.trim() : '';
+if (!target || !Number.isInteger(amount) || amount < 1 || amount > 999999999) {
+errEl.textContent = t('error.invalid_argument');
+delete form.dataset.idem;
+return;
+}
+const threshold = Number(state.session.config.transferConfirmThreshold || 0);
+if (!confirmed && threshold > 0 && amount > threshold) {
+openModal({
+title: t('wallet.confirmTitle'),
+desc: t('wallet.confirmDesc', target),
+confirmText: t('wallet.confirmOk'),
+onConfirm: () => submitTransfer(prefix, true, key),
+});
+return;
+}
+try {
+await api('/api/wallet/transfer', {
+method: 'POST',
+headers: { 'Idempotency-Key': key },
+body: { target, amount, note, confirmed: !!confirmed },
+});
+delete form.dataset.idem;
+form.reset();
+toast(t('wallet.success'), 'ok');
+if (state.page === 'overview') renderOverview();
+else if (state.page === 'wallet') renderWallet();
+} catch (err) {
+if (err.code === 'confirm_required') {
+openModal({
+title: t('wallet.confirmTitle'),
+desc: t('wallet.confirmDesc', target),
+confirmText: t('wallet.confirmOk'),
+onConfirm: () => submitTransfer(prefix, true, key),
+});
+return;
+}
+if (err.code !== 'idempotency_conflict' && err.code !== 'request_timeout') delete form.dataset.idem;
+errEl.textContent = errorText(err);
+}
+}
+async function renderOverview() {
+const view = $('#view');
+try {
+const data = await api('/api/overview');
+state.overview = data;
+state.online = data.online || 0;
+updateTopbar();
+const recent = (data.recentLedger || []).length
+? data.recentLedger.map((entry) => ledgerRow(entry, true)).join('')
+: `<div class="empty">${esc(t('overview.noRecent'))}</div>`;
+const quick = state.session.modules.transfer ? `<section class="card">
+<div class="card-head"><div><div class="card-title">${esc(t('overview.quick'))}</div><div class="card-sub">${esc(t('overview.quickDesc'))}</div></div></div>
+${transferForm('ov')}
+</section>` : '';
+view.innerHTML = `${pageHead(t('overview.title'), t('overview.sub'))}
+<section class="stat-grid">
+<article class="card stat">
+<div class="stat-label">${icon('wallet')}${esc(t('overview.balance'))}</div>
+<div class="stat-value"><span class="cur">¥</span>${esc(money(data.balance))}</div>
+<div class="stat-foot">${esc(t('overview.totalPlayers'))}: ${esc(data.online)}</div>
+</article>
+<article class="card stat">
+<div class="stat-label">${icon('bank')}${esc(t('overview.bank'))}</div>
+<div class="stat-value"><span class="cur">¥</span>${esc(money(data.bank ? data.bank.principal + data.bank.interest : 0))}</div>
+<div class="stat-foot">${esc(t('overview.principal', money(data.bank ? data.bank.principal : 0)))} · ${esc(t('overview.interest', money(data.bank ? data.bank.interest : 0)))}</div>
+</article>
+<article class="card stat">
+<div class="stat-label">${icon('rank')}${esc(t('overview.rank'))}</div>
+<div class="stat-value">#${esc(data.rank > 0 ? data.rank : '-')}<span class="unit">/ ${esc(data.rankTotal || 0)}</span></div>
+<div class="stat-foot">${esc(t('overview.rankOf', data.rank > 0 ? data.rank : '-', data.rankTotal || 0))}</div>
+</article>
+</section>
+<div class="two-col">
+<section class="card">
+<div class="card-head"><div><div class="card-title">${esc(t('overview.recent'))}</div></div><a class="card-link" href="#/wallet">${esc(t('nav.wallet'))}</a></div>
+<div class="ledger">${recent}</div>
+</section>
+${quick}
+</div>`;
+wireTransferForm('ov');
+} catch (err) {
+view.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
+}
+}
+function filteredLedger() {
+if (state.ledgerFilter === 'all') return state.ledger;
+return state.ledger.filter((entry) => ledgerKind(entry) === state.ledgerFilter);
+}
+function renderWallet() {
+const view = $('#view');
+const bank = state.session.modules.bank ? `<section class="card">
+<div class="card-head"><div><div class="card-title">${esc(t('wallet.bank'))}</div><div class="card-sub">${esc(t('wallet.bankDesc'))}</div></div></div>
+<div class="card-body">
+<div class="kv-list">
+<div class="kv"><span>${esc(t('wallet.principal'))}</span><b class="mono">${esc(money(state.overview && state.overview.bank ? state.overview.bank.principal : 0))}</b></div>
+<div class="kv"><span>${esc(t('wallet.interest'))}</span><b class="mono">${esc(money(state.overview && state.overview.bank ? state.overview.bank.interest : 0))}</b></div>
+</div>
+<div class="field">
+<label class="field-label" for="bank-amount">${esc(t('wallet.deposit'))}</label>
+<input class="input" id="bank-amount" type="text" inputmode="numeric" placeholder="${esc(t('wallet.depositPlaceholder'))}">
+</div>
+<p class="field-error" id="bank-error" role="alert"></p>
+<div class="actions">
+<button class="btn btn-primary" type="button" id="bank-deposit">${esc(t('wallet.deposit'))}</button>
+<button class="btn btn-ghost" type="button" id="bank-withdraw">${esc(t('wallet.withdraw'))}</button>
+</div>
+</div>
+</section>` : '';
+const transfer = state.session.modules.transfer ? `<section class="card">
+<div class="card-head"><div><div class="card-title">${esc(t('wallet.transfer'))}</div><div class="card-sub">${esc(t('wallet.transferDesc'))}</div></div></div>
+${transferForm('wl')}
+<div class="card-body"><div class="hint">${esc(t('wallet.feeHint', state.session.config.exchangeRate, state.session.config.transferConfirmThreshold))}</div></div>
+</section>` : '';
+const filters = ['all', 'transfer', 'market', 'bank', 'interest'].map((key) =>
+`<button type="button" data-filter="${key}" class="${state.ledgerFilter === key ? 'active' : ''}">${esc(t(`wallet.filter.${key}`))}</button>`).join('');
+view.innerHTML = `${pageHead(t('wallet.title'), t('wallet.sub'))}
+<div class="two-col">
+<section class="card">
+<div class="card-head"><div><div class="card-title">${esc(t('wallet.history'))}</div></div><div class="seg" id="ledger-filter">${filters}</div></div>
+<div class="ledger" id="ledger-list"></div>
+<div class="card-body" id="ledger-more"></div>
+</section>
+<div class="stack">${transfer}${bank}</div>
+</div>`;
+wireTransferForm('wl');
+renderLedgerList();
+$$('#ledger-filter button').forEach((btn) => btn.addEventListener('click', () => {
+state.ledgerFilter = btn.dataset.filter;
+$$('#ledger-filter button').forEach((node) => node.classList.toggle('active', node === btn));
+renderLedgerList();
+}));
+const deposit = $('#bank-deposit');
+const withdraw = $('#bank-withdraw');
+if (deposit) deposit.addEventListener('click', () => bankAction('deposit'));
+if (withdraw) withdraw.addEventListener('click', () => bankAction('withdraw'));
+loadLedger(true);
+}
+function renderLedgerList() {
+const list = $('#ledger-list');
+const more = $('#ledger-more');
+if (!list || !more) return;
+const rows = filteredLedger();
+list.innerHTML = rows.length ? rows.map((entry) => ledgerRow(entry)).join('') : `<div class="empty">${esc(t('wallet.empty'))}</div>`;
+more.innerHTML = state.ledgerHasMore && state.ledgerFilter === 'all'
+? `<button class="btn btn-ghost btn-sm" type="button" id="ledger-load-more">${esc(t('wallet.loadMore'))}</button>` : '';
+const button = $('#ledger-load-more');
+if (button) button.addEventListener('click', () => loadLedger(false));
+}
+async function loadLedger(reset) {
+try {
+const query = new URLSearchParams({ limit: '20' });
+if (!reset && state.ledgerCursor) query.set('before', state.ledgerCursor);
+const data = await api(`/api/wallet/ledger?${query.toString()}`);
+if (reset) state.ledger = [];
+state.ledger.push(...(data.entries || []));
+state.ledgerCursor = data.nextCursor || '';
+state.ledgerHasMore = !!data.hasMore;
+if (state.page === 'wallet') renderLedgerList();
+} catch (err) {
+if (state.page === 'wallet') toast(errorText(err), 'err');
+}
+}
+async function bankAction(action) {
+const errEl = $('#bank-error');
+if (errEl) errEl.textContent = '';
+const body = {};
+if (action === 'deposit') {
+const amount = Number(($('#bank-amount') || {}).value || '');
+if (!Number.isInteger(amount) || amount < 1 || amount > 999999999) {
+if (errEl) errEl.textContent = t('error.invalid_argument');
+return;
+}
+body.amount = amount;
+}
+try {
+await api(`/api/wallet/bank/${action}`, { method: 'POST', body });
+toast(t(action === 'deposit' ? 'wallet.bankSuccess' : 'wallet.withdrawSuccess'), 'ok');
+renderWallet();
+loadOverviewQuietly();
+} catch (err) {
+if (errEl) errEl.textContent = errorText(err);
+}
+}
+async function loadOverviewQuietly() {
+try {
+const data = await api('/api/overview');
+state.overview = data;
+state.online = data.online || 0;
+updateTopbar();
+} catch (err) {
+// ignore
+}
+}
+function glyphFor(name) {
+const text = String(name || '').toLowerCase();
+if (text.includes('苹果') || text.includes('apple')) return 'apple';
+if (text.includes('锭') || text.includes('ingot')) return 'ingot';
+if (text.includes('鞘翅') || text.includes('elytra') || text.includes('wing')) return 'wing';
+if (text.includes('信标') || text.includes('beacon')) return 'beacon';
+if (text.includes('图腾') || text.includes('totem')) return 'totem';
+if (text.includes('书') || text.includes('book')) return 'book';
+if (text.includes('小麦') || text.includes('wheat')) return 'wheat';
+if (text.includes('药水') || text.includes('potion')) return 'potion';
+if (text.includes('绿宝石') || text.includes('emerald')) return 'emerald';
+return 'gem';
+}
+function renderMarket() {
+const view = $('#view');
+const sortOptions = ['new', 'price_asc', 'price_desc', 'name'].map((key) =>
+`<option value="${key}" ${state.marketSort === key ? 'selected' : ''}>${esc(t(`market.sort.${key}`))}</option>`).join('');
+view.innerHTML = `${pageHead(t('market.title'), t('market.sub'))}
+<section class="card">
+<div class="card-head">
+<div class="seg" id="market-tabs">
+<button type="button" data-tab="items" class="${state.marketTab === 'items' ? 'active' : ''}">${esc(t('market.items'))}</button>
+<button type="button" data-tab="stores" class="${state.marketTab === 'stores' ? 'active' : ''}">${esc(t('market.stores'))}</button>
+</div>
+<span class="market-count" id="market-count"></span>
+</div>
+<div class="card-body" id="market-body"></div>
+</section>`;
+$$('#market-tabs button').forEach((btn) => btn.addEventListener('click', () => {
+state.marketTab = btn.dataset.tab;
+$$('#market-tabs button').forEach((node) => node.classList.toggle('active', node === btn));
+renderMarketBody();
+}));
+renderMarketBody();
+if (state.marketTab === 'items') loadMarket(true);
+else loadStores();
+}
+function renderMarketBody() {
+const body = $('#market-body');
+if (!body) return;
+if (state.marketTab === 'items') {
+body.innerHTML = `<div class="market-toolbar">
+<form class="market-search" id="market-search-form">
+<input class="input" id="market-search" type="text" maxlength="64" placeholder="${esc(t('market.searchPlaceholder'))}" value="${esc(state.marketQuery)}">
+</form>
+<div class="select-wrap"><select class="select" id="market-sort">${['new', 'price_asc', 'price_desc', 'name'].map((key) => `<option value="${key}" ${state.marketSort === key ? 'selected' : ''}>${esc(t(`market.sort.${key}`))}</option>`).join('')}</select></div>
+</div>
+<div class="market-grid" id="market-grid"></div>
+<div id="market-more" class="card-body"></div>`;
+const search = $('#market-search-form');
+search.addEventListener('submit', (event) => { event.preventDefault(); state.marketQuery = $('#market-search').value.trim(); loadMarket(true); });
+$('#market-sort').addEventListener('change', (event) => { state.marketSort = event.target.value; loadMarket(true); });
+renderMarketItems();
+} else {
+body.innerHTML = `<div class="store-list" id="store-list"></div>`;
+renderStores();
+}
+}
+function renderMarketItems() {
+const grid = $('#market-grid');
+const more = $('#market-more');
+if (!grid || !more) return;
+const count = $('#market-count');
+if (count) count.textContent = String(state.marketItems.length);
+if (!state.marketItems.length) {
+grid.innerHTML = `<div class="empty">${esc(t('market.empty'))}</div>`;
+} else {
+grid.innerHTML = state.marketItems.map((item) => `<article class="item-card">
+<div class="item-top">
+<div class="item-tile">${glyph(glyphFor(item.name))}</div>
+<div class="item-info">
+<div class="item-name">${esc(item.name)}</div>
+<div class="item-by">${esc(t('market.seller', item.seller))}</div>
+</div>
+</div>
+<div class="item-foot">
+<div><div class="price">${esc(money(item.price))}</div><div class="price-sub">${esc(t('market.unitPrice', money(item.unitPrice)))} · ${esc(t('market.quantity', item.quantity))}</div></div>
+<button class="btn btn-ghost btn-sm" type="button" data-action="buy" data-id="${esc(item.id)}" data-name="${esc(item.name)}" data-qty="${esc(item.quantity)}" data-price="${esc(item.price)}">${esc(t('market.buy'))}</button>
+</div>
+</article>`).join('');
+}
+more.innerHTML = state.marketHasMore ? `<button class="btn btn-ghost btn-sm" type="button" id="market-load-more">${esc(t('market.loadMore'))}</button>` : '';
+const button = $('#market-load-more');
+if (button) button.addEventListener('click', () => loadMarket(false));
+$$('[data-action="buy"]', grid).forEach((btn) => btn.addEventListener('click', () => {
+const item = { id: btn.dataset.id, name: btn.dataset.name, quantity: Number(btn.dataset.qty), price: Number(btn.dataset.price) };
+openModal({
+title: t('market.buyTitle'),
+desc: t('market.buyDesc', item.name, item.quantity, money(item.price)),
+confirmText: t('market.buyOk'),
+onConfirm: () => buyListing(item),
+});
+}));
+}
+async function loadMarket(reset) {
+try {
+const query = new URLSearchParams({ limit: '20', sort: state.marketSort });
+if (state.marketQuery) query.set('q', state.marketQuery);
+if (!reset && state.marketCursor) query.set('before', state.marketCursor);
+const data = await api(`/api/market/items?${query.toString()}`);
+if (reset) state.marketItems = [];
+state.marketItems.push(...(data.items || []));
+state.marketCursor = data.nextCursor || '';
+state.marketHasMore = !!data.hasMore;
+if (state.page === 'market' && state.marketTab === 'items') renderMarketItems();
+} catch (err) {
+if (state.page === 'market') toast(errorText(err), 'err');
+}
+}
+async function buyListing(item) {
+try {
+await api(`/api/market/items/${encodeURIComponent(item.id)}/buy`, {
+method: 'POST',
+headers: { 'Idempotency-Key': idemKey() },
+body: {},
+});
+toast(t('market.buySuccess'), 'ok');
+loadMarket(true);
+loadOverviewQuietly();
+} catch (err) {
+toast(errorText(err), 'err');
+}
+}
+async function loadStores() {
+try {
+const data = await api('/api/market/stores');
+state.marketStores = data.stores || [];
+if (state.page === 'market' && state.marketTab === 'stores') renderStores();
+} catch (err) {
+if (state.page === 'market') toast(errorText(err), 'err');
+}
+}
+function renderStores() {
+const list = $('#store-list');
+if (!list) return;
+const count = $('#market-count');
+if (count) count.textContent = String(state.marketStores.length);
+list.innerHTML = state.marketStores.length ? state.marketStores.map((store) => `<div class="store-card">
+<div class="item-tile">${icon('bag')}</div>
+<div class="store-main">
+<div class="store-name">${esc(store.name)}</div>
+<div class="store-desc">${esc(store.introduce)}</div>
+</div>
+<div class="store-stats"><span class="store-stat">${esc(t('market.owner', store.owner))}</span></div>
+</div>`).join('') : `<div class="empty">${esc(t('market.noStores'))}</div>`;
+}
+function renderChat() {
+const view = $('#view');
+const canSend = !!(state.session.modules.chat);
+const maxLength = Number(state.session.config.chatMaxLength || 256);
+view.innerHTML = `${pageHead(t('chat.title'), t('chat.sub'))}
+<section class="card chat-card">
+<div class="chat-main">
+<div class="chat-head"><div class="chat-title">${esc(t('chat.title'))}</div><span class="chat-head-note" id="chat-hint">${esc(t('chat.hint'))}</span></div>
+<div class="chat-stream" id="chat-stream"></div>
+${canSend ? `<form class="chat-composer" id="chat-form">
+<div class="composer-box">
+<textarea id="chat-input" rows="1" maxlength="${esc(maxLength)}" placeholder="${esc(t('chat.placeholder'))}" aria-label="${esc(t('chat.placeholder'))}"></textarea>
+<div class="composer-bar">
+<span class="composer-hint">${esc(t('chat.hint'))}</span>
+<div class="composer-right">
+<span class="composer-count" id="chat-count">0 / ${esc(maxLength)}</span>
+<button class="send-btn" type="submit" id="chat-send" aria-label="${esc(t('chat.send'))}" disabled>${icon('send')}</button>
+</div>
+</div>
+</div>
+</form>` : `<div class="card-body"><div class="hint">${esc(t('error.module_disabled'))}</div></div>`}
+</div>
+<aside class="chat-side">
+<div class="side-title">${esc(t('chat.online'))} <span id="chat-online-count">${esc(state.online)}</span></div>
+<div class="online-list" id="chat-online"></div>
+</aside>
+</section>`;
+renderChatStream();
+renderChatOnline();
+const form = $('#chat-form');
+const input = $('#chat-input');
+if (form && input) {
+const count = $('#chat-count');
+const button = $('#chat-send');
+const update = () => {
+const length = Array.from(input.value).length;
+if (count) count.textContent = t('chat.count', length, maxLength);
+if (button) button.disabled = input.value.trim().length === 0 || length > maxLength;
+};
+input.addEventListener('input', update);
+input.addEventListener('keydown', (event) => {
+if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); if (!button.disabled) form.requestSubmit(); }
+});
+form.addEventListener('submit', async (event) => {
+event.preventDefault();
+const content = input.value.trim();
+if (!content) return;
+try {
+const data = await api('/api/chat/messages', { method: 'POST', body: { content } });
+input.value = '';
+update();
+if (data && data.message) appendChat(data.message);
+} catch (err) {
+toast(errorText(err), 'err');
+}
+});
+update();
+}
+loadChat(true);
+}
+function renderChatStream() {
+const stream = $('#chat-stream');
+if (!stream) return;
+stream.innerHTML = state.chat.length ? state.chat.map((message) => {
+const me = state.session && message.uuid === state.session.player.uuid;
+return `<div class="msg ${me ? 'me' : ''}">
+${avatar(message.name)}
+<div class="msg-body">
+<div class="msg-meta"><span class="msg-name">${esc(message.name)}</span><span class="msg-time">${esc(timeShort(message.time))}</span></div>
+<div class="msg-text">${esc(message.content)}</div>
+</div>
+</div>`;
+}).join('') : `<div class="empty">${esc(t('chat.empty'))}</div>`;
+stream.scrollTop = stream.scrollHeight;
+}
+function renderChatOnline() {
+const list = $('#chat-online');
+const count = $('#chat-online-count');
+if (count) count.textContent = String(state.online);
+if (!list) return;
+if (!state.onlineNames.length) {
+list.innerHTML = `<div class="empty">${esc(t('chat.onlineEmpty'))}</div>`;
+return;
+}
+list.innerHTML = state.onlineNames.map((name) => `<div class="online-row">${avatar(name)}<span class="online-name">${esc(name)}</span><span class="online-state">${icon('check')}</span></div>`).join('');
+}
+async function loadChat(reset) {
+try {
+const query = new URLSearchParams({ limit: '50' });
+if (!reset && state.chatBefore) query.set('before', state.chatBefore);
+const data = await api(`/api/chat/history?${query.toString()}`);
+const messages = data.messages || [];
+if (reset) state.chat = messages;
+else state.chat = messages.concat(state.chat);
+state.chatBefore = messages.length ? messages[0].id : '';
+state.chatHasMore = !!data.hasMore;
+if (state.page === 'chat') renderChatStream();
+} catch (err) {
+if (state.page === 'chat') toast(errorText(err), 'err');
+}
+}
+function appendChat(message) {
+if (!message || state.chat.some((item) => item.id === message.id)) return;
+state.chat.push(message);
+if (state.chat.length > 200) state.chat.shift();
+if (state.page === 'chat') renderChatStream();
+}
+function renderRanking() {
+const view = $('#view');
+view.innerHTML = `${pageHead(t('ranking.title'), t('ranking.sub'))}
+<section class="card">
+<div class="card-head"><div class="seg" id="rank-tabs">
+<button type="button" data-tab="wealth" class="active">${esc(t('ranking.wealth'))}</button>
+<button type="button" data-tab="stores">${esc(t('ranking.stores'))}</button>
+</div></div>
+<div id="rank-body"></div>
+</section>`;
+$$('#rank-tabs button').forEach((btn) => btn.addEventListener('click', () => {
+$$('#rank-tabs button').forEach((node) => node.classList.toggle('active', node === btn));
+if (btn.dataset.tab === 'wealth') loadWealthRanking();
+else loadStoreRanking();
+}));
+loadWealthRanking();
+}
+function applyRankWidths() {
+$$('[data-pct]').forEach((node) => {
+const value = Math.max(0, Math.min(100, Number(node.dataset.pct) || 0));
+node.style.setProperty('width', `${value}%`);
+});
+}
+async function loadWealthRanking() {
+const body = $('#rank-body');
+if (!body) return;
+body.innerHTML = `<div class="empty">${esc(t('common.loading'))}</div>`;
+try {
+const data = await api('/api/ranking/wealth');
+const entries = data.entries || [];
+state.wealthRanking = entries;
+if (!entries.length) {
+body.innerHTML = `<div class="empty">${esc(t('ranking.empty'))}</div>`;
+return;
+}
+const max = Math.max(1, ...entries.map((entry) => Number(entry.balance || 0)));
+const me = state.session.player.name;
+body.innerHTML = `<div class="rank-list">${entries.map((entry) => `<div class="rank-row ${entry.name === me ? 'me' : ''}">
+<span class="rank-no">${esc(entry.rank)}</span>
+${avatar(entry.name)}
+<div class="rank-main"><div class="rank-name">${esc(entry.name)}</div><div class="rank-bar"><i class="rank-fill" data-pct="${esc((Number(entry.balance || 0) / max) * 100)}"></i></div></div>
+<span class="rank-value mono">${esc(money(entry.balance))}</span>
+</div>`).join('')}</div>`;
+applyRankWidths();
+} catch (err) {
+body.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
+}
+}
+async function loadStoreRanking() {
+const body = $('#rank-body');
+if (!body) return;
+body.innerHTML = `<div class="empty">${esc(t('common.loading'))}</div>`;
+try {
+const data = await api('/api/ranking/stores');
+const stores = data.stores || [];
+state.storeRanking = stores;
+if (!stores.length) {
+body.innerHTML = `<div class="empty">${esc(t('ranking.empty'))}</div>`;
+return;
+}
+body.innerHTML = `<div class="store-list">${stores.map((store) => `<div class="store-card">
+<span class="rank-no">${esc(store.rank)}</span>
+<div class="item-tile">${icon('bag')}</div>
+<div class="store-main"><div class="store-name">${esc(store.name)}</div><div class="store-desc">${esc(store.introduce)}</div></div>
+<div class="store-stats"><span class="store-stat">${esc(t('market.owner', store.owner))}</span></div>
+</div>`).join('')}</div>`;
+} catch (err) {
+body.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
+}
+}
+function renderSettings() {
+const view = $('#view');
+const session = state.session;
+const modules = session.modules;
+const rows = ['wallet', 'transfer', 'bank', 'market', 'chat'].map((key) => `<div class="setting-row">
+<div class="setting-main"><div class="setting-label">${esc(t(`settings.module.${key}`))}</div></div>
+<div class="setting-value"><span class="tag ${modules[key] ? 'tag-green' : 'tag-gray'}">${esc(t(modules[key] ? 'settings.enabled' : 'settings.disabled'))}</span></div>
+</div>`).join('');
+view.innerHTML = `${pageHead(t('settings.title'), t('settings.sub'))}
+<div class="two-col">
+<section class="card">
+<div class="card-head"><div class="card-title">${esc(t('settings.account'))}</div></div>
+<div class="card-body">
+<div class="profile">
+${avatar(session.player.name, 'lg')}
+<div class="profile-meta"><span class="profile-name">${esc(session.player.name)}</span><span class="profile-sub">${esc(session.player.uuid)}</span></div>
+</div>
+<div class="kv-list">
+<div class="kv"><span>${esc(t('settings.status'))}</span><b>${esc(t(session.online ? 'settings.online' : 'settings.offline'))}</b></div>
+<div class="kv"><span>${esc(t('settings.uuid'))}</span><b class="mono">${esc(session.player.uuid)}</b></div>
+</div>
+<div class="hint">${esc(t('settings.expires', dateTime(session.expiresAt)))}</div>
+</div>
+</section>
+<div class="stack">
+<section class="card">
+<div class="card-head"><div class="card-title">${esc(t('settings.language'))}</div></div>
+<div class="card-body">
+<div class="select-wrap"><select class="select" id="lang-select">
+<option value="zh_CN" ${state.lang === 'zh_CN' ? 'selected' : ''}>${esc(t('settings.lang.zh'))}</option>
+<option value="en_US" ${state.lang === 'en_US' ? 'selected' : ''}>${esc(t('settings.lang.en'))}</option>
+</select></div>
+</div>
+</section>
+<section class="card">
+<div class="card-head"><div class="card-title">${esc(t('settings.modules'))}</div></div>
+${rows}
+</section>
+<section class="card">
+<div class="card-head"><div><div class="card-title">${esc(t('settings.logout'))}</div><div class="card-sub">${esc(t('settings.logoutDesc'))}</div></div></div>
+<div class="card-body"><button class="btn btn-danger btn-block" type="button" id="settings-logout">${esc(t('settings.logout'))}</button></div>
+</section>
+</div>
+</div>`;
+$('#lang-select').addEventListener('change', async (event) => {
+const lang = event.target.value;
+localStorage.setItem('loi_lang', lang);
+await loadDict(lang);
+applyStaticI18n();
+navigate('settings');
+});
+$('#settings-logout').addEventListener('click', () => openModal({
+title: t('settings.logout'),
+desc: t('settings.logoutDesc'),
+confirmText: t('settings.logoutOk'),
+onConfirm: doLogout,
+}));
+}
+async function doLogout() {
+try { await api('/api/auth/logout', { method: 'POST', body: {} }); } catch (err) { /* ignore */ }
+closeWs();
+state.session = null;
+state.ledger = [];
+state.marketItems = [];
+state.chat = [];
+showBind();
+}
+function expireSession() {
+closeWs();
+state.session = null;
+toast(t('toast.sessionExpired'), 'err');
+showBind();
+}
+function connectWs() {
+closeWs();
+if (!state.session) return;
+const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
+let socket;
+try {
+socket = new WebSocket(`${protocol}://${location.host}/api/ws`);
+} catch (err) {
+return;
+}
+state.ws = socket;
+state.wsClosedByUser = false;
+socket.addEventListener('open', () => {
+state.wsRetry = 0;
+if (state.wsPing) clearInterval(state.wsPing);
+state.wsPing = setInterval(() => {
+if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ping' }));
+}, 25000);
+});
+socket.addEventListener('message', (event) => {
+let payload;
+try { payload = JSON.parse(event.data); } catch (err) { return; }
+handleWsEvent(payload.event, payload.data);
+});
+socket.addEventListener('close', () => {
+if (state.wsPing) { clearInterval(state.wsPing); state.wsPing = null; }
+if (state.ws === socket) state.ws = null;
+if (!state.session || state.wsClosedByUser) return;
+const delay = Math.min(10000, 1000 * (2 ** state.wsRetry++));
+setTimeout(() => { if (state.session) connectWs(); }, delay);
+});
+}
+function closeWs() {
+state.wsClosedByUser = true;
+if (state.wsPing) { clearInterval(state.wsPing); state.wsPing = null; }
+if (state.ws) {
+try { state.ws.close(); } catch (err) { /* ignore */ }
+state.ws = null;
+}
+}
+function handleWsEvent(event, data) {
+if (!event) return;
+if (event === 'chat.message') {
+appendChat(data);
+} else if (event === 'presence') {
+state.online = Number(data.online || 0);
+state.onlineNames = Array.isArray(data.players) ? data.players : [];
+updateTopbar();
+if (state.page === 'chat') renderChatOnline();
+} else if (event === 'wallet.transfer') {
+if (!state.session) return;
+const me = state.session.player.uuid;
+if (data.toUuid === me) toast(t('toast.transferIn', data.fromName, money(data.amount)), 'ok');
+else if (data.fromUuid === me) toast(t('toast.transferOut', data.toName, money(data.amount)), 'ok');
+else return;
+if (state.page === 'overview') renderOverview();
+else if (state.page === 'wallet') { loadLedger(true); loadOverviewQuietly(); }
+else loadOverviewQuietly();
+} else if (event === 'market.sold') {
+if (!state.session) return;
+const me = state.session.player.uuid;
+if (data.buyerUuid === me || data.sellerUuid === me) {
+toast(t('toast.marketSold', data.itemName, money(data.price)), 'ok');
+if (state.page === 'market') loadMarket(true);
+loadOverviewQuietly();
+}
+} else if (event === 'delivery.queued') {
+if (!state.session) return;
+toast(t('toast.deliveryQueued', data.itemName), 'ok');
+} else if (event === 'session.expired') {
+expireSession();
+}
+}
+function wireCodeBoxes() {
+const boxes = $$('.code-box');
+boxes.forEach((box, index) => {
+box.addEventListener('input', () => {
+box.value = box.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 1);
+if (box.value && index + 1 < boxes.length) boxes[index + 1].focus();
+});
+box.addEventListener('keydown', (event) => {
+if (event.key === 'Backspace' && !box.value && index > 0) boxes[index - 1].focus();
+if (event.key === 'Enter') submitBind();
+});
+box.addEventListener('paste', (event) => {
+event.preventDefault();
+const text = (event.clipboardData || window.clipboardData).getData('text').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6);
+Array.from(text).forEach((ch, offset) => { if (boxes[index + offset]) boxes[index + offset].value = ch; });
+const next = boxes[Math.min(boxes.length - 1, index + text.length)];
+if (next) next.focus();
+});
+});
+}
+async function submitBind() {
+const error = $('#bind-error');
+if (error) error.textContent = '';
+const code = $$('.code-box').map((box) => box.value).join('').trim();
+if (code.length !== 6) {
+if (error) error.textContent = t('bind.error.invalid');
+return;
+}
+try {
+await api('/api/auth/bind', { method: 'POST', body: { code }, noAuthRedirect: true });
+const session = await api('/api/session');
+state.session = session;
+enterApp();
+} catch (err) {
+if (error) error.textContent = errorText(err);
+}
+}
+function bindGlobalEvents() {
+$('#bind-submit').addEventListener('click', submitBind);
+document.addEventListener('click', (event) => {
+const target = event.target instanceof Element ? event.target : null;
+const action = target ? target.closest('[data-action]') : null;
+if (!action) return;
+const name = action.dataset.action;
+if (name === 'quick-transfer') {
+if (!state.session || !state.session.modules.transfer) return;
+navigate('wallet');
+} else if (name === 'logout') {
+openModal({
+title: t('settings.logout'),
+desc: t('settings.logoutDesc'),
+confirmText: t('settings.logoutOk'),
+onConfirm: doLogout,
+});
+}
+});
+$$('#nav .nav-item').forEach((link) => link.addEventListener('click', (event) => {
+event.preventDefault();
+navigate(link.dataset.page);
+}));
+window.addEventListener('hashchange', () => {
+const page = location.hash.replace('#/', '') || 'overview';
+if (state.session && page !== state.page) navigate(page);
+});
+}
+async function boot() {
+state.lang = localStorage.getItem('loi_lang') || (navigator.language && navigator.language.startsWith('zh') ? 'zh_CN' : 'en_US');
+await loadDict(state.lang);
+applyStaticI18n();
+wireCodeBoxes();
+bindGlobalEvents();
+try {
+const session = await api('/api/session', { noAuthRedirect: true });
+state.session = session;
+enterApp();
+} catch (err) {
+showBind(err.code === 'network' ? 'bind.error.network' : '');
+}
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+else boot();
+})();

@@ -8,7 +8,109 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<div id="app"></div>
+<svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 11.2 12 4l8 7.2V19a1 1 0 0 1-1 1h-4.5v-5.5h-5V20H5a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-wallet" viewBox="0 0 24 24"><path d="M4 8a2 2 0 0 1 2-2h10.5A1.5 1.5 0 0 1 18 7.5V9"/><rect x="3.5" y="9" width="17" height="10.5" rx="2.5"/><path d="M16.5 13.2h4v2.6h-4a1.3 1.3 0 0 1 0-2.6z"/></symbol>
+  <symbol id="i-bag" viewBox="0 0 24 24"><path d="M5.5 8h13l1 12.5h-15z"/><path d="M9 8V6.5a3 3 0 0 1 6 0V8"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4.5 7v14l4.5-3.5H17a2.5 2.5 0 0 0 2.5-2.5V7A2.5 2.5 0 0 0 17 4.5H7A2.5 2.5 0 0 0 4.5 7z"/></symbol>
+  <symbol id="i-rank" viewBox="0 0 24 24"><path d="M5 20v-7.5M12 20V4.5M19 20V9.5"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h8M16 7h4M4 17h2.5M10.5 17H20"/><circle cx="14" cy="7" r="2"/><circle cx="8.5" cy="17" r="2"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19.5V5M5.5 11.5 12 5l6.5 6.5"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 5H6.5A1.5 1.5 0 0 0 5 6.5v11A1.5 1.5 0 0 0 6.5 19H10"/><path d="M9.5 12h8M14 8.5 17.5 12 14 15.5"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9.5 6.5 5.5 5.5-5.5 5.5"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol>
+  <symbol id="i-out" viewBox="0 0 24 24"><path d="M7 17 17 7M8.5 7H17v8.5"/></symbol>
+  <symbol id="i-in" viewBox="0 0 24 24"><path d="M17 7 7 17M15.5 17H7V8.5"/></symbol>
+  <symbol id="i-bank" viewBox="0 0 24 24"><path d="M3.5 9.5 12 4.5l8.5 5M5.5 9.5v7M9.5 9.5v7M14.5 9.5v7M18.5 9.5v7M4 19.5h16"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7.5V12l3 2"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.5 19 6v5.5c0 4.2-2.9 7.4-7 8.8-4.1-1.4-7-4.6-7-8.8V6z"/><path d="m9 12 2.2 2.2L15 10.5"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 4 2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.5-4.8 2.5.9-5.4L4.2 9.7l5.4-.8z"/></symbol>
+  <symbol id="i-trend" viewBox="0 0 24 24"><path d="m4 16 5.5-5.5 3.5 3.5L20 7M15 7h5v5"/></symbol>
+  <symbol id="i-gem" viewBox="0 0 24 24"><path d="M7 4h10l4 5-9 11L3 9z"/><path d="M3 9h18M9 4l-1.5 5L12 20l4.5-11L15 4"/></symbol>
+  <symbol id="g-gem" viewBox="0 0 24 24"><path d="M7 4h10l4 5-9 11L3 9z"/><path d="M3 9h18M9 4l-1.5 5L12 20l4.5-11L15 4"/></symbol>
+  <symbol id="g-apple" viewBox="0 0 24 24"><path d="M12 8c-1.5-1.4-4.8-1.6-6.3 1-1.6 2.8-.2 6.8 1.8 9 1.2 1.3 2.6 1.8 4.5 1.8s3.3-.5 4.5-1.8c2-2.2 3.4-6.2 1.8-9C16.8 6.4 13.5 6.6 12 8z"/><path d="M12 8c0-2 1-3.5 3-4-.2 2-1.2 3.4-3 4z"/></symbol>
+  <symbol id="g-ingot" viewBox="0 0 24 24"><path d="M8.5 8h7l3.5 8H5z"/><path d="M6.6 12.5h10.8"/></symbol>
+  <symbol id="g-wing" viewBox="0 0 24 24"><path d="M12 5c-4 .5-8 3-9 7 3 1 6 1 9-1 3 2 6 2 9 1-1-4-5-6.5-9-7z"/><path d="M12 5v11M12 16l-3 3.5M12 16l3 3.5"/></symbol>
+  <symbol id="g-beacon" viewBox="0 0 24 24"><path d="M12 21 5.5 10h13z"/><path d="M9 10l3-6 3 6"/><path d="M12 4V2.5M6 6l-1-1M18 6l1-1"/></symbol>
+  <symbol id="g-totem" viewBox="0 0 24 24"><path d="M9 3.5h6l-1 3h-4z"/><path d="M8 6.5h8l2 6-2.5 1.5v6h-7v-6L6 12.5z"/><path d="M10 10h1M13 10h1"/></symbol>
+  <symbol id="g-book" viewBox="0 0 24 24"><path d="M4.5 5.5C7 4.5 9.5 4.7 12 6.3c2.5-1.6 5-1.8 7.5-.8v12.4c-2.5-1-5-.8-7.5.8-2.5-1.6-5-1.8-7.5-.8z"/><path d="M12 6.3v12.4"/></symbol>
+  <symbol id="g-wheat" viewBox="0 0 24 24"><path d="M12 21V7.5"/><path d="M12 12c-2.2 0-3.8-1.3-4-3.2 2-.2 3.6.9 4 3.2zM12 12c2.2 0 3.8-1.3 4-3.2-2-.2-3.6.9-4 3.2zM12 16c-2.2 0-3.8-1.3-4-3.2 2-.2 3.6.9 4 3.2zM12 16c2.2 0 3.8-1.3 4-3.2-2-.2-3.6.9-4 3.2z"/></symbol>
+  <symbol id="g-potion" viewBox="0 0 24 24"><path d="M9.5 4h5M10.5 4v4.5L6 16.2A2 2 0 0 0 7.8 19h8.4a2 2 0 0 0 1.8-2.8l-4.5-7.7V4"/><path d="M8 14h8"/></symbol>
+  <symbol id="g-emerald" viewBox="0 0 24 24"><path d="M12 3.5 18.5 8v8L12 20.5 5.5 16V8z"/><path d="M5.5 8 12 11.5 18.5 8M12 11.5V20.5"/></symbol>
+</svg>
+
+<div id="bind" class="bind" hidden>
+  <div class="bind-card">
+    <div class="brand-mark brand-mark-xl"><svg class="ico"><use href="#i-gem"/></svg></div>
+    <h1 class="bind-title" id="bind-title"></h1>
+    <p class="bind-desc" id="bind-desc"></p>
+    <div class="code-row" id="code-row">
+      <input class="code-box" inputmode="text" maxlength="1" autocomplete="one-time-code" aria-label="code 1">
+      <input class="code-box" inputmode="text" maxlength="1" autocomplete="off" aria-label="code 2">
+      <input class="code-box" inputmode="text" maxlength="1" autocomplete="off" aria-label="code 3">
+      <input class="code-box" inputmode="text" maxlength="1" autocomplete="off" aria-label="code 4">
+      <input class="code-box" inputmode="text" maxlength="1" autocomplete="off" aria-label="code 5">
+      <input class="code-box" inputmode="text" maxlength="1" autocomplete="off" aria-label="code 6">
+    </div>
+    <p class="bind-error" id="bind-error" role="alert"></p>
+    <button class="btn btn-primary btn-block btn-lg" id="bind-submit" type="button"></button>
+  </div>
+  <footer class="bind-foot">LOICollectionA · Web Console</footer>
+</div>
+
+<div id="shell" class="shell" hidden>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark"><svg class="ico"><use href="#i-gem"/></svg></div>
+      <div>
+        <div class="brand-name">LOICollection</div>
+        <div class="brand-sub" id="brand-sub"></div>
+      </div>
+    </div>
+    <button class="sidebar-cta" type="button" data-action="quick-transfer">
+      <svg class="ico"><use href="#i-send"/></svg><span id="quick-transfer-label"></span>
+    </button>
+    <nav class="nav" id="nav" aria-label="main navigation">
+      <a class="nav-item" href="#/overview" data-page="overview"><svg class="ico"><use href="#i-home"/></svg><span data-i18n="nav.overview"></span></a>
+      <a class="nav-item" href="#/wallet" data-page="wallet"><svg class="ico"><use href="#i-wallet"/></svg><span data-i18n="nav.wallet"></span></a>
+      <a class="nav-item" href="#/market" data-page="market"><svg class="ico"><use href="#i-bag"/></svg><span data-i18n="nav.market"></span></a>
+      <a class="nav-item" href="#/chat" data-page="chat"><svg class="ico"><use href="#i-chat"/></svg><span data-i18n="nav.chat"></span></a>
+      <a class="nav-item" href="#/ranking" data-page="ranking"><svg class="ico"><use href="#i-rank"/></svg><span data-i18n="nav.ranking"></span></a>
+      <a class="nav-item" href="#/settings" data-page="settings"><svg class="ico"><use href="#i-settings"/></svg><span data-i18n="nav.settings"></span></a>
+    </nav>
+    <div class="sidebar-foot">
+      <div class="profile">
+        <span class="avatar c0" id="side-avatar"></span>
+        <div class="profile-meta">
+          <span class="profile-name" id="side-name"></span>
+          <span class="profile-sub"><i class="dot" id="side-dot"></i><span id="side-state"></span></span>
+        </div>
+        <button class="icon-btn" type="button" data-action="logout" aria-label="logout" title="logout">
+          <svg class="ico"><use href="#i-logout"/></svg>
+        </button>
+      </div>
+    </div>
+  </aside>
+  <main class="main" id="main">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="crumbs">
+          <span data-i18n="nav.console"></span>
+          <svg class="ico crumb-sep"><use href="#i-chevron"/></svg>
+          <span class="crumb-now" id="crumb"></span>
+        </div>
+        <div class="topbar-right">
+          <span class="status-pill"><i class="pulse"></i><span data-i18n="topbar.online"></span> · <b id="online-count">0</b></span>
+        </div>
+      </div>
+    </header>
+    <div class="view" id="view"></div>
+  </main>
+</div>
+<div id="modal-root"></div>
+<div id="toast-root" class="toast-root" aria-live="polite"></div>
 <script src="/app.js" defer></script>
 </body>
 </html>
