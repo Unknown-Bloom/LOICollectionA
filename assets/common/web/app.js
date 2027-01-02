@@ -28,9 +28,19 @@
     marketQuery: '',
     marketSort: 'new',
     marketStores: [],
+    marketMyItems: [],
+    marketInventory: [],
+    marketStoreList: [],
+    marketStoreDetail: null,
+    marketStoreReviews: [],
+    marketWanted: [],
+    marketAuctions: [],
+    marketQuote: null,
+    marketReport: null,
     chat: [],
     chatBefore: '',
     chatHasMore: false,
+    notices: [],
     wealthRanking: [],
     storeRanking: [],
     ws: null,
@@ -261,6 +271,7 @@
       wallet: !!modules.wallet,
       market: !!modules.market,
       chat: !!modules.chat,
+      notices: !!modules.notice,
       ranking: true,
       settings: true,
     };
@@ -277,6 +288,7 @@
       wallet: !!modules.wallet,
       market: !!modules.market,
       chat: !!modules.chat,
+      notices: !!modules.notice,
       ranking: true,
       settings: true,
     };
@@ -292,6 +304,7 @@
     else if (page === 'wallet') renderWallet();
     else if (page === 'market') renderMarket();
     else if (page === 'chat') renderChat();
+    else if (page === 'notices') renderNotices();
     else if (page === 'ranking') renderRanking();
     else renderSettings();
   }
@@ -468,6 +481,11 @@ ${transferForm('ov')}
 <b>#${esc(nodeId || '-')}</b>
 <span class="server-sub">${esc(playerNodeText)}</span>
 </div>
+<div class="server-metric">
+<span class="server-label">${esc(t('overview.clusterNodes'))}</span>
+<b>${esc(Number(server.clusterOnlineNodes || 1))}</b>
+<span class="server-sub">${esc(t(server.syncEnabled ? 'overview.clusterNodesSub' : 'overview.clusterNodesOff'))}</span>
+</div>
 </div>
 </section>`;
       view.innerHTML = `${pageHead(t('overview.title'), t('overview.sub'))}
@@ -637,14 +655,18 @@ ${transferForm('wl')}
     if (text.includes('绿宝石') || text.includes('emerald')) return 'emerald';
     return 'gem';
   }
+  const MARKET_TABS = ['items', 'my', 'stores', 'wanted', 'auctions', 'quote'];
+
   function renderMarket() {
     const view = $('#view');
     view.innerHTML = `${pageHead(t('market.title'), t('market.sub'))}
 <section class="card">
 <div class="card-head">
 <div class="seg" id="market-tabs">
-<button type="button" data-tab="items" class="${state.marketTab === 'items' ? 'active' : ''}">${esc(t('market.items'))}</button>
-<button type="button" data-tab="stores" class="${state.marketTab === 'stores' ? 'active' : ''}">${esc(t('market.stores'))}</button>
+${MARKET_TABS.map(
+  (tab) =>
+    `<button type="button" data-tab="${tab}" class="${state.marketTab === tab ? 'active' : ''}">${esc(t(`market.tab.${tab}`))}</button>`,
+).join('')}
 </div>
 <span class="market-count" id="market-count"></span>
 </div>
@@ -655,14 +677,40 @@ ${transferForm('wl')}
         state.marketTab = btn.dataset.tab;
         $$('#market-tabs button').forEach((node) => node.classList.toggle('active', node === btn));
         renderMarketBody();
-        if (state.marketTab === 'items') loadMarket(true);
-        else loadStores();
+        loadMarketTab();
       }),
     );
     renderMarketBody();
-    if (state.marketTab === 'items') loadMarket(true);
-    else loadStores();
+    loadMarketTab();
   }
+
+  function loadMarketTab() {
+    if (state.marketTab === 'items') loadMarket(true);
+    else if (state.marketTab === 'my') {
+      loadMyMarketItems();
+      loadInventory();
+    } else if (state.marketTab === 'stores') {
+      loadAllStores();
+      loadInventory();
+    } else if (state.marketTab === 'wanted') {
+      loadWanted();
+      loadInventory();
+    } else if (state.marketTab === 'auctions') {
+      loadAuctions();
+      loadInventory();
+    } else if (state.marketTab === 'quote') loadReport();
+  }
+  function inventoryOptions() {
+    return state.marketInventory.length
+      ? state.marketInventory
+          .map(
+            (item) =>
+              `<option value="${esc(item.slot)}" data-type="${esc(item.type)}" data-name="${esc(item.name)}">${esc(item.name)} × ${esc(item.count)} (${esc(item.type)})</option>`,
+          )
+          .join('')
+      : `<option value="">${esc(t('market.inventoryEmpty'))}</option>`;
+  }
+
   function renderMarketBody() {
     const body = $('#market-body');
     if (!body) return;
@@ -686,9 +734,90 @@ ${transferForm('wl')}
         loadMarket(true);
       });
       renderMarketItems();
+    } else if (state.marketTab === 'my') {
+      body.innerHTML = `<section class="stack">
+<div class="card-sub">${esc(t('market.sellDesc'))}</div>
+<form class="market-form" id="market-sell-form">
+<div class="field"><label class="field-label">${esc(t('market.inventory'))}</label><div class="select-wrap"><select class="select" id="sell-slot">${inventoryOptions()}</select></div></div>
+<div class="field"><label class="field-label">${esc(t('market.itemName'))}</label><input class="input" id="sell-name" maxlength="64"></div>
+<div class="field"><label class="field-label">${esc(t('market.priceLabel'))}</label><input class="input" id="sell-price" inputmode="numeric" placeholder="1 - 999999999"></div>
+<div class="field"><label class="field-label">${esc(t('market.introduce'))}</label><input class="input" id="sell-introduce" maxlength="256"></div>
+<button class="btn btn-primary" type="submit">${esc(t('market.sell'))}</button>
+</form>
+<div class="card-head"><div class="card-title">${esc(t('market.myItems'))}</div></div>
+<div class="market-grid" id="my-market-grid"></div>
+</section>`;
+      $('#market-sell-form').addEventListener('submit', submitSellItem);
+      $('#sell-slot').addEventListener('change', (event) => {
+        const opt = event.target.selectedOptions[0];
+        const nameInput = $('#sell-name');
+        if (nameInput && !nameInput.value && opt) nameInput.value = opt.dataset.name || '';
+      });
+      renderMyMarketItems();
+    } else if (state.marketTab === 'stores') {
+      body.innerHTML = `<section class="stack">
+<div class="market-toolbar">
+<button class="btn btn-ghost btn-sm" type="button" id="store-refresh">${esc(t('common.retry'))}</button>
+<button class="btn btn-ghost btn-sm" type="button" id="store-create-toggle">${esc(t('market.storeCreate'))}</button>
+<button class="btn btn-ghost btn-sm" type="button" id="store-dissolve">${esc(t('market.storeDissolve'))}</button>
+</div>
+<form class="market-form" id="store-create-form" hidden>
+<div class="field"><label class="field-label">${esc(t('market.storeName'))}</label><input class="input" id="store-name" maxlength="64"></div>
+<div class="field"><label class="field-label">${esc(t('market.icon'))}</label><input class="input" id="store-icon" maxlength="64" placeholder="minecraft:chest"></div>
+<div class="field"><label class="field-label">${esc(t('market.introduce'))}</label><input class="input" id="store-introduce" maxlength="256"></div>
+<button class="btn btn-primary" type="submit">${esc(t('market.storeCreate'))}</button>
+</form>
+<div class="store-list" id="store-list"></div>
+<div id="store-detail"></div>
+</section>`;
+      $('#store-refresh').addEventListener('click', loadAllStores);
+      $('#store-create-toggle').addEventListener('click', () => {
+        const form = $('#store-create-form');
+        if (form) form.hidden = !form.hidden;
+      });
+      $('#store-dissolve').addEventListener('click', dissolveStore);
+      $('#store-create-form').addEventListener('submit', submitCreateStore);
+      renderAllStores();
+      renderStoreDetail();
+    } else if (state.marketTab === 'wanted') {
+      body.innerHTML = `<section class="stack">
+<form class="market-form" id="wanted-create-form">
+<div class="field"><label class="field-label">${esc(t('market.inventory'))}</label><div class="select-wrap"><select class="select" id="wanted-slot">${inventoryOptions()}</select></div></div>
+<div class="field"><label class="field-label">${esc(t('market.itemName'))}</label><input class="input" id="wanted-name" maxlength="64"></div>
+<div class="field"><label class="field-label">${esc(t('market.unitPriceLabel'))}</label><input class="input" id="wanted-price" inputmode="numeric"></div>
+<div class="field"><label class="field-label">${esc(t('market.amount'))}</label><input class="input" id="wanted-amount" inputmode="numeric" value="1"></div>
+<button class="btn btn-primary" type="submit">${esc(t('market.wantedCreate'))}</button>
+</form>
+<div class="market-grid" id="wanted-list"></div>
+</section>`;
+      $('#wanted-create-form').addEventListener('submit', submitCreateWanted);
+      renderWanted();
+    } else if (state.marketTab === 'auctions') {
+      body.innerHTML = `<section class="stack">
+<form class="market-form" id="auction-create-form">
+<div class="field"><label class="field-label">${esc(t('market.inventory'))}</label><div class="select-wrap"><select class="select" id="auction-slot">${inventoryOptions()}</select></div></div>
+<div class="field"><label class="field-label">${esc(t('market.itemName'))}</label><input class="input" id="auction-name" maxlength="64"></div>
+<div class="field"><label class="field-label">${esc(t('market.startPrice'))}</label><input class="input" id="auction-price" inputmode="numeric"></div>
+<div class="field"><label class="field-label">${esc(t('market.duration'))}</label><input class="input" id="auction-duration" inputmode="numeric" value="3600"></div>
+<button class="btn btn-primary" type="submit">${esc(t('market.auctionCreate'))}</button>
+</form>
+<div class="market-grid" id="auction-list"></div>
+</section>`;
+      $('#auction-create-form').addEventListener('submit', submitCreateAuction);
+      renderAuctions();
     } else {
-      body.innerHTML = `<div class="store-list" id="store-list"></div>`;
-      renderStores();
+      body.innerHTML = `<section class="stack">
+<form class="market-search" id="quote-form">
+<input class="input" id="quote-item" maxlength="64" placeholder="${esc(t('market.quotePlaceholder'))}">
+<button class="btn btn-ghost btn-sm" type="submit">${esc(t('market.quoteSearch'))}</button>
+</form>
+<div id="quote-result"></div>
+<div class="card-head"><div class="card-title">${esc(t('market.report'))}</div></div>
+<div id="report-result"></div>
+</section>`;
+      $('#quote-form').addEventListener('submit', submitQuote);
+      renderQuote();
+      renderReport();
     }
   }
   function renderMarketItems() {
@@ -798,6 +927,540 @@ ${transferForm('wl')}
           )
           .join('')
       : `<div class="empty">${esc(t('market.noStores'))}</div>`;
+  }
+  async function loadMyMarketItems() {
+    try {
+      const data = await api('/api/market/my/items');
+      state.marketMyItems = data.items || [];
+      if (state.page === 'market' && state.marketTab === 'my') renderMyMarketItems();
+    } catch (err) {
+      if (state.page === 'market') toast(errorText(err), 'err');
+    }
+  }
+  function renderMyMarketItems() {
+    const grid = $('#my-market-grid');
+    if (!grid) return;
+    grid.innerHTML = state.marketMyItems.length
+      ? state.marketMyItems
+          .map(
+            (item) => `<article class="item-card">
+<div class="item-top">
+<div class="item-tile">${glyph(glyphFor(item.name))}</div>
+<div class="item-info">
+<div class="item-name">${esc(item.name)}</div>
+<div class="item-by">${esc(t('market.quantity', item.quantity))}</div>
+</div>
+</div>
+<div class="item-foot">
+<div><div class="price">${esc(money(item.price))}</div></div>
+<button class="btn btn-ghost btn-sm" type="button" data-action="offshelf" data-id="${esc(item.id)}">${esc(t('market.offshelf'))}</button>
+</div>
+</article>`,
+          )
+          .join('')
+      : `<div class="empty">${esc(t('market.myEmpty'))}</div>`;
+    $$('[data-action="offshelf"]', grid).forEach((btn) =>
+      btn.addEventListener('click', () => offshelfListing(btn.dataset.id)),
+    );
+  }
+  async function loadInventory() {
+    try {
+      const data = await api('/api/market/inventory');
+      state.marketInventory = data.items || [];
+    } catch (err) {
+      state.marketInventory = [];
+    }
+    ['#sell-slot', '#wanted-slot', '#auction-slot', '#store-upload-slot'].forEach((sel) => {
+      const el = $(sel);
+      if (el) el.innerHTML = inventoryOptions();
+    });
+  }
+  async function submitSellItem(event) {
+    event.preventDefault();
+    const slotEl = $('#sell-slot');
+    const opt = slotEl && slotEl.selectedOptions[0];
+    const slot = Number(slotEl ? slotEl.value : -1);
+    const name = ($('#sell-name')?.value || '').trim() || (opt ? opt.dataset.name : '');
+    const price = Number(($('#sell-price')?.value || '').trim());
+    const introduce = ($('#sell-introduce')?.value || '').trim();
+    if (!Number.isInteger(slot) || slot < 0 || !name || !Number.isInteger(price) || price < 1)
+      return toast(t('error.invalid_argument'), 'err');
+    try {
+      await api('/api/market/items', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey() },
+        body: { slot, name, icon: (opt && opt.dataset.type) || 'minecraft:chest', introduce, price },
+      });
+      toast(t('market.sellSuccess'), 'ok');
+      $('#sell-name').value = '';
+      $('#sell-price').value = '';
+      $('#sell-introduce').value = '';
+      loadMyMarketItems();
+      loadInventory();
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function offshelfListing(id) {
+    try {
+      await api(`/api/market/items/${encodeURIComponent(id)}/offshelf`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey() },
+        body: {},
+      });
+      toast(t('market.offshelfSuccess'), 'ok');
+      loadMyMarketItems();
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function loadAllStores() {
+    try {
+      const data = await api('/api/market/stores/all');
+      state.marketStoreList = data.stores || [];
+      if (state.page === 'market' && state.marketTab === 'stores') renderAllStores();
+    } catch (err) {
+      if (state.page === 'market') toast(errorText(err), 'err');
+    }
+  }
+  function renderAllStores() {
+    const list = $('#store-list');
+    if (!list) return;
+    const count = $('#market-count');
+    if (count) count.textContent = String(state.marketStoreList.length);
+    list.innerHTML = state.marketStoreList.length
+      ? state.marketStoreList
+          .map(
+            (store) => `<div class="store-card">
+<div class="item-tile">${icon('bag')}</div>
+<div class="store-main"><div class="store-name">${esc(store.name)}</div><div class="store-desc">${esc(store.introduce)}</div></div>
+<div class="store-stats"><span class="store-stat">${esc(t('market.owner', store.owner))}</span></div>
+<button class="btn btn-ghost btn-sm" type="button" data-store-id="${esc(store.id)}">${esc(t('market.viewStore'))}</button>
+</div>`,
+          )
+          .join('')
+      : `<div class="empty">${esc(t('market.noStores'))}</div>`;
+    $$('[data-store-id]', list).forEach((btn) =>
+      btn.addEventListener('click', () => loadStoreDetail(btn.dataset.storeId)),
+    );
+  }
+  async function loadStoreDetail(id) {
+    try {
+      const [detail, reviews] = await Promise.all([
+        api(`/api/market/stores/${encodeURIComponent(id)}/items`),
+        api(`/api/market/stores/${encodeURIComponent(id)}/reviews`),
+      ]);
+      state.marketStoreDetail = detail;
+      state.marketStoreReviews = reviews.reviews || [];
+      if (state.page === 'market' && state.marketTab === 'stores') renderStoreDetail();
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  function renderStoreDetail() {
+    const root = $('#store-detail');
+    if (!root) return;
+    const detail = state.marketStoreDetail;
+    if (!detail) {
+      root.innerHTML = '';
+      return;
+    }
+    const store = detail.store || {};
+    const items = (detail.items || [])
+      .map(
+        (item) => `<div class="store-card">
+<div class="store-main"><div class="store-name">${esc(item.name)}</div><div class="store-desc">${esc(item.introduce)}</div></div>
+<div class="store-stats"><span class="store-stat">${esc(money(item.price))}</span></div>
+<input class="input input-sm store-count" type="number" min="1" value="1" data-role="buy-count">
+<button class="btn btn-ghost btn-sm" type="button" data-store-buy="${esc(item.id)}">${esc(t('market.buy'))}</button>
+<button class="btn btn-ghost btn-sm" type="button" data-store-offshelf="${esc(item.id)}">${esc(t('market.offshelf'))}</button>
+</div>`,
+      )
+      .join('');
+    const reviews = state.marketStoreReviews.length
+      ? state.marketStoreReviews
+          .map(
+            (review) => `<div class="store-card">
+<div class="store-main"><div class="store-name">${esc(review.buyerName)} · ${esc(review.rating)}★</div><div class="store-desc">${esc(review.content)}</div></div>
+</div>`,
+          )
+          .join('')
+      : `<div class="empty">${esc(t('market.noReviews'))}</div>`;
+    root.innerHTML = `<section class="card store-detail-card">
+<div class="card-head"><div><div class="card-title">${esc(store.name || store.id)}</div><div class="card-sub">${esc(t('market.owner', store.owner || ''))}</div></div></div>
+<div class="card-body stack">
+<div class="store-list">${items || `<div class="empty">${esc(t('market.noStoreItems'))}</div>`}</div>
+<form class="market-form" id="store-upload-form">
+<div class="field"><label class="field-label">${esc(t('market.inventory'))}</label><div class="select-wrap"><select class="select" id="store-upload-slot">${inventoryOptions()}</select></div></div>
+<div class="field"><label class="field-label">${esc(t('market.itemName'))}</label><input class="input" id="store-upload-name" maxlength="64"></div>
+<div class="field"><label class="field-label">${esc(t('market.priceLabel'))}</label><input class="input" id="store-upload-price" inputmode="numeric"></div>
+<div class="field"><label class="field-label">${esc(t('market.introduce'))}</label><input class="input" id="store-upload-introduce" maxlength="256"></div>
+<button class="btn btn-primary" type="submit">${esc(t('market.uploadStoreItem'))}</button>
+</form>
+<div class="card-title">${esc(t('market.reviews'))}</div>
+<div class="store-list">${reviews}</div>
+<form class="market-form" id="store-review-form">
+<div class="field"><label class="field-label">${esc(t('market.rating'))}</label><select class="select" id="store-review-rating">${[5, 4, 3, 2, 1].map((n) => `<option value="${n}">${n}★</option>`).join('')}</select></div>
+<div class="field"><label class="field-label">${esc(t('market.reviewContent'))}</label><input class="input" id="store-review-content" maxlength="256"></div>
+<button class="btn btn-ghost" type="submit">${esc(t('market.addReview'))}</button>
+</form>
+</div>
+</section>`;
+    $$('[data-store-buy]', root).forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const input = btn.parentElement.querySelector('[data-role="buy-count"]');
+        buyStoreItem(btn.dataset.storeBuy, Number(input ? input.value : 1));
+      }),
+    );
+    $$('[data-store-offshelf]', root).forEach((btn) =>
+      btn.addEventListener('click', () => offshelfStoreItem(btn.dataset.storeOffshelf)),
+    );
+    $('#store-upload-form')?.addEventListener('submit', submitUploadStoreItem);
+    $('#store-review-form')?.addEventListener('submit', submitStoreReview);
+  }
+  async function submitCreateStore(event) {
+    event.preventDefault();
+    const name = ($('#store-name')?.value || '').trim();
+    if (!name) return toast(t('error.invalid_argument'), 'err');
+    try {
+      await api('/api/market/stores', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey() },
+        body: {
+          name,
+          icon: ($('#store-icon')?.value || '').trim() || 'minecraft:chest',
+          introduce: ($('#store-introduce')?.value || '').trim(),
+        },
+      });
+      toast(t('market.storeCreateSuccess'), 'ok');
+      $('#store-create-form').hidden = true;
+      loadAllStores();
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function dissolveStore() {
+    try {
+      await api('/api/market/stores', {
+        method: 'DELETE',
+        headers: { 'Idempotency-Key': idemKey() },
+        body: {},
+      });
+      toast(t('market.storeDissolveSuccess'), 'ok');
+      state.marketStoreDetail = null;
+      renderStoreDetail();
+      loadAllStores();
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function submitUploadStoreItem(event) {
+    event.preventDefault();
+    const slotEl = $('#store-upload-slot');
+    const opt = slotEl && slotEl.selectedOptions[0];
+    const slot = Number(slotEl ? slotEl.value : -1);
+    const name = ($('#store-upload-name')?.value || '').trim() || (opt ? opt.dataset.name : '');
+    const price = Number(($('#store-upload-price')?.value || '').trim());
+    if (!Number.isInteger(slot) || slot < 0 || !name || !Number.isInteger(price) || price < 1)
+      return toast(t('error.invalid_argument'), 'err');
+    try {
+      await api('/api/market/stores/items', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey() },
+        body: {
+          slot,
+          name,
+          icon: (opt && opt.dataset.type) || 'minecraft:chest',
+          introduce: ($('#store-upload-introduce')?.value || '').trim(),
+          price,
+        },
+      });
+      toast(t('market.uploadSuccess'), 'ok');
+      loadStoreDetail(state.marketStoreDetail.store.id);
+      loadInventory();
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function buyStoreItem(id, count) {
+    if (!Number.isInteger(count) || count < 1) return toast(t('error.invalid_argument'), 'err');
+    try {
+      await api(`/api/market/stores/items/${encodeURIComponent(id)}/buy`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey() },
+        body: { count },
+      });
+      toast(t('market.storeBuySuccess'), 'ok');
+      loadStoreDetail(state.marketStoreDetail.store.id);
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function offshelfStoreItem(id) {
+    try {
+      await api(`/api/market/stores/items/${encodeURIComponent(id)}/offshelf`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey() },
+        body: {},
+      });
+      toast(t('market.offshelfSuccess'), 'ok');
+      loadStoreDetail(state.marketStoreDetail.store.id);
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function submitStoreReview(event) {
+    event.preventDefault();
+    const storeId = state.marketStoreDetail && state.marketStoreDetail.store ? state.marketStoreDetail.store.id : '';
+    if (!storeId) return;
+    const content = ($('#store-review-content')?.value || '').trim();
+    if (!content) return toast(t('error.invalid_argument'), 'err');
+    try {
+      await api(`/api/market/stores/${encodeURIComponent(storeId)}/reviews`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey() },
+        body: { rating: Number($('#store-review-rating')?.value || 5), content },
+      });
+      toast(t('market.reviewSuccess'), 'ok');
+      $('#store-review-content').value = '';
+      loadStoreDetail(storeId);
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function loadWanted() {
+    try {
+      const data = await api('/api/market/wanted');
+      state.marketWanted = data.orders || [];
+      if (state.page === 'market' && state.marketTab === 'wanted') renderWanted();
+    } catch (err) {
+      if (state.page === 'market') toast(errorText(err), 'err');
+    }
+  }
+  function renderWanted() {
+    const list = $('#wanted-list');
+    if (!list) return;
+    list.innerHTML = state.marketWanted.length
+      ? state.marketWanted
+          .map(
+            (order) => `<article class="item-card">
+<div class="item-top"><div class="item-tile">${glyph(glyphFor(order.itemName))}</div><div class="item-info"><div class="item-name">${esc(order.itemName)}</div><div class="item-by">${esc(order.buyerName)} · ${esc(money(order.unitPrice))} × ${esc(order.amountTotal - order.amountFilled)}</div></div></div>
+<div class="item-foot">
+<input class="input input-sm store-count" type="number" min="1" value="1" data-role="wanted-amount">
+<button class="btn btn-ghost btn-sm" type="button" data-wanted-fill="${esc(order.id)}">${esc(t('market.fill'))}</button>
+<button class="btn btn-ghost btn-sm" type="button" data-wanted-cancel="${esc(order.id)}">${esc(t('market.cancel'))}</button>
+</div>
+</article>`,
+          )
+          .join('')
+      : `<div class="empty">${esc(t('market.noWanted'))}</div>`;
+    $$('[data-wanted-fill]', list).forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const input = btn.parentElement.querySelector('[data-role="wanted-amount"]');
+        fillWanted(btn.dataset.wantedFill, Number(input ? input.value : 1));
+      }),
+    );
+    $$('[data-wanted-cancel]', list).forEach((btn) =>
+      btn.addEventListener('click', () => cancelWanted(btn.dataset.wantedCancel)),
+    );
+  }
+  async function submitCreateWanted(event) {
+    event.preventDefault();
+    const slotEl = $('#wanted-slot');
+    const opt = slotEl && slotEl.selectedOptions[0];
+    const slot = Number(slotEl ? slotEl.value : -1);
+    const name = ($('#wanted-name')?.value || '').trim() || (opt ? opt.dataset.name : '');
+    const unitPrice = Number(($('#wanted-price')?.value || '').trim());
+    const amount = Number(($('#wanted-amount')?.value || '').trim());
+    if (
+      !Number.isInteger(slot) ||
+      slot < 0 ||
+      !name ||
+      !Number.isInteger(unitPrice) ||
+      unitPrice < 1 ||
+      !Number.isInteger(amount) ||
+      amount < 1
+    )
+      return toast(t('error.invalid_argument'), 'err');
+    try {
+      await api('/api/market/wanted', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey() },
+        body: { slot, name, unitPrice, amount },
+      });
+      toast(t('market.wantedCreateSuccess'), 'ok');
+      loadWanted();
+      loadInventory();
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function fillWanted(id, amount) {
+    if (!Number.isInteger(amount) || amount < 1) return toast(t('error.invalid_argument'), 'err');
+    try {
+      await api(`/api/market/wanted/${encodeURIComponent(id)}/fill`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey() },
+        body: { amount },
+      });
+      toast(t('market.fillSuccess'), 'ok');
+      loadWanted();
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function cancelWanted(id) {
+    try {
+      await api(`/api/market/wanted/${encodeURIComponent(id)}/cancel`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey() },
+        body: {},
+      });
+      toast(t('market.cancelSuccess'), 'ok');
+      loadWanted();
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function loadAuctions() {
+    try {
+      const data = await api('/api/market/auctions');
+      state.marketAuctions = data.auctions || [];
+      if (state.page === 'market' && state.marketTab === 'auctions') renderAuctions();
+    } catch (err) {
+      if (state.page === 'market') toast(errorText(err), 'err');
+    }
+  }
+  function renderAuctions() {
+    const list = $('#auction-list');
+    if (!list) return;
+    list.innerHTML = state.marketAuctions.length
+      ? state.marketAuctions
+          .map(
+            (order) => `<article class="item-card">
+<div class="item-top"><div class="item-tile">${glyph(glyphFor(order.itemName))}</div><div class="item-info"><div class="item-name">${esc(order.itemName)}</div><div class="item-by">${esc(order.sellerName)} · ${esc(money(order.currentPrice || order.startPrice))} · ${esc(t('market.bids', order.bidCount))}</div></div></div>
+<div class="item-foot">
+<input class="input input-sm store-count" type="number" min="1" value="${esc(order.currentPrice || order.startPrice)}" data-role="bid-price">
+<button class="btn btn-ghost btn-sm" type="button" data-auction-bid="${esc(order.id)}">${esc(t('market.bid'))}</button>
+</div>
+</article>`,
+          )
+          .join('')
+      : `<div class="empty">${esc(t('market.noAuctions'))}</div>`;
+    $$('[data-auction-bid]', list).forEach((btn) =>
+      btn.addEventListener('click', () => {
+        const input = btn.parentElement.querySelector('[data-role="bid-price"]');
+        bidAuction(btn.dataset.auctionBid, Number(input ? input.value : 0));
+      }),
+    );
+  }
+  async function submitCreateAuction(event) {
+    event.preventDefault();
+    const slotEl = $('#auction-slot');
+    const opt = slotEl && slotEl.selectedOptions[0];
+    const slot = Number(slotEl ? slotEl.value : -1);
+    const name = ($('#auction-name')?.value || '').trim() || (opt ? opt.dataset.name : '');
+    const startPrice = Number(($('#auction-price')?.value || '').trim());
+    const durationSeconds = Number(($('#auction-duration')?.value || '').trim());
+    if (
+      !Number.isInteger(slot) ||
+      slot < 0 ||
+      !name ||
+      !Number.isInteger(startPrice) ||
+      startPrice < 1 ||
+      !Number.isInteger(durationSeconds) ||
+      durationSeconds < 60
+    )
+      return toast(t('error.invalid_argument'), 'err');
+    try {
+      await api('/api/market/auctions', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey() },
+        body: { slot, name, startPrice, durationSeconds },
+      });
+      toast(t('market.auctionCreateSuccess'), 'ok');
+      loadAuctions();
+      loadInventory();
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function bidAuction(id, price) {
+    if (!Number.isInteger(price) || price < 1) return toast(t('error.invalid_argument'), 'err');
+    try {
+      await api(`/api/market/auctions/${encodeURIComponent(id)}/bid`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idemKey() },
+        body: { price },
+      });
+      toast(t('market.bidSuccess'), 'ok');
+      loadAuctions();
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function submitQuote(event) {
+    event.preventDefault();
+    const item = ($('#quote-item')?.value || '').trim();
+    if (!item) return;
+    try {
+      const data = await api(`/api/market/quote?item=${encodeURIComponent(item)}`);
+      state.marketQuote = data;
+      renderQuote();
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  function renderQuote() {
+    const root = $('#quote-result');
+    if (!root) return;
+    const q = state.marketQuote;
+    if (!q) {
+      root.innerHTML = '';
+      return;
+    }
+    root.innerHTML = q.found
+      ? `<div class="card"><div class="card-body kv-list">
+<div class="kv"><span>${esc(t('market.quoteItem', q.item))}</span><b>${esc(money(q.lastPrice))}</b></div>
+<div class="kv"><span>7D</span><b>${esc(money(q.avg7d))}</b></div>
+<div class="kv"><span>30D</span><b>${esc(money(q.avg30d))} (${esc(money(q.min30d))} - ${esc(money(q.max30d))})</b></div>
+<div class="kv"><span>${esc(t('market.trades30d'))}</span><b>${esc(q.count30d)}</b></div>
+</div></div>`
+      : `<div class="empty">${esc(t('market.noQuote'))}</div>`;
+  }
+  async function loadReport() {
+    try {
+      const data = await api('/api/market/report?days=7');
+      state.marketReport = data;
+      if (state.page === 'market' && state.marketTab === 'quote') renderReport();
+    } catch (err) {
+      if (state.page === 'market') toast(errorText(err), 'err');
+    }
+  }
+  function renderReport() {
+    const root = $('#report-result');
+    if (!root) return;
+    const r = state.marketReport;
+    if (!r) {
+      root.innerHTML = '';
+      return;
+    }
+    const top = (rows) =>
+      (rows || [])
+        .map((row) => `<div class="kv"><span>${esc(row.name)}</span><b>${esc(money(row.value))}</b></div>`)
+        .join('') || `<div class="empty">${esc(t('common.empty'))}</div>`;
+    root.innerHTML = `<div class="card"><div class="card-body stack">
+<div class="kv-list">
+<div class="kv"><span>${esc(t('market.reportCount'))}</span><b>${esc(r.count)}</b></div>
+<div class="kv"><span>${esc(t('market.reportTurnover'))}</span><b>${esc(money(r.turnover))}</b></div>
+<div class="kv"><span>${esc(t('market.reportTax'))}</span><b>${esc(money(r.tax))}</b></div>
+<div class="kv"><span>${esc(t('market.reportSellers'))}</span><b>${esc(r.activeSellers)}</b></div>
+</div>
+<div class="card-sub">${esc(t('market.topVolume'))}</div>
+<div class="kv-list">${top(r.topVolume)}</div>
+<div class="card-sub">${esc(t('market.topTurnover'))}</div>
+<div class="kv-list">${top(r.topTurnover)}</div>
+</div></div>`;
   }
   function renderChat() {
     const view = $('#view');
@@ -1002,11 +1665,36 @@ ${avatar(entry.name)}
       body.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
     }
   }
+  async function renderNotices() {
+    const view = $('#view');
+    view.innerHTML = `${pageHead(t('notice.title'), t('notice.sub'))}<div class="stack" id="notice-list"><div class="empty">${esc(t('common.loading'))}</div></div>`;
+    try {
+      const data = await api('/api/notices');
+      state.notices = data.notices || [];
+      const list = $('#notice-list');
+      if (!list) return;
+      list.innerHTML = state.notices.length
+        ? state.notices
+            .map(
+              (item) => `<section class="card notice-card">
+<div class="card-head"><div><div class="card-title">${esc(item.title || item.id)}</div><div class="card-sub">${esc(t('notice.priority', item.priority || 0))}</div></div>${
+                item.popup ? `<span class="tag tag-green">${esc(t('notice.popup'))}</span>` : ''
+              }</div>
+<div class="card-body notice-content">${(item.content || []).map((line) => `<p>${esc(line)}</p>`).join('') || `<div class="empty">${esc(t('notice.emptyContent'))}</div>`}</div>
+</section>`,
+            )
+            .join('')
+        : `<div class="card"><div class="empty">${esc(t('notice.empty'))}</div></div>`;
+    } catch (err) {
+      const list = $('#notice-list');
+      if (list) list.innerHTML = `<div class="card"><div class="empty">${esc(errorText(err))}</div></div>`;
+    }
+  }
   function renderSettings() {
     const view = $('#view');
     const session = state.session;
     const modules = session.modules;
-    const rows = ['wallet', 'transfer', 'bank', 'market', 'chat']
+    const rows = ['wallet', 'transfer', 'bank', 'market', 'chat', 'notice']
       .map(
         (key) => `<div class="setting-row">
 <div class="setting-main"><div class="setting-label">${esc(t(`settings.module.${key}`))}</div></div>

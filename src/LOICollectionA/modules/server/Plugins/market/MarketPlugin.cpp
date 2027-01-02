@@ -639,6 +639,55 @@ namespace LOICollection::server::Plugins {
         return page;
     }
 
+    ll::Expected<std::vector<ListingSummary>> MarketPlugin::getListingsBySeller(const std::string& uuid) {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
+
+        auto rows = this->mImpl->item->getRows(FindMode::And, {
+            { ItemCol::player_uuid, uuid }
+        });
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
+
+        std::vector<ListingSummary> items;
+        items.reserve(rows->size());
+        for (const auto& [id, row] : rows.value()) {
+            ListingSummary item;
+            item.id = id;
+            item.name = MarketPluginDetail::fieldOf(row, "name");
+            item.icon = MarketPluginDetail::fieldOf(row, "icon");
+            item.introduce = MarketPluginDetail::fieldOf(row, "introduce");
+            item.sellerUuid = MarketPluginDetail::fieldOf(row, "player_uuid");
+            item.sellerName = MarketPluginDetail::fieldOf(row, "player_name", "Unknown");
+            item.price = SystemUtils::toLongLong(MarketPluginDetail::fieldOf(row, "score", "0"), 0);
+            item.quantity = MarketPluginDetail::parseQuantity(MarketPluginDetail::fieldOf(row, "data"));
+            item.timeNs = SystemUtils::toLongLong(id, 0);
+            items.push_back(std::move(item));
+        }
+
+        std::sort(items.begin(), items.end(), [](const ListingSummary& left, const ListingSummary& right) {
+            if (left.timeNs != right.timeNs)
+                return left.timeNs > right.timeNs;
+            return left.id > right.id;
+        });
+        return items;
+    }
+
+    ll::Expected<std::vector<std::pair<std::string, std::unordered_map<std::string, std::string>>>> MarketPlugin::getAllStores() {
+        if (!this->isValid())
+            return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));
+
+        auto rows = this->mImpl->mStore->stores().getRows();
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
+
+        std::vector<std::pair<std::string, std::unordered_map<std::string, std::string>>> stores;
+        stores.reserve(rows->size());
+        for (const auto& [id, row] : rows.value())
+            stores.emplace_back(id, row);
+        return stores;
+    }
+
     ll::Expected<bool> MarketPlugin::buyItem(Player& player, const std::string& id) {
         if (!this->isValid())
             return ll::makeErrorCodeError(makeErrorCode(MarketPluginErrorCode::Invalid));

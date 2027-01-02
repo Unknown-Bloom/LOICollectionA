@@ -9,6 +9,7 @@ TEST(WebStatusTest, CollectsBasicStatus) {
     EXPECT_EQ(status.nodeId, 7);
     EXPECT_EQ(status.onlinePlayers, 3);
     EXPECT_EQ(status.uptimeSeconds, 123);
+    EXPECT_EQ(status.clusterOnlineNodes, 1);
     EXPECT_TRUE(status.syncEnabled);
     EXPECT_GE(status.cpuPercent, 0.0);
     EXPECT_LE(status.cpuPercent, 100.0);

@@ -265,6 +265,14 @@ TEST_F(WebStoreTest, NodePresenceRouting) {
     ASSERT_TRUE(this->mStore->updateNodePresence(2, 1, { "uuid-a" }, 100).has_value());
     ASSERT_TRUE(this->mStore->updateNodePresence(3, 1, { "uuid-b" }, 120).has_value());
 
+    auto count = this->mStore->countOnlineNodes(90);
+    ASSERT_TRUE(count.has_value());
+    EXPECT_EQ(count.value(), 2);
+
+    auto staleCount = this->mStore->countOnlineNodes(110);
+    ASSERT_TRUE(staleCount.has_value());
+    EXPECT_EQ(staleCount.value(), 1);
+
     auto nodeA = this->mStore->findOnlineNode("uuid-a", 90);
     ASSERT_TRUE(nodeA.has_value());
     EXPECT_EQ(nodeA.value(), 2);
@@ -290,4 +298,8 @@ TEST_F(WebStoreTest, NodePresenceRouting) {
     auto deleted = this->mStore->findOnlineNode("uuid-b", 90);
     ASSERT_TRUE(deleted.has_value());
     EXPECT_EQ(deleted.value(), 0);
+
+    auto afterDelete = this->mStore->countOnlineNodes(90);
+    ASSERT_TRUE(afterDelete.has_value());
+    EXPECT_EQ(afterDelete.value(), 1);
 }

@@ -12,6 +12,7 @@ namespace LOICollection::server::Plugins {
         double memoryTotalMb = 0.0;
         long long uptimeSeconds = 0;
         int onlinePlayers = 0;
+        int clusterOnlineNodes = 1;
         bool syncEnabled = false;
     };
 

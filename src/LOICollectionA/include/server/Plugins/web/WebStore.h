@@ -103,6 +103,8 @@ namespace LOICollection::server::Plugins {
 
         LOICOLLECTION_A_NDAPI ll::Expected<long long> findOnlineNode(const std::string& uuid, long long minUpdatedAt);
 
+        LOICOLLECTION_A_NDAPI ll::Expected<int> countOnlineNodes(long long minUpdatedAt);
+
     private:
         bool isValid() const;
 

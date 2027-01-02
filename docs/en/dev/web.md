@@ -51,14 +51,31 @@ Responses are `{"ok":true,"data":...}` or `{"ok":false,"error":{"code":"...","me
 | POST | `/api/auth/bind` | Exchange bind code for session |
 | POST | `/api/auth/logout` | Log out current session |
 | GET | `/api/session` | Session info, module switches and frontend config |
-| GET | `/api/overview` | Balance, bank, rank, online count, recent 5 ledger entries |
+| GET | `/api/overview` | Balance, bank, rank, online count, recent 5 ledger entries and server status (node, player node, cluster online nodes, CPU/memory/uptime) |
 | GET | `/api/wallet/ledger?before=&limit=` | Ledger page; cursor is `(time_ns, id)` |
 | POST | `/api/wallet/transfer` | Transfer; requires `Idempotency-Key` |
 | GET | `/api/wallet/bank` | Bank principal and pending interest |
 | POST | `/api/wallet/bank/deposit` / `withdraw` | Bank operations; player must be online |
+| GET | `/api/notices` | Notice list (sorted by priority, with content and popup flag) |
 | GET | `/api/market/items?q=&sort=&before=&limit=` | Listing search, sort and pagination |
 | POST | `/api/market/items/:id/buy` | Buy listing; requires `Idempotency-Key`, item enters delivery queue |
+| GET | `/api/market/my/items` | Current player's listings |
+| POST | `/api/market/items` | List an inventory item; online + `Idempotency-Key` required |
+| POST | `/api/market/items/:id/offshelf` | Delist and return item; online + `Idempotency-Key` required |
+| GET | `/api/market/inventory` | Listable inventory items; player must be online |
 | GET | `/api/market/stores` | Store ranking snapshot |
+| GET | `/api/market/stores/all` | All stores |
+| GET | `/api/market/stores/:id/items` | Store detail and items |
+| POST/DELETE | `/api/market/stores` | Create/dissolve store; online + `Idempotency-Key` required |
+| POST | `/api/market/stores/items` | Upload store item; online + `Idempotency-Key` required |
+| POST | `/api/market/stores/items/:id/offshelf` / `buy` | Delist/buy store item; online + `Idempotency-Key` required |
+| GET/POST | `/api/market/stores/:id/reviews` | List approved reviews / add review; write requires online + `Idempotency-Key` |
+| GET/POST | `/api/market/wanted` | Wanted list / create wanted; write requires online + `Idempotency-Key` |
+| POST | `/api/market/wanted/:id/fill` / `cancel` | Fill/cancel wanted; online + `Idempotency-Key` required |
+| GET/POST | `/api/market/auctions` | Auction list / create auction; write requires online + `Idempotency-Key` |
+| POST | `/api/market/auctions/:id/bid` | Bid on auction; online + `Idempotency-Key` required |
+| GET | `/api/market/quote?item=` | Item quote |
+| GET | `/api/market/report?days=` | Market report with top volume/turnover |
 | GET | `/api/chat/history?before=&limit=` | In-memory chat history (since startup) |
 | POST | `/api/chat/messages` | Send global chat |
 | GET | `/api/ranking/wealth` / `stores` | Wealth and store rankings |
@@ -105,7 +122,7 @@ Transfers and purchases require `Idempotency-Key` (`[A-Za-z0-9_-]{8,64}`). State
 | `WebDelivery` | Queued web purchase items; `node_id` marks which node delivers on next join |
 | `WebNodePresence` | Online players and heartbeat per node, used to route purchases to the player's node |
 
-- The overview endpoint returns the current node id, the player's node id when online, CPU/memory usage, uptime and online count.
+- The overview endpoint returns the current node id, the player's node id when online, the cluster online server count (fixed to 1 when sync is disabled), CPU/memory usage, uptime and online count.
 - Web purchases target the player's current online node when known (local or via `WebNodePresence`), otherwise the node handling the request; only the node matching `node_id` delivers on player join.
 - `TimerManager` purges expired bind codes, sessions and idempotency records every 5 minutes, closing WebSocket connections for expired sessions.
 

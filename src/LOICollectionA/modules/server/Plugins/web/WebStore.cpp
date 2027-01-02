@@ -521,4 +521,25 @@ namespace LOICollection::server::Plugins {
 
         return bestNode;
     }
+
+    ll::Expected<int> WebStore::countOnlineNodes(long long minUpdatedAt) {
+        if (!this->isValid())
+            return ll::makeStringError("web store is not available");
+
+        std::lock_guard lock(this->mImpl->mutex);
+
+        auto rows = this->mImpl->presence->getRows();
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
+
+        int count = 0;
+        for (const auto& [key, row] : rows.value()) {
+            if (WebStoreDetail::longOf(row, "updated_at") < minUpdatedAt)
+                continue;
+            if (WebStoreDetail::longOf(row, "node_id") <= 0)
+                continue;
+            ++count;
+        }
+        return count;
+    }
 }
