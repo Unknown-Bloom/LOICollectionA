@@ -4,7 +4,7 @@
 
 #include "LOICollectionA/include/server/Plugins/web/WebController.h"
 
-#include "LOICollectionA/modules/server/Plugins/web/detail/WebControllers.h"
+#include "LOICollectionA/include/server/Plugins/web/detail/WebControllers.h"
 
 namespace LOICollection::server::Plugins {
     std::vector<std::shared_ptr<oatpp::web::server::api::ApiController>> createWebControllers(

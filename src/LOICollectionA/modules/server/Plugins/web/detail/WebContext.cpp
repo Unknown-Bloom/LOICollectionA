@@ -27,7 +27,7 @@
 #include "LOICollectionA/include/server/Plugins/web/WebServer.h"
 #include "LOICollectionA/include/server/Plugins/web/WebStore.h"
 
-#include "LOICollectionA/modules/server/Plugins/web/detail/WebSupport.h"
+#include "LOICollectionA/include/server/Plugins/web/detail/WebSupport.h"
 
 namespace LOICollection::server::Plugins::WebDetail {
     WebApiContext::WebApiContext(WebRuntime runtime, std::shared_ptr<ObjectMapper> mapper)

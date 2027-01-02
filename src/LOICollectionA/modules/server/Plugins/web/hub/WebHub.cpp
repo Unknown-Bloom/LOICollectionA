@@ -20,7 +20,7 @@
 
 #include "LOICollectionA/include/server/Plugins/web/WebHub.h"
 
-#include "LOICollectionA/modules/server/Plugins/web/detail/WebText.h"
+#include "LOICollectionA/include/server/Plugins/web/detail/WebText.h"
 
 namespace LOICollection::server::Plugins {
     namespace WebHubDetail {

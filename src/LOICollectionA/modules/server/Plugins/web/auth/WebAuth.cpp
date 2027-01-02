@@ -19,7 +19,7 @@
 #include "LOICollectionA/include/server/Plugins/web/WebStore.h"
 #include "LOICollectionA/include/server/Plugins/web/WebAuth.h"
 
-#include "LOICollectionA/modules/server/Plugins/web/detail/WebText.h"
+#include "LOICollectionA/include/server/Plugins/web/detail/WebText.h"
 
 namespace LOICollection::server::Plugins {
     namespace WebAuthDetail {

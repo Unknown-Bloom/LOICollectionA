@@ -10,7 +10,7 @@
 
 #include "LOICollectionA/include/server/Plugins/web/WebServer.h"
 
-#include "LOICollectionA/modules/server/Plugins/web/detail/WebText.h"
+#include "LOICollectionA/include/server/Plugins/web/detail/WebText.h"
 
 namespace LOICollection::server::Plugins {
     namespace WebAssetDetail {

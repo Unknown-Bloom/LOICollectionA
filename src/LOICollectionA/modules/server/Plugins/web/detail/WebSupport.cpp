@@ -20,7 +20,7 @@
 #include "LOICollectionA/include/server/Plugins/web/WebServer.h"
 #include "LOICollectionA/include/server/Plugins/web/WebStore.h"
 
-#include "LOICollectionA/modules/server/Plugins/web/detail/WebSupport.h"
+#include "LOICollectionA/include/server/Plugins/web/detail/WebSupport.h"
 
 namespace LOICollection::server::Plugins::WebDetail {
     std::string headerOf(const std::shared_ptr<IncomingRequest>& request, const char* name) {
