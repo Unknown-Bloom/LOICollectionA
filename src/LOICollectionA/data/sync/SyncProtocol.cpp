@@ -564,7 +564,8 @@ namespace LOICollection::data::sync {
         detail::ProtocolReader reader(body);
         std::uint32_t rawType = 0;
         FrameData frame;
-        if (!reader.u32(rawType) || rawType > static_cast<std::uint32_t>(MessageType::IdentityAnnounce))
+        if (!reader.u32(rawType) || rawType == 0
+            || rawType > static_cast<std::uint32_t>(MessageType::IdentityAnnounce))
             return ll::makeStringError("invalid frame type");
         frame.type = static_cast<MessageType>(rawType);
         if (!reader.bytes(frame.payload) || !reader.done())

@@ -135,6 +135,8 @@ if (!converged)
 
 Scale cases run as a node-count matrix named with `Slow` (such as `TenNodesSlowConvergeWithinBudget`, `TwentyNodesSlowConvergeWithinBudget`, and `ThirtyNodesSlowConvergeWithinBudget`) and assert virtual-time and `net.send` message budgets for connection and write phases. They run by default; skip the slow group locally with `--gtest_filter=-*Slow*` when needed.
 
+Deterministic fuzzing for protocol and frame paths lives in `tests/common/data/sync/SyncFuzzTest.cpp`, covering mutation of handshake, `SyncMessage`, change-set and table-schema, batch-envelope and pack codecs, `SecureSession` rejection of tampered, truncated and replayed frames, and snapshot manifest signature plus Merkle proof verification.
+
 Notes:
 
 - Helper functions and types in test files must use globally unique names (prefer a test-file or `sandbox_*` prefix); do not rely on anonymous namespaces because `c++.unity_build` merges translation units.

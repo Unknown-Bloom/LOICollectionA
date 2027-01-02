@@ -179,21 +179,22 @@ This is not a theoretical risk but a bug that already happened: commit `ba5278e`
 
 ## Fuzzing
 
-`tests/common/frontend/FuzzTest.cpp` folds a **deterministic** fuzz harness into the ordinary gtest suite, with no extra tooling:
+`tests/common/frontend/FuzzTest.cpp` and `tests/common/data/sync/SyncFuzzTest.cpp` fold **deterministic** fuzz harnesses into the ordinary gtest suite, with no extra tooling:
 
 - Mutation tests: random byte insertions, deletions, overwrites and splices of corpus sources are fed through the lexer, parser, component expander and semantic analyzer
 - Token soup: random token strings are fed straight into the frontend
 - Serializer tests: serialized `.lcp` packages are corrupted byte by byte and must be rejected cleanly on deserialization
+- Sync protocol and frames: handshake, plain frames and `SyncMessage`, change sets and table schemas, batch envelopes and packs are mutated and fed random byte soups; `SecureSession` must reject tampered, truncated, replayed and out-of-order frames, and snapshot manifest signatures plus Merkle proofs must reject tampering
 
-Every input must terminate, never crash, and stay inside a per-input time budget of `250ms` — so parser DoS regressions fail the suite instead of reaching a live server.
+Every frontend input must terminate, never crash, and stay inside a per-input time budget of `250ms` — so parser DoS regressions fail the suite instead of reaching a live server. The sync protocol harness likewise requires every mutated input to return safely without crashing and to round-trip through canonical re-encoding and decoding whenever decoding succeeds.
 
-The generators are seeded (for example `0x5DEECE66D`), so a failure is always reproducible. The default round count comes from `constexpr auto kFuzzRounds = std::size_t{2000};` in `FuzzTest.cpp`; to raise the iteration count temporarily, edit that constant and rebuild.
+The generators are seeded (for example `0x5DEECE66D`), so a failure is always reproducible. Default round counts come from fixed source constants (in the frontend harness, `constexpr auto kFuzzRounds = std::size_t{2000};` in `FuzzTest.cpp`); to raise an iteration count temporarily, edit the corresponding constant and rebuild.
 
 > [!NOTE]
 > The harness is intentionally deterministic rather than coverage-guided: the whole suite is compiled into the plugin and driven by the `ServerStartedEvent` listener, which rules out sanitizer/process-based fuzzers such as libFuzzer.
 
 > [!WARNING]
-> The existing fuzz harness covers only the single file `tests/common/frontend/FuzzTest.cpp` and its round count is fixed. It does **not** read any environment variable — changing the iteration count requires editing the source constant.
+> The deterministic fuzz harnesses cover `tests/common/frontend/FuzzTest.cpp` and `tests/common/data/sync/SyncFuzzTest.cpp`; round counts are fixed source constants. They do **not** read any environment variable — changing the iteration count requires editing the corresponding source constant.
 
 ## CI status
 

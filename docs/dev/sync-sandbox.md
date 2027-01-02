@@ -135,6 +135,8 @@ if (!converged)
 
 规模用例按节点数矩阵运行并以 `Slow` 命名（如 `TenNodesSlowConvergeWithinBudget`、`TwentyNodesSlowConvergeWithinBudget`、`ThirtyNodesSlowConvergeWithinBudget`），断言连接与写入阶段的虚拟时间上限和 `net.send` 消息数上限。这些用例默认执行；如需在本地跳过慢速组，可使用 `--gtest_filter=-*Slow*`。
 
+协议与帧路径的确定性模糊测试位于 `tests/common/data/sync/SyncFuzzTest.cpp`，覆盖握手、`SyncMessage`、变更集与表结构、批处理与 pack 的编解码变异，`SecureSession` 的篡改 / 截断 / 重放帧拒绝，以及快照 manifest 签名与 Merkle proof 校验。
+
 注意事项：
 
 - 测试辅助函数与类型需要使用全局唯一命名（推荐带测试文件或 `sandbox_*` 前缀），不要依赖匿名命名空间，以适配 `c++.unity_build` 的合并翻译单元。

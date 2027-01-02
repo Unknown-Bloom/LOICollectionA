@@ -180,21 +180,22 @@ tests/
 
 ## 模糊测试
 
-`tests/common/frontend/FuzzTest.cpp` 把一套**确定性**的模糊测试并入常规 gtest，无需额外工具链：
+`tests/common/frontend/FuzzTest.cpp` 与 `tests/common/data/sync/SyncFuzzTest.cpp` 把**确定性**的模糊测试并入常规 gtest，无需额外工具链：
 
 - 变异测试：把语料库中的源码做随机字节插入 / 删除 / 覆写 / 拼接，喂给词法、语法、组件展开与语义分析
 - token 汤：把随机 token 串直接喂给前端
 - 序列化测试：把序列化后的 `.lcp` 包按字节破坏后重新反序列化，必须干净地拒绝
+- 同步协议与帧：对握手、明文帧与 `SyncMessage`、变更集 / 表结构、批处理与 pack 编码做随机变异与随机字节汤，验证 `SecureSession` 拒绝篡改、截断、重放与乱序帧，并校验快照 manifest 签名与 Merkle proof 篡改
 
-每个输入都必须终止、不崩溃，且不超过 `250ms` 的单输入时间预算——因此解析器 DoS 类回归会直接让测试失败，而不是带到线上服务器。
+前端模糊测试的每个输入都必须终止、不崩溃，且不超过 `250ms` 的单输入时间预算——因此解析器 DoS 类回归会直接让测试失败，而不是带到线上服务器。同步协议模糊测试同样要求每个变异输入安全返回且不崩溃，成功解码时必须能完成规范化重新编码与再次解码。
 
-生成器带固定种子（如 `0x5DEECE66D`），失败必然可复现。默认轮数由 `FuzzTest.cpp` 中的 `constexpr auto kFuzzRounds = std::size_t{2000};` 决定；想临时加大迭代次数，直接修改该常量后重新构建即可。
+生成器带固定种子（如 `0x5DEECE66D`），失败必然可复现。默认轮数来自源码中的固定常量（前端为 `FuzzTest.cpp` 的 `constexpr auto kFuzzRounds = std::size_t{2000};`）；想临时加大迭代次数，直接修改对应常量后重新构建即可。
 
 > [!NOTE]
 > 模糊测试刻意使用确定性生成而非覆盖率引导：整套测试被编译进插件并由 `ServerStartedEvent` 事件驱动，无法使用 libFuzzer 这类依赖 sanitizer 与独立进程的方案。
 
 > [!WARNING]
-> 现有的模糊测试只覆盖 `tests/common/frontend/FuzzTest.cpp` 一个文件，且轮数固定。它**不**读取任何环境变量——修改迭代次数需要改动源码常量。
+> 现有的确定性模糊测试覆盖 `tests/common/frontend/FuzzTest.cpp` 与 `tests/common/data/sync/SyncFuzzTest.cpp`，轮数均为源码内的固定常量。它们**不**读取任何环境变量——修改迭代次数需要改动对应源码常量。
 
 ## 持续集成现状
 
