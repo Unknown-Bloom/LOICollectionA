@@ -24,8 +24,7 @@ namespace LOICollection::data::sync::service_detail {
             void cancel() override {
                 std::lock_guard lock(this->mMutex);
                 this->mCancelled = true;
-                asio::error_code ec;
-                this->mTimer.cancel(ec);
+                this->mTimer.cancel();
             }
 
         private:
