@@ -39,7 +39,6 @@ class WebPurchaseData : public oatpp::DTO {
     DTO_FIELD(Int64, price);
     DTO_FIELD(Int64, balance);
     DTO_FIELD(Boolean, queued) = true;
-    DTO_FIELD(Int64, nodeId);
 };
 
 class WebPurchaseResponse : public oatpp::DTO {

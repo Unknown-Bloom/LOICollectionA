@@ -260,7 +260,7 @@ TimeFold 表以 `@timefold:<名称>` 登记到同步层，行键为分桶键。�
         { "NodeId": 1, "Address": "127.0.0.1", "Port": 0, "PublicKey": "" }
     ],
     "Datasets": [
-        "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa", "data:web"
+        "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"
     ],
     "Tree": { "MaxDepth": 3, "MaxChildren": 8 },
     "Election": {

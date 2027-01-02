@@ -114,7 +114,7 @@ a {
 }
 .bind-card {
   width: 100%;
-  max-width: 392px;
+  max-width: 552px;
   text-align: center;
   animation: rise 0.34s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
@@ -170,7 +170,9 @@ code {
   margin: 24px 0 0;
 }
 .code-box {
-  width: 48px;
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 48px;
   height: 56px;
   border: 1px solid var(--line-strong);
   border-radius: 12px;
@@ -2169,8 +2171,9 @@ code {
     gap: 6px;
   }
   .code-box {
-    width: 44px;
+    max-width: 44px;
     height: 52px;
+    font-size: 19px;
   }
 }
 .actions {

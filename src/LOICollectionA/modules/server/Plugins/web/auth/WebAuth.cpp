@@ -24,6 +24,8 @@
 namespace LOICollection::server::Plugins {
     namespace WebAuthDetail {
         constexpr const char* kBindAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        constexpr std::size_t kBindCodeLength = 10;
+        constexpr long long kBindLockSeconds = 900;
 
         void ensureSodium() {
             static const bool ready = sodium_init() >= 0;
@@ -110,11 +112,11 @@ namespace LOICollection::server::Plugins {
     std::string WebAuth::generateBindCode() {
         WebAuthDetail::ensureSodium();
 
-        unsigned char bytes[6];
+        unsigned char bytes[WebAuthDetail::kBindCodeLength];
         randombytes_buf(bytes, sizeof(bytes));
 
         std::string code;
-        code.reserve(6);
+        code.reserve(WebAuthDetail::kBindCodeLength);
         for (unsigned char byte : bytes)
             code.push_back(WebAuthDetail::kBindAlphabet[byte & 31]);
 
@@ -146,7 +148,7 @@ namespace LOICollection::server::Plugins {
     }
 
     bool WebAuth::isValidBindCode(const std::string& code) {
-        if (code.size() != 6)
+        if (code.size() != WebAuthDetail::kBindCodeLength)
             return false;
 
         for (char c : code) {
@@ -248,11 +250,43 @@ namespace LOICollection::server::Plugins {
         return cookie;
     }
 
-    ll::Expected<WebAuth::BindResult> WebAuth::bind(const std::string& code, long long now) {
+    ll::Expected<WebAuth::BindResult> WebAuth::bind(const std::string& code, const std::string& clientKey, long long now) {
         if (!this->mImpl->store)
             return ll::makeErrorCodeError(makeErrorCode(WebAuthErrorCode::Invalid));
 
         WebAuthDetail::ensureSodium();
+
+        std::string attemptKey = clientKey.empty() ? std::string{} : "bind:" + hashSecret(clientKey);
+        if (!attemptKey.empty()) {
+            auto attempt = this->mImpl->store->getBindAttempt(attemptKey);
+            if (!attempt.has_value())
+                return ll::Unexpected(attempt.error());
+            if (attempt->lockedUntil > now)
+                return ll::makeErrorCodeError(makeErrorCode(WebAuthErrorCode::Locked));
+        }
+
+        auto recordFailure = [this, &attemptKey, now]() -> void {
+            if (attemptKey.empty())
+                return;
+
+            auto stored = this->mImpl->store->getBindAttempt(attemptKey);
+            if (!stored.has_value())
+                return;
+
+            WebBindAttempt attempt = stored.value();
+            if (attempt.lockedUntil > 0 && attempt.lockedUntil <= now) {
+                attempt.lockedUntil = 0;
+                attempt.failures = 0;
+            }
+
+            ++attempt.failures;
+            if (attempt.failures >= std::max(1, this->mImpl->options.BindCodeMaxAttempts)) {
+                attempt.failures = 0;
+                attempt.lockedUntil = now + WebAuthDetail::kBindLockSeconds;
+            }
+            attempt.updatedAt = now;
+            static_cast<void>(this->mImpl->store->setBindAttempt(attempt));
+        };
 
         std::string normalized = normalizeCode(code);
         if (!isValidBindCode(normalized))
@@ -263,18 +297,24 @@ namespace LOICollection::server::Plugins {
         auto stored = this->mImpl->store->getBindCode(codeHash);
         if (!stored.has_value())
             return ll::Unexpected(stored.error());
-        if (!stored->has_value())
+        if (!stored->has_value()) {
+            recordFailure();
             return ll::makeErrorCodeError(makeErrorCode(WebAuthErrorCode::Unauthorized));
+        }
 
         WebBindCode record = stored.value().value();
         if (record.expireAt > 0 && record.expireAt <= now) {
             static_cast<void>(this->mImpl->store->deleteBindCode(codeHash));
+            recordFailure();
             return ll::makeErrorCodeError(makeErrorCode(WebAuthErrorCode::Unauthorized));
         }
 
         auto removed = this->mImpl->store->deleteBindCode(codeHash);
         if (!removed.has_value())
             return ll::Unexpected(removed.error());
+
+        if (!attemptKey.empty())
+            static_cast<void>(this->mImpl->store->clearBindAttempt(attemptKey));
 
         std::string token = generateToken();
         WebSession session;
@@ -284,6 +324,7 @@ namespace LOICollection::server::Plugins {
         session.createdAt = now;
         session.expireAt = now + static_cast<long long>(std::max(1, this->mImpl->options.SessionTtlHours)) * 3600LL;
         session.lastSeenAt = now;
+        session.admin = record.admin;
 
         auto evicted = this->mImpl->store->createSession(session, this->mImpl->options.MaxSessionsPerPlayer);
         if (!evicted.has_value())

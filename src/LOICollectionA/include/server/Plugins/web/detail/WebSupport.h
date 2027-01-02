@@ -77,11 +77,7 @@ namespace LOICollection::server::Plugins::WebDetail {
 
     LOICOLLECTION_A_API void saveIdempotencyResponse(observer<WebStore> store, const std::string& key, const std::string& response);
 
-    LOICOLLECTION_A_NDAPI std::string randomDeliveryId();
-
     LOICOLLECTION_A_NDAPI long long localNodeId(const WebRuntime& runtime);
-
-    LOICOLLECTION_A_NDAPI long long resolvePlayerNode(const WebRuntime& runtime, const std::string& uuid);
 
     LOICOLLECTION_A_NDAPI std::string resolvePlayerUuid(const std::string& name);
 

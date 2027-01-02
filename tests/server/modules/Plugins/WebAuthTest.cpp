@@ -83,9 +83,9 @@ TEST_F(WebAuthTest, ValidationHelpers) {
     EXPECT_EQ(WebAuth::sanitizeText("abc", -1), "");
 
     std::string code = WebAuth::generateBindCode();
-    EXPECT_EQ(code.size(), 6u);
+    EXPECT_EQ(code.size(), 10u);
     EXPECT_TRUE(WebAuth::isValidBindCode(code));
-    EXPECT_EQ(WebAuth::normalizeCode(" ab2cde ").size(), 6u);
+    EXPECT_EQ(WebAuth::normalizeCode(" ab2cdefghj "), "AB2CDEFGHJ");
 
     std::string token = WebAuth::generateToken();
     EXPECT_EQ(token.size(), 43u);
@@ -103,13 +103,13 @@ TEST_F(WebAuthTest, BindAndSessionFlow) {
     std::string code = WebAuth::generateBindCode();
     ASSERT_TRUE(this->mStore->createBindCode(WebAuth::hashSecret(code), "uuid-1", "alice", now + 300, now).has_value());
 
-    auto bound = this->mAuth->bind(code, now);
+    auto bound = this->mAuth->bind(code, "127.0.0.1", now);
     ASSERT_TRUE(bound.has_value()) << bound.error().message();
     EXPECT_EQ(bound->session.uuid, "uuid-1");
     EXPECT_EQ(bound->session.name, "alice");
     EXPECT_EQ(bound->session.expireAt, now + 72 * 3600);
 
-    auto reused = this->mAuth->bind(code, now);
+    auto reused = this->mAuth->bind(code, "127.0.0.1", now);
     EXPECT_FALSE(reused.has_value());
 
     auto authenticated = this->mAuth->authenticate(bound->token, now + 10);
@@ -129,8 +129,37 @@ TEST_F(WebAuthTest, BindRejectsExpiredCode) {
     std::string code = WebAuth::generateBindCode();
     ASSERT_TRUE(this->mStore->createBindCode(WebAuth::hashSecret(code), "uuid-1", "alice", now + 10, now).has_value());
 
-    auto bound = this->mAuth->bind(code, now + 20);
+    auto bound = this->mAuth->bind(code, "127.0.0.1", now + 20);
     EXPECT_FALSE(bound.has_value());
+}
+
+TEST_F(WebAuthTest, PersistentLockoutAndAdminFlag) {
+    long long now = 1000;
+    std::string code = WebAuth::generateBindCode();
+    ASSERT_TRUE(this->mStore->createBindCode(WebAuth::hashSecret(code), "uuid-admin", "admin", now + 300, now, true).has_value());
+
+    for (int i = 0; i < 5; ++i) {
+        auto failed = this->mAuth->bind("AAAAAAAAAA", "10.0.0.9", now);
+        ASSERT_FALSE(failed.has_value());
+        EXPECT_EQ(failed.error().as<ll::ErrorCodeError>().ec, WebAuth::makeErrorCode(WebAuthErrorCode::Unauthorized));
+    }
+
+    auto locked = this->mAuth->bind(code, "10.0.0.9", now + 10);
+    ASSERT_FALSE(locked.has_value());
+    EXPECT_EQ(locked.error().as<ll::ErrorCodeError>().ec, WebAuth::makeErrorCode(WebAuthErrorCode::Locked));
+
+    auto other = this->mAuth->bind(code, "10.0.0.10", now + 10);
+    ASSERT_TRUE(other.has_value()) << other.error().message();
+    EXPECT_TRUE(other->session.admin);
+
+    auto stored = this->mStore->getSession(other->session.tokenHash);
+    ASSERT_TRUE(stored.has_value());
+    ASSERT_TRUE(stored->has_value());
+    EXPECT_TRUE(stored->value().admin);
+
+    auto afterExpiry = this->mAuth->bind("AAAAAAAAAA", "10.0.0.9", now + 1000);
+    ASSERT_FALSE(afterExpiry.has_value());
+    EXPECT_NE(afterExpiry.error().as<ll::ErrorCodeError>().ec, WebAuth::makeErrorCode(WebAuthErrorCode::Locked));
 }
 
 TEST_F(WebAuthTest, HostAndOriginChecks) {

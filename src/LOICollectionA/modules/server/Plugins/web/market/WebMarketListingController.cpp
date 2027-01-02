@@ -24,6 +24,7 @@
 #include "LOICollectionA/utils/core/SystemUtils.h"
 
 #include "LOICollectionA/include/server/Plugins/WebPlugin.h"
+#include "LOICollectionA/include/server/Plugins/PlayerDelivery.h"
 #include "LOICollectionA/include/server/Plugins/market/MarketPlugin.h"
 #include "LOICollectionA/include/server/Plugins/wallet/WalletPlugin.h"
 
@@ -287,6 +288,10 @@ namespace LOICollection::server::Plugins::WebDetail {
                         discardIdempotency(runtime.store.get(), key);
                         return dispatchError(403, "module_disabled", "Market module is disabled");
                     }
+                    if (!runtime.delivery) {
+                        discardIdempotency(runtime.store.get(), key);
+                        return dispatchError(503, "delivery_unavailable", "Player delivery is unavailable");
+                    }
 
                     auto purchased = market->buyListingHeadless(uuid, name, id);
                     if (!purchased.has_value()) {
@@ -295,29 +300,23 @@ namespace LOICollection::server::Plugins::WebDetail {
                     }
 
                     const auto& purchase = purchased.value();
-                    long long targetNode = resolvePlayerNode(runtime, uuid);
-                    if (targetNode <= 0)
-                        targetNode = localNodeId(runtime);
 
-                    std::string deliveryId = randomDeliveryId();
-                    WebDelivery delivery;
-                    delivery.id = deliveryId;
+                    PlayerDelivery delivery;
                     delivery.uuid = uuid;
                     delivery.name = name;
-                    delivery.itemData = purchase.itemData;
+                    delivery.type = "market_item";
+                    delivery.data = purchase.itemData;
                     delivery.source = id;
                     delivery.createdAt = now;
-                    delivery.nodeId = targetNode;
 
-                    if (runtime.store) {
-                        auto queued = runtime.store->enqueueDelivery(delivery);
-                        if (!queued.has_value()) {
-                            if (runtime.plugin && runtime.plugin->getLogger())
-                                queued.error().log(*runtime.plugin->getLogger());
-                            discardIdempotency(runtime.store.get(), key);
-                            return dispatchError(500, "internal_error", "Internal error");
-                        }
+                    auto queued = runtime.delivery->enqueue(std::move(delivery));
+                    if (!queued.has_value()) {
+                        if (runtime.plugin && runtime.plugin->getLogger())
+                            queued.error().log(*runtime.plugin->getLogger());
+                        discardIdempotency(runtime.store.get(), key);
+                        return dispatchError(500, "internal_error", "Internal error");
                     }
+                    std::string deliveryId = queued.value();
 
                     long long balance = 0;
                     if (auto value = wallet->getBalance(uuid); value.has_value())
@@ -329,7 +328,6 @@ namespace LOICollection::server::Plugins::WebDetail {
                     data->price = purchase.price;
                     data->balance = balance;
                     data->queued = true;
-                    data->nodeId = targetNode;
 
                     auto response = WebPurchaseResponse::createShared();
                     response->ok = true;
@@ -344,14 +342,13 @@ namespace LOICollection::server::Plugins::WebDetail {
                             { "itemName", purchase.itemName },
                             { "price", purchase.price },
                             { "time", now },
-                            { "nodeId", targetNode },
                         };
                         runtime.hub->sendToUuid(uuid, "delivery.queued", event.dump());
                     }
 
                     if (runtime.plugin && runtime.plugin->getLogger())
-                        runtime.plugin->getLogger()->info("Web market purchase: buyer={} listing={} item={} price={} delivery={} node={}",
-                            name, id, purchase.itemName, purchase.price, deliveryId, targetNode);
+                        runtime.plugin->getLogger()->info("Web market purchase: buyer={} listing={} item={} price={} delivery={}",
+                            name, id, purchase.itemName, purchase.price, deliveryId);
 
                     return dispatchBody(std::move(responseBody));
                 });

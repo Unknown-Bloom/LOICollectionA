@@ -129,8 +129,18 @@ namespace LOICollection::server::Plugins::WebDetail {
 
                 std::string code = toStd(dto->code);
                 long long now = SystemUtils::getEpochSeconds();
-                auto bound = runtime.auth->bind(code, now);
+                auto bound = runtime.auth->bind(code, ip, now);
                 if (!bound.has_value()) {
+                    if (runtime.store) {
+                        static_cast<void>(runtime.store->appendAudit(WebAuditEntry{
+                            .time = now,
+                            .actorUuid = {},
+                            .actorName = {},
+                            .action = "auth.bind_failed",
+                            .target = ip,
+                            .detail = bound.error().message(),
+                        }));
+                    }
                     if (runtime.plugin && runtime.plugin->getLogger())
                         runtime.plugin->getLogger()->warn("Web bind failed from {}", ip);
                     return this->context.failAuth(bound.error());
@@ -141,6 +151,16 @@ namespace LOICollection::server::Plugins::WebDetail {
                     for (const auto& evicted : result.evicted)
                         runtime.hub->disconnectSession(evicted);
                 }
+                if (runtime.store) {
+                    static_cast<void>(runtime.store->appendAudit(WebAuditEntry{
+                        .time = now,
+                        .actorUuid = result.session.uuid,
+                        .actorName = result.session.name,
+                        .action = "auth.bind",
+                        .target = "web",
+                        .detail = result.session.admin ? std::string("admin") : std::string("player"),
+                    }));
+                }
 
                 auto player = WebPlayer::createShared();
                 player->uuid = result.session.uuid.c_str();
@@ -148,6 +168,7 @@ namespace LOICollection::server::Plugins::WebDetail {
 
                 auto data = WebBindData::createShared();
                 data->player = player;
+                data->admin = result.session.admin;
                 data->expiresAt = result.session.expireAt;
 
                 auto responseDto = WebBindResponse::createShared();
@@ -178,6 +199,16 @@ namespace LOICollection::server::Plugins::WebDetail {
 
                 if (runtime.hub)
                     runtime.hub->disconnectSession(tokenHash);
+                if (runtime.store) {
+                    static_cast<void>(runtime.store->appendAudit(WebAuditEntry{
+                        .time = SystemUtils::getEpochSeconds(),
+                        .actorUuid = auth.value().session.uuid,
+                        .actorName = auth.value().session.name,
+                        .action = "auth.logout",
+                        .target = auth.value().session.uuid,
+                        .detail = {},
+                    }));
+                }
 
                 const Config::C_Web& options = runtime.config.ServerConfig.Plugins.Web;
                 auto empty = WebEmptyResponse::createShared();
@@ -225,6 +256,7 @@ namespace LOICollection::server::Plugins::WebDetail {
 
                 auto data = WebSessionData::createShared();
                 data->player = player;
+                data->admin = session.admin;
                 data->online = runtime.plugin ? runtime.plugin->isPlayerOnline(session.uuid) : false;
                 data->expiresAt = session.expireAt;
                 data->modules = modules;

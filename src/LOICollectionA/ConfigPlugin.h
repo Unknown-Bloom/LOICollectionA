@@ -415,7 +415,7 @@ namespace Config {
         int MaxHlcSkewMs = 60000;
         std::vector<C_DatabaseSyncNode> Nodes{};
         std::vector<std::string> Datasets{
-            "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa", "data:web"
+            "data:settings", "data:blacklist", "data:mute", "data:chat", "data:market", "data:statistics", "data:tpa"
         };
         C_DatabaseSyncTree Tree;
         C_DatabaseSyncElection Election;

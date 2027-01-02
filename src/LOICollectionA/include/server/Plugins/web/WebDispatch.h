@@ -26,7 +26,7 @@ namespace LOICollection::server::Plugins {
 
     class WebDispatch {
     public:
-        explicit WebDispatch(int timeoutMs);
+        explicit WebDispatch(int timeoutMs, std::size_t maxPending = 256);
 
         ~WebDispatch();
 

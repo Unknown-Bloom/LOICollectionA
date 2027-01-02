@@ -230,12 +230,6 @@ namespace LOICollection::server::Plugins::WebDetail {
                         runtime.plugin ? runtime.plugin->getUptimeSeconds() : 0,
                         runtime.config.ServerConfig.DatabaseSync.Enabled
                     );
-                    payload.server.playerNodeId = resolvePlayerNode(runtime, uuid);
-                    if (runtime.config.ServerConfig.DatabaseSync.Enabled && runtime.store) {
-                        auto nodes = runtime.store->countOnlineNodes(SystemUtils::getEpochSeconds() - 30);
-                        if (nodes.has_value())
-                            payload.server.clusterOnlineNodes = std::max(1, nodes.value());
-                    }
                     return dispatchPayload(std::move(payload));
                 });
                 return nullptr;
@@ -258,14 +252,12 @@ namespace LOICollection::server::Plugins::WebDetail {
 
                 auto server = WebServerStatusData::createShared();
                 server->nodeId = payload.server.nodeId;
-                server->playerNodeId = payload.server.playerNodeId;
                 server->cpuPercent = payload.server.cpuPercent;
                 server->memoryPercent = payload.server.memoryPercent;
                 server->memoryUsedMb = payload.server.memoryUsedMb;
                 server->memoryTotalMb = payload.server.memoryTotalMb;
                 server->uptimeSeconds = payload.server.uptimeSeconds;
                 server->onlinePlayers = payload.server.onlinePlayers;
-                server->clusterOnlineNodes = payload.server.clusterOnlineNodes;
                 server->syncEnabled = payload.server.syncEnabled;
 
                 auto data = WebOverviewData::createShared();

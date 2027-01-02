@@ -98,6 +98,8 @@ namespace LOICollection::server::Plugins {
     private:
         WebPlugin();
 
+        struct RevokeOperation;
+
         void registeryCommand();
         void listenEvent();
         void unlistenEvent();

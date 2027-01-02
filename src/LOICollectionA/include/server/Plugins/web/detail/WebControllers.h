@@ -46,6 +46,11 @@ namespace LOICollection::server::Plugins {
             std::shared_ptr<oatpp::data::mapping::ObjectMapper> mapper
         );
 
+        LOICOLLECTION_A_NDAPI std::shared_ptr<oatpp::web::server::api::ApiController> createWebAdminController(
+            WebRuntime runtime,
+            std::shared_ptr<oatpp::data::mapping::ObjectMapper> mapper
+        );
+
         LOICOLLECTION_A_NDAPI std::shared_ptr<oatpp::web::server::api::ApiController> createWebStaticController(
             WebRuntime runtime,
             std::shared_ptr<oatpp::data::mapping::ObjectMapper> mapper

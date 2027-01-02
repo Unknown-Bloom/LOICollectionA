@@ -10,14 +10,12 @@
 class WebServerStatusData : public oatpp::DTO {
     DTO_INIT(WebServerStatusData, DTO)
     DTO_FIELD(Int64, nodeId);
-    DTO_FIELD(Int64, playerNodeId);
     DTO_FIELD(Float64, cpuPercent);
     DTO_FIELD(Float64, memoryPercent);
     DTO_FIELD(Float64, memoryUsedMb);
     DTO_FIELD(Float64, memoryTotalMb);
     DTO_FIELD(Int64, uptimeSeconds);
     DTO_FIELD(Int32, onlinePlayers);
-    DTO_FIELD(Int32, clusterOnlineNodes);
     DTO_FIELD(Boolean, syncEnabled) = false;
 };
 

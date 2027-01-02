@@ -15,6 +15,8 @@
 #include "LOICollectionA/base/Macro.h"
 #include "LOICollectionA/base/Ownership.h"
 
+#include "LOICollectionA/include/server/Plugins/PlayerDelivery.h"
+
 namespace oatpp::web::protocol::http::incoming {
     class Request;
 }
@@ -83,6 +85,7 @@ namespace LOICollection::server::Plugins {
         std::shared_ptr<WebHub> hub;
         std::shared_ptr<WebDispatch> dispatch;
         std::shared_ptr<WebRateLimiter> limiter;
+        std::shared_ptr<PlayerDeliveryStore> delivery;
         observer<WebPlugin> plugin = nullptr;
         observer<const WebAssetStore> assets = nullptr;
         Config::C_Config config;

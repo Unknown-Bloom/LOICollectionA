@@ -31,6 +31,7 @@ class WebBindRequest : public oatpp::DTO {
 class WebBindData : public oatpp::DTO {
     DTO_INIT(WebBindData, DTO)
     DTO_FIELD(Object<WebPlayer>, player);
+    DTO_FIELD(Boolean, admin) = false;
     DTO_FIELD(Int64, expiresAt);
 };
 
@@ -75,6 +76,7 @@ class WebConfigData : public oatpp::DTO {
 class WebSessionData : public oatpp::DTO {
     DTO_INIT(WebSessionData, DTO)
     DTO_FIELD(Object<WebPlayer>, player);
+    DTO_FIELD(Boolean, admin) = false;
     DTO_FIELD(Boolean, online) = false;
     DTO_FIELD(Int64, expiresAt);
     DTO_FIELD(Object<WebModules>, modules);

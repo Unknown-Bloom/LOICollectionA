@@ -23,6 +23,7 @@ namespace LOICollection::server::Plugins {
         std::string name;
         long long expireAt = 0;
         long long createdAt = 0;
+        bool admin = false;
     };
 
     struct WebSession {
@@ -32,6 +33,7 @@ namespace LOICollection::server::Plugins {
         long long createdAt = 0;
         long long expireAt = 0;
         long long lastSeenAt = 0;
+        bool admin = false;
     };
 
     enum class WebIdempotencyState {
@@ -45,14 +47,21 @@ namespace LOICollection::server::Plugins {
         std::string response;
     };
 
-    struct WebDelivery {
+    struct WebAuditEntry {
         std::string id;
-        std::string uuid;
-        std::string name;
-        std::string itemData;
-        std::string source;
-        long long createdAt = 0;
-        long long nodeId = 0;
+        long long time = 0;
+        std::string actorUuid;
+        std::string actorName;
+        std::string action;
+        std::string target;
+        std::string detail;
+    };
+
+    struct WebBindAttempt {
+        std::string key;
+        long long failures = 0;
+        long long lockedUntil = 0;
+        long long updatedAt = 0;
     };
 
     class WebStore {
@@ -69,19 +78,29 @@ namespace LOICollection::server::Plugins {
     public:
         LOICOLLECTION_A_NDAPI ll::Expected<void> createTables();
 
-        LOICOLLECTION_A_NDAPI ll::Expected<void> createBindCode(const std::string& codeHash, const std::string& uuid, const std::string& name, long long expireAt, long long now);
+        LOICOLLECTION_A_NDAPI ll::Expected<void> createBindCode(const std::string& codeHash, const std::string& uuid, const std::string& name, long long expireAt, long long now, bool admin = false);
 
         LOICOLLECTION_A_NDAPI ll::Expected<std::optional<WebBindCode>> getBindCode(const std::string& codeHash);
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> deleteBindCode(const std::string& codeHash);
 
+        LOICOLLECTION_A_NDAPI ll::Expected<WebBindAttempt> getBindAttempt(const std::string& key);
+
+        LOICOLLECTION_A_NDAPI ll::Expected<void> setBindAttempt(const WebBindAttempt& attempt);
+
+        LOICOLLECTION_A_NDAPI ll::Expected<void> clearBindAttempt(const std::string& key);
+
         LOICOLLECTION_A_NDAPI ll::Expected<std::vector<std::string>> createSession(const WebSession& session, int maxSessions);
 
         LOICOLLECTION_A_NDAPI ll::Expected<std::optional<WebSession>> getSession(const std::string& tokenHash);
 
+        LOICOLLECTION_A_NDAPI ll::Expected<std::vector<WebSession>> listSessions();
+
         LOICOLLECTION_A_NDAPI ll::Expected<void> touchSession(const std::string& tokenHash, long long lastSeenAt);
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> deleteSession(const std::string& tokenHash);
+
+        LOICOLLECTION_A_NDAPI ll::Expected<std::vector<std::string>> deleteSessionsByUuid(const std::string& uuid);
 
         LOICOLLECTION_A_NDAPI ll::Expected<std::vector<std::string>> purgeExpired(long long now);
 
@@ -91,19 +110,11 @@ namespace LOICollection::server::Plugins {
 
         LOICOLLECTION_A_NDAPI ll::Expected<void> failIdempotency(const std::string& key);
 
-        LOICOLLECTION_A_NDAPI ll::Expected<void> enqueueDelivery(const WebDelivery& delivery);
+        LOICOLLECTION_A_NDAPI ll::Expected<void> appendAudit(const WebAuditEntry& entry);
 
-        LOICOLLECTION_A_NDAPI ll::Expected<std::vector<WebDelivery>> listDeliveries(const std::string& uuid, long long nodeId = 0);
+        LOICOLLECTION_A_NDAPI ll::Expected<std::vector<WebAuditEntry>> listAudit(const std::string& before, int limit);
 
-        LOICOLLECTION_A_NDAPI ll::Expected<void> deleteDelivery(const std::string& id);
-
-        LOICOLLECTION_A_NDAPI ll::Expected<void> updateNodePresence(long long nodeId, int online, const std::vector<std::string>& playerUuids, long long now);
-
-        LOICOLLECTION_A_NDAPI ll::Expected<void> deleteNodePresence(long long nodeId);
-
-        LOICOLLECTION_A_NDAPI ll::Expected<long long> findOnlineNode(const std::string& uuid, long long minUpdatedAt);
-
-        LOICOLLECTION_A_NDAPI ll::Expected<int> countOnlineNodes(long long minUpdatedAt);
+        LOICOLLECTION_A_NDAPI ll::Expected<void> purgeAudit(long long before);
 
     private:
         bool isValid() const;

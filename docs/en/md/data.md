@@ -264,7 +264,7 @@ When you upgrade the plugin version, newly added configuration items are automat
                 "MaxConnections": 64, // Maximum connections (HTTP and WebSocket)
                 "DispatchTimeoutMs": 3000, // Timeout waiting for the game thread (milliseconds)
                 "BindCodeTtlSeconds": 300, // Bind code lifetime (seconds)
-                "BindCodeMaxAttempts": 5, // Per-IP bind request capacity per minute
+                "BindCodeMaxAttempts": 5, // Per-IP bind request capacity per minute and consecutive failure threshold (persistent 15-minute lockout)
                 "SessionTtlHours": 72, // Session lifetime (hours)
                 "MaxSessionsPerPlayer": 3, // Maximum active sessions per player, oldest evicted first
                 "CookieSecure": true, // True behind HTTPS reverse proxy; set false for local HTTP debugging
@@ -312,8 +312,7 @@ When you upgrade the plugin version, newly added configuration items are automat
                 "data:chat",
                 "data:market",
                 "data:statistics",
-                "data:tpa",
-                "data:web"
+                "data:tpa"
             ],
             "Tree": { // Hierarchical tree distribution configuration
                 "MaxDepth": 3, // Maximum depth of the distribution tree

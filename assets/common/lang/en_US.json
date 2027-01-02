@@ -689,6 +689,9 @@
     "commands.web.description": "§e§lLOICollection -> §bWeb Console",
     "commands.web.bind.code": "§aBind code: §e{0}§a, valid for §e{1} §aseconds, do not share it",
     "commands.web.bind.failed": "§cFailed to create bind code, please try again",
+    "commands.web.revoke.notfound": "§cPlayer not found: §e{0}",
+    "commands.web.revoke.failed": "§cFailed to revoke web sessions, please try again",
+    "commands.web.revoke.done": "§aRevoked §e{1} §aweb sessions of §e{0}",
     "web.delivery.received": "§aWeb purchase delivered: {0}",
     "web.delivery.full": "§cInventory is full, web purchases will be delivered when space is available"
 }

@@ -61,3 +61,33 @@ TEST(WebDispatchTest, SubmitAfterStopFailsImmediately) {
     EXPECT_FALSE(outcome.ok);
     EXPECT_EQ(outcome.code, "internal_error");
 }
+
+TEST(WebDispatchTest, QueueBackpressureRejectsWhenFull) {
+    WebDispatch dispatch(5000, 2);
+    auto first = dispatch.submit([]() -> WebDispatchOutcome {
+        WebDispatchOutcome outcome;
+        outcome.ok = true;
+        outcome.status = 200;
+        return outcome;
+    });
+    auto second = dispatch.submit([]() -> WebDispatchOutcome {
+        WebDispatchOutcome outcome;
+        outcome.ok = true;
+        outcome.status = 200;
+        return outcome;
+    });
+    auto third = dispatch.submit([]() -> WebDispatchOutcome {
+        WebDispatchOutcome outcome;
+        outcome.ok = true;
+        outcome.status = 200;
+        return outcome;
+    });
+
+    EXPECT_EQ(dispatch.pending(), 2u);
+    ASSERT_TRUE(WebDispatch::done(third));
+    auto outcome = WebDispatch::take(third);
+    EXPECT_FALSE(outcome.ok);
+    EXPECT_EQ(outcome.status, 503);
+    EXPECT_EQ(outcome.code, "queue_full");
+    dispatch.stop();
+}

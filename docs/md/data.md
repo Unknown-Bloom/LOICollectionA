@@ -264,7 +264,7 @@
                 "MaxConnections": 64, // 最大连接数（HTTP 与 WebSocket）
                 "DispatchTimeoutMs": 3000, // 等待游戏线程的超时时间（毫秒）
                 "BindCodeTtlSeconds": 300, // 绑定码有效期（秒）
-                "BindCodeMaxAttempts": 5, // 每个 IP 绑定接口每分钟请求上限
+                "BindCodeMaxAttempts": 5, // 每个 IP 绑定接口每分钟请求上限，同时作为连续绑定失败锁定阈值（锁定 15 分钟，持久化）
                 "SessionTtlHours": 72, // 会话有效期（小时）
                 "MaxSessionsPerPlayer": 3, // 每位玩家最大活跃会话数，超出淘汰最旧会话
                 "CookieSecure": true, // 反向代理 HTTPS 时为 true；本地 HTTP 调试需改为 false
@@ -312,8 +312,7 @@
                 "data:chat",
                 "data:market",
                 "data:statistics",
-                "data:tpa",
-                "data:web"
+                "data:tpa"
             ],
             "Tree": { // 分层树形分发配置
                 "MaxDepth": 3, // 分发树最大深度

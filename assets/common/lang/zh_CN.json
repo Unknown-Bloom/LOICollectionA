@@ -689,6 +689,9 @@
     "commands.web.description": "§e§lLOICollection -> §b网页控制台",
     "commands.web.bind.code": "§a绑定码: §e{0}§a，有效期 §e{1} §a秒，请勿分享给他人",
     "commands.web.bind.failed": "§c生成绑定码失败，请稍后重试",
+    "commands.web.revoke.notfound": "§c未找到玩家: §e{0}",
+    "commands.web.revoke.failed": "§c吊销网页会话失败，请稍后重试",
+    "commands.web.revoke.done": "§a已吊销 §e{0} §a的 §e{1} §a个网页会话",
     "web.delivery.received": "§a网页购买物品已发放: {0}",
     "web.delivery.full": "§c背包已满，网页购买物品将在背包有空位后再次发放"
 }

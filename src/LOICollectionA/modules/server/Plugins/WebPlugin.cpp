@@ -6,6 +6,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -54,6 +55,7 @@
 #include "LOICollectionA/data/sqlite/block/BlockRepository.h"
 
 #include "LOICollectionA/include/server/Plugins/WebPlugin.h"
+#include "LOICollectionA/include/server/Plugins/PlayerDelivery.h"
 #include "LOICollectionA/include/server/Plugins/wallet/WalletPlugin.h"
 #include "LOICollectionA/include/server/Plugins/market/MarketPlugin.h"
 #include "LOICollectionA/include/server/Events/modules/ChatBroadcastEvent.h"
@@ -86,6 +88,7 @@ namespace LOICollection::server::Plugins {
         std::shared_ptr<WebDispatch> mDispatch;
         std::shared_ptr<WebRateLimiter> mLimiter;
         std::shared_ptr<WebServer> mServer;
+        std::shared_ptr<PlayerDeliveryStore> mDelivery;
 
         ll::event::ListenerPtr PlayerJoinEventListener;
         ll::event::ListenerPtr PlayerDisconnectEventListener;
@@ -103,7 +106,6 @@ namespace LOICollection::server::Plugins {
         std::atomic<long long> mLastRankingRefresh{ 0 };
         std::atomic<long long> mNodeId{ 1 };
         std::chrono::steady_clock::time_point mStartedAt{};
-        std::chrono::steady_clock::time_point mLastPresenceWrite{};
 
         Impl() : mTimerManager(std::make_shared<TimerManager>(ll::thread::ServerThreadExecutor::getDefault())) {}
     };
@@ -190,12 +192,6 @@ namespace LOICollection::server::Plugins {
             });
         }
 
-        int onlineCount = static_cast<int>(names.size());
-        std::vector<std::string> presenceUuids;
-        presenceUuids.reserve(uuids.size());
-        for (const auto& uuid : uuids)
-            presenceUuids.push_back(uuid);
-
         std::string presenceKey;
         {
             std::unique_lock lock(this->mImpl->mSnapshotMutex);
@@ -207,25 +203,9 @@ namespace LOICollection::server::Plugins {
                 presenceKey += "|" + name;
         }
 
-        bool changed = presenceKey != this->mImpl->mLastPresence;
-        if (changed) {
+        if (presenceKey != this->mImpl->mLastPresence) {
             this->mImpl->mLastPresence = presenceKey;
             this->broadcastPresence();
-        }
-
-        auto nowSteady = std::chrono::steady_clock::now();
-        bool heartbeat = this->mImpl->mLastPresenceWrite.time_since_epoch().count() == 0
-            || nowSteady - this->mImpl->mLastPresenceWrite >= std::chrono::seconds(10);
-        if ((changed || heartbeat) && this->mImpl->mStore) {
-            auto written = this->mImpl->mStore->updateNodePresence(
-                this->mImpl->mNodeId.load(std::memory_order_relaxed),
-                onlineCount,
-                presenceUuids,
-                SystemUtils::getEpochSeconds()
-            );
-            if (!written.has_value() && this->mImpl->logger)
-                written.error().log(*this->mImpl->logger);
-            this->mImpl->mLastPresenceWrite = nowSteady;
         }
     }
 
@@ -277,6 +257,14 @@ namespace LOICollection::server::Plugins {
         this->refreshRankings();
     }
 
+    namespace WebPluginDetail {
+        std::string resolvePlayerUuid(const std::string& name);
+    }
+
+    struct WebPlugin::RevokeOperation {
+        std::string PlayerName;
+    };
+
     void WebPlugin::registeryCommand() {
         ll::command::CommandHandle& command = ll::command::CommandRegistrar::getInstance(false)
             .getOrCreateCommand("web", tr({}, "commands.web.description"), CommandPermissionLevel::Any, CommandFlagValue::NotCheat | CommandFlagValue::Async);
@@ -291,9 +279,20 @@ namespace LOICollection::server::Plugins {
             std::string code = WebAuth::generateBindCode();
             long long now = SystemUtils::getEpochSeconds();
             long long ttl = std::max(1, this->mImpl->options.BindCodeTtlSeconds);
+            bool admin = player.getCommandPermissionLevel() >= CommandPermissionLevel::GameDirectors;
 
-            this->mImpl->mStore->createBindCode(WebAuth::hashSecret(code), uuid, name, now + ttl, now)
-                .transform([&origin, &output, code, ttl]() -> void {
+            this->mImpl->mStore->createBindCode(WebAuth::hashSecret(code), uuid, name, now + ttl, now, admin)
+                .transform([this, &origin, &output, &uuid, &name, code, ttl, now, admin]() -> void {
+                    if (this->mImpl->mStore) {
+                        static_cast<void>(this->mImpl->mStore->appendAudit(WebAuditEntry{
+                            .time = now,
+                            .actorUuid = uuid,
+                            .actorName = name,
+                            .action = "bind.create",
+                            .target = uuid,
+                            .detail = admin ? std::string("admin") : std::string("player"),
+                        }));
+                    }
                     output.success(fmt::runtime(tr(origin.getLocaleCode(), "commands.web.bind.code")), code, ttl);
                 })
                 .or_else([this, &origin, &output](ll::Error e) -> ll::Expected<void> {
@@ -302,6 +301,56 @@ namespace LOICollection::server::Plugins {
                     output.error(tr(origin.getLocaleCode(), "commands.web.bind.failed"));
                     return {};
                 });
+        });
+        command.overload<RevokeOperation>().text("revoke").required("PlayerName").execute([this](CommandOrigin const& origin, CommandOutput& output, RevokeOperation const& param) -> void {
+            if (origin.getPermissionsLevel() < CommandPermissionLevel::GameDirectors)
+                return output.error(tr(origin.getLocaleCode(), "commands.generic.permission"));
+
+            std::string name = param.PlayerName;
+            std::string uuid = WebPluginDetail::resolvePlayerUuid(name);
+            if (uuid.empty() && this->mImpl->mStore) {
+                if (auto sessions = this->mImpl->mStore->listSessions(); sessions.has_value()) {
+                    for (const auto& session : sessions.value()) {
+                        if (session.name == name) {
+                            uuid = session.uuid;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (uuid.empty())
+                return output.error(fmt::runtime(tr(origin.getLocaleCode(), "commands.web.revoke.notfound")), name);
+
+            auto removed = this->mImpl->mStore->deleteSessionsByUuid(uuid);
+            if (!removed.has_value()) {
+                if (this->mImpl->logger)
+                    removed.error().log(*this->mImpl->logger);
+                return output.error(tr(origin.getLocaleCode(), "commands.web.revoke.failed"));
+            }
+
+            if (this->mImpl->mHub) {
+                for (const auto& tokenHash : removed.value())
+                    this->mImpl->mHub->disconnectSession(tokenHash);
+            }
+
+            long long now = SystemUtils::getEpochSeconds();
+            std::string actorUuid;
+            std::string actorName = "console";
+            if (Actor* entity = origin.getEntity(); entity != nullptr && entity->isType(ActorType::Player)) {
+                Player& actor = *static_cast<Player*>(entity);
+                actorUuid = actor.getUuid().asString();
+                actorName = actor.getRealName();
+            }
+            static_cast<void>(this->mImpl->mStore->appendAudit(WebAuditEntry{
+                .time = now,
+                .actorUuid = actorUuid,
+                .actorName = actorName,
+                .action = "admin.revoke_player",
+                .target = uuid,
+                .detail = "sessions=" + std::to_string(removed.value().size()),
+            }));
+
+            output.success(fmt::runtime(tr(origin.getLocaleCode(), "commands.web.revoke.done")), name, removed.value().size());
         });
     }
 
@@ -316,9 +365,72 @@ namespace LOICollection::server::Plugins {
             return false;
         }
 
-        void processDeliveries(WebStore& store, Player& player, observer<ll::io::Logger> logger, long long nodeId) {
+        std::string resolvePlayerUuid(const std::string& name) {
+            if (name.empty())
+                return {};
+
+            if (auto level = ll::service::getLevel()) {
+                if (auto player = level->getPlayer(name))
+                    return player->getUuid().asString();
+            }
+
+            auto wallet = WalletPlugin::getShared();
+            if (!wallet->isValid())
+                return {};
+
+            auto info = wallet->getPlayerInfo();
+            if (!info.has_value())
+                return {};
+
+            for (const auto& [uuid, playerName] : info.value()) {
+                if (playerName == name)
+                    return uuid;
+            }
+            return {};
+        }
+
+        bool isLoopbackAddress(std::string_view address) {
+            return address.empty()
+                || address == "127.0.0.1"
+                || address == "localhost"
+                || address == "::1"
+                || address == "[::1]";
+        }
+
+        void warnExposure(const Config::C_Web& options, observer<ll::io::Logger> logger) {
+            if (!logger)
+                return;
+
+            if (!isLoopbackAddress(options.ListenAddress)) {
+                if (options.PublicUrl.empty())
+                    logger->warn("Web console listens on non-loopback {} without PublicUrl; terminate TLS in a reverse proxy and configure PublicUrl", options.ListenAddress);
+                if (!options.CookieSecure)
+                    logger->warn("Web console listens on non-loopback {} with CookieSecure=false", options.ListenAddress);
+            }
+            if (options.CookieSecure && options.PublicUrl.starts_with("http://"))
+                logger->warn("Web console PublicUrl uses http:// while CookieSecure=true");
+            if (!options.PublicUrl.empty() && options.TrustedProxies.empty())
+                logger->warn("Web console TrustedProxies is empty; behind a reverse proxy all clients share the proxy address for rate limiting");
+        }
+
+        void restrictDatabaseFile(const std::filesystem::path& path) {
+#if defined(__unix__) || defined(__APPLE__)
+            auto ownerOnly = std::filesystem::perms::owner_read | std::filesystem::perms::owner_write;
+            std::error_code ec;
+            std::filesystem::permissions(path, ownerOnly, std::filesystem::perm_options::replace, ec);
+            for (const char* suffix : { "-wal", "-shm" }) {
+                auto extra = std::filesystem::path(path.string() + suffix);
+                if (std::filesystem::exists(extra, ec))
+                    std::filesystem::permissions(extra, ownerOnly, std::filesystem::perm_options::replace, ec);
+            }
+#endif
+        }
+
+        void processDeliveries(PlayerDeliveryStore& store, Player& player, observer<ll::io::Logger> logger, long long nodeId) {
+            constexpr long long claimTimeoutSeconds = 300;
+
             std::string uuid = player.getUuid().asString();
-            auto deliveries = store.listDeliveries(uuid, nodeId);
+            auto deliveries = store.list(uuid, SystemUtils::getEpochSeconds(), claimTimeoutSeconds);
             if (!deliveries.has_value()) {
                 if (logger)
                     deliveries.error().log(*logger);
@@ -327,19 +439,22 @@ namespace LOICollection::server::Plugins {
 
             bool delivered = false;
             for (const auto& delivery : deliveries.value()) {
-                auto tag = CompoundTag::fromSnbt(delivery.itemData);
+                if (delivery.type != "market_item")
+                    continue;
+
+                auto tag = CompoundTag::fromSnbt(delivery.data);
                 if (!tag) {
                     if (logger)
-                        logger->error("Web delivery {} has invalid item data", delivery.id);
-                    static_cast<void>(store.deleteDelivery(delivery.id));
+                        logger->error("Player delivery {} has invalid item data", delivery.id);
+                    static_cast<void>(store.remove(delivery.id));
                     continue;
                 }
 
                 ItemStack itemStack = ItemStack::fromTag(tag->mTags);
                 if (!itemStack || itemStack.isNull()) {
                     if (logger)
-                        logger->error("Web delivery {} could not build item", delivery.id);
-                    static_cast<void>(store.deleteDelivery(delivery.id));
+                        logger->error("Player delivery {} could not build item", delivery.id);
+                    static_cast<void>(store.remove(delivery.id));
                     continue;
                 }
 
@@ -348,13 +463,24 @@ namespace LOICollection::server::Plugins {
                     break;
                 }
 
+                auto claimed = store.claim(delivery.id, nodeId, SystemUtils::getEpochSeconds(), claimTimeoutSeconds);
+                if (!claimed.has_value()) {
+                    if (logger)
+                        claimed.error().log(*logger);
+                    continue;
+                }
+                if (!claimed.value())
+                    continue;
+
                 InventoryUtils::giveItem(player, itemStack, static_cast<int>(itemStack.mCount));
                 delivered = true;
-                static_cast<void>(store.deleteDelivery(delivery.id));
-                player.sendMessage(fmt::format(fmt::runtime(tr({}, "web.delivery.received")), delivery.name));
+                auto removed = store.remove(delivery.id);
+                if (!removed.has_value() && logger)
+                    removed.error().log(*logger);
+                player.sendMessage(fmt::format(fmt::runtime(tr({}, "web.delivery.received")), itemStack.getName()));
 
                 if (logger)
-                    logger->info("Web delivery {} delivered to {}", delivery.id, delivery.name);
+                    logger->info("Player delivery {} delivered to {}", delivery.id, player.getRealName());
             }
 
             if (delivered)
@@ -384,9 +510,9 @@ namespace LOICollection::server::Plugins {
                 return;
             this->mImpl->mRankingsDirty.store(true, std::memory_order_relaxed);
             this->refreshPresence();
-            if (this->mImpl->mStore)
+            if (this->mImpl->mDelivery)
                 WebPluginDetail::processDeliveries(
-                    *this->mImpl->mStore,
+                    *this->mImpl->mDelivery,
                     event.self(),
                     this->mImpl->logger.get(),
                     this->mImpl->mNodeId.load(std::memory_order_relaxed)
@@ -491,17 +617,25 @@ namespace LOICollection::server::Plugins {
         this->mImpl->db = std::move(localDb.value());
         this->mImpl->logger = ll::io::LoggerRegistry::getInstance().getOrCreate("LOICollectionA");
         this->mImpl->options = config.ServerConfig.Plugins.Web;
+        WebPluginDetail::restrictDatabaseFile(dataPath / "web.db");
+        WebPluginDetail::warnExposure(this->mImpl->options, this->mImpl->logger.get());
 
         this->mImpl->mStore = std::make_shared<WebStore>(this->mImpl->db, this->mImpl->logger);
         this->mImpl->mAuth = std::make_shared<WebAuth>(this->mImpl->mStore.get(), this->mImpl->options, this->mImpl->logger);
         this->mImpl->mHub = std::make_shared<WebHub>(static_cast<std::size_t>(std::max(1, this->mImpl->options.ChatHistorySize)));
         this->mImpl->mDispatch = std::make_shared<WebDispatch>(this->mImpl->options.DispatchTimeoutMs);
         this->mImpl->mLimiter = std::make_shared<WebRateLimiter>(1024);
+        if (auto market = MarketPlugin::getShared(); market->isValid() && market->getDatabase()) {
+            this->mImpl->mDelivery = std::make_shared<PlayerDeliveryStore>(market->getDatabase(), this->mImpl->logger);
+            auto created = this->mImpl->mDelivery->createTables();
+            if (!created.has_value() && this->mImpl->logger)
+                created.error().log(*this->mImpl->logger);
+            WebPluginDetail::restrictDatabaseFile(dataPath / "market.db");
+        }
         this->mImpl->mRankingsDirty.store(true, std::memory_order_relaxed);
         this->mImpl->mLastRankingRefresh.store(0, std::memory_order_relaxed);
         this->mImpl->mNodeId.store(static_cast<long long>(config.ServerConfig.DatabaseSync.NodeId), std::memory_order_relaxed);
         this->mImpl->mStartedAt = std::chrono::steady_clock::now();
-        this->mImpl->mLastPresenceWrite = {};
         this->mImpl->mLastPresence.clear();
         this->mImpl->mLoaded.store(true, std::memory_order_release);
 
@@ -528,6 +662,7 @@ namespace LOICollection::server::Plugins {
         runtime.hub = this->mImpl->mHub;
         runtime.dispatch = this->mImpl->mDispatch;
         runtime.limiter = this->mImpl->mLimiter;
+        runtime.delivery = this->mImpl->mDelivery;
         runtime.plugin = this;
         runtime.config = config;
         runtime.webRoot = std::filesystem::path(LOICollection::A::getInstance().getSelf().getModDir()) / "web";
@@ -569,6 +704,7 @@ namespace LOICollection::server::Plugins {
                 for (const auto& token : expired.value())
                     this->mImpl->mHub->disconnectSession(token);
             }
+            static_cast<void>(this->mImpl->mStore->purgeAudit(SystemUtils::getEpochSeconds() - 30 * 86400));
         });
 
         this->mImpl->mRegistered.store(true, std::memory_order_release);
@@ -608,22 +744,16 @@ namespace LOICollection::server::Plugins {
         this->mImpl->mRegistered.store(false, std::memory_order_release);
         this->mImpl->mLoaded.store(false, std::memory_order_release);
 
-        if (this->mImpl->mStore) {
-            auto removed = this->mImpl->mStore->deleteNodePresence(this->mImpl->mNodeId.load(std::memory_order_relaxed));
-            if (!removed.has_value() && this->mImpl->logger)
-                removed.error().log(*this->mImpl->logger);
-        }
-
         this->mImpl->mDispatch.reset();
         this->mImpl->mHub.reset();
         this->mImpl->mAuth.reset();
+        this->mImpl->mDelivery.reset();
         this->mImpl->mStore.reset();
         this->mImpl->db.reset();
         this->mImpl->logger.reset();
         this->mImpl->options = {};
         this->mImpl->mRankingsDirty.store(true, std::memory_order_relaxed);
         this->mImpl->mLastRankingRefresh.store(0, std::memory_order_relaxed);
-        this->mImpl->mLastPresenceWrite = {};
         this->mImpl->mStartedAt = {};
         this->mImpl->mLastPresence.clear();
 

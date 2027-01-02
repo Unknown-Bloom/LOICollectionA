@@ -66,14 +66,25 @@ namespace LOICollection::server::Plugins {
             };
         }
 
+        static WebDispatchOutcome queueFullOutcome() {
+            return WebDispatchOutcome{
+                .ok = false,
+                .status = 503,
+                .code = "queue_full",
+                .message = "Web dispatch queue is full"
+            };
+        }
+
         int timeoutMs = 3000;
+        std::size_t maxPending = 256;
         mutable std::mutex mutex;
         std::condition_variable cv;
         std::vector<Pending> pending;
         std::jthread thread;
         bool stopped = false;
 
-        explicit Impl(int timeoutMs_) : timeoutMs(timeoutMs_) {
+        Impl(int timeoutMs_, std::size_t maxPending_)
+            : timeoutMs(timeoutMs_), maxPending(std::max<std::size_t>(1, maxPending_)) {
             this->thread = std::jthread([this]() -> void { this->loop(); });
         }
 
@@ -92,18 +103,23 @@ namespace LOICollection::server::Plugins {
                     }
 
                     auto now = std::chrono::steady_clock::now();
-                    if (now < this->pending.front().deadline) {
-                        this->cv.wait_until(lock, this->pending.front().deadline);
+                    auto earliest = std::min_element(this->pending.begin(), this->pending.end(), [](const Pending& left, const Pending& right) -> bool {
+                        return left.deadline < right.deadline;
+                    });
+                    if (earliest != this->pending.end() && now < earliest->deadline) {
+                        this->cv.wait_until(lock, earliest->deadline);
                         continue;
                     }
 
-                    auto expiredEnd = std::find_if(this->pending.begin(), this->pending.end(), [now](const Pending& entry) -> bool {
-                        return entry.deadline > now;
-                    });
-                    expired.reserve(static_cast<std::size_t>(expiredEnd - this->pending.begin()));
-                    for (auto it = this->pending.begin(); it != expiredEnd; ++it)
-                        expired.push_back(std::move(it->slot));
-                    this->pending.erase(this->pending.begin(), expiredEnd);
+                    std::vector<Pending> remaining;
+                    remaining.reserve(this->pending.size());
+                    for (auto& entry : this->pending) {
+                        if (entry.deadline <= now)
+                            expired.push_back(std::move(entry.slot));
+                        else
+                            remaining.push_back(std::move(entry));
+                    }
+                    this->pending = std::move(remaining);
                 }
 
                 for (auto& slot : expired)
@@ -112,7 +128,7 @@ namespace LOICollection::server::Plugins {
         }
     };
 
-    WebDispatch::WebDispatch(int timeoutMs) : mImpl(std::make_unique<Impl>(timeoutMs)) {}
+    WebDispatch::WebDispatch(int timeoutMs, std::size_t maxPending) : mImpl(std::make_unique<Impl>(timeoutMs, maxPending)) {}
 
     WebDispatch::~WebDispatch() {
         this->stop();
@@ -130,6 +146,11 @@ namespace LOICollection::server::Plugins {
                     .code = "internal_error",
                     .message = "Web dispatch is stopped"
                 });
+                return slot;
+            }
+
+            if (this->mImpl->pending.size() >= this->mImpl->maxPending) {
+                slot->complete(Impl::queueFullOutcome());
                 return slot;
             }
 

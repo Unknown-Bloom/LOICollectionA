@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 
+#include <sodium.h>
+
 #include <ll/api/Expected.h>
 #include <ll/api/io/Logger.h>
 
@@ -31,6 +33,27 @@ namespace LOICollection::server::Plugins {
             return SystemUtils::toLongLong(fieldOf(row, key), 0);
         }
 
+        bool boolOf(const std::unordered_map<std::string, std::string>& row, const char* key) {
+            return longOf(row, key) != 0;
+        }
+
+        std::string generateId() {
+            static const bool ready = sodium_init() >= 0;
+            static_cast<void>(ready);
+
+            unsigned char bytes[8];
+            randombytes_buf(bytes, sizeof(bytes));
+
+            static const char* digits = "0123456789abcdef";
+            std::string id;
+            id.reserve(16);
+            for (unsigned char byte : bytes) {
+                id.push_back(digits[(byte >> 4) & 0x0F]);
+                id.push_back(digits[byte & 0x0F]);
+            }
+            return id;
+        }
+
         WebBindCode toBindCode(const std::string& key, const std::unordered_map<std::string, std::string>& row) {
             WebBindCode record;
             record.codeHash = key;
@@ -38,6 +61,7 @@ namespace LOICollection::server::Plugins {
             record.name = fieldOf(row, "name");
             record.expireAt = longOf(row, "expire_at");
             record.createdAt = longOf(row, "created_at");
+            record.admin = boolOf(row, "admin");
             return record;
         }
 
@@ -49,37 +73,29 @@ namespace LOICollection::server::Plugins {
             record.createdAt = longOf(row, "created_at");
             record.expireAt = longOf(row, "expire_at");
             record.lastSeenAt = longOf(row, "last_seen_at");
+            record.admin = boolOf(row, "admin");
             return record;
         }
 
-        WebDelivery toDelivery(const std::string& key, const std::unordered_map<std::string, std::string>& row) {
-            WebDelivery record;
-            record.id = key;
-            record.uuid = fieldOf(row, "uuid");
-            record.name = fieldOf(row, "name");
-            record.itemData = fieldOf(row, "item_data");
-            record.source = fieldOf(row, "source");
-            record.createdAt = longOf(row, "created_at");
-            record.nodeId = longOf(row, "node_id");
-            return record;
+        WebAuditEntry toAudit(const std::string& key, const std::unordered_map<std::string, std::string>& row) {
+            WebAuditEntry entry;
+            entry.id = key;
+            entry.time = longOf(row, "time");
+            entry.actorUuid = fieldOf(row, "actor_uuid");
+            entry.actorName = fieldOf(row, "actor_name");
+            entry.action = fieldOf(row, "action");
+            entry.target = fieldOf(row, "target");
+            entry.detail = fieldOf(row, "detail");
+            return entry;
         }
 
-        bool containsLine(std::string_view text, std::string_view needle) {
-            if (text.empty() || needle.empty())
-                return false;
-
-            std::size_t start = 0;
-            while (start <= text.size()) {
-                std::size_t end = text.find('\n', start);
-                if (end == std::string_view::npos)
-                    end = text.size();
-                if (text.substr(start, end - start) == needle)
-                    return true;
-                if (end == text.size())
-                    break;
-                start = end + 1;
-            }
-            return false;
+        WebBindAttempt toAttempt(const std::string& key, const std::unordered_map<std::string, std::string>& row) {
+            WebBindAttempt attempt;
+            attempt.key = key;
+            attempt.failures = longOf(row, "failures");
+            attempt.lockedUntil = longOf(row, "locked_until");
+            attempt.updatedAt = longOf(row, "updated_at");
+            return attempt;
         }
 
         template <class Batch>
@@ -96,8 +112,8 @@ namespace LOICollection::server::Plugins {
         std::optional<WebBindTable> bind;
         std::optional<WebSessionTable> session;
         std::optional<WebIdempotencyTable> idempotency;
-        std::optional<WebDeliveryTable> delivery;
-        std::optional<WebNodePresenceTable> presence;
+        std::optional<WebAuditTable> audit;
+        std::optional<WebBindAttemptTable> attempt;
 
         Impl(std::shared_ptr<BlockRepository> db_, std::shared_ptr<ll::io::Logger> logger_)
             : db(std::move(db_)), logger(std::move(logger_)) {}
@@ -113,8 +129,8 @@ namespace LOICollection::server::Plugins {
             && this->mImpl->bind.has_value()
             && this->mImpl->session.has_value()
             && this->mImpl->idempotency.has_value()
-            && this->mImpl->delivery.has_value()
-            && this->mImpl->presence.has_value();
+            && this->mImpl->audit.has_value()
+            && this->mImpl->attempt.has_value();
     }
 
     ll::Expected<void> WebStore::createTables() {
@@ -130,20 +146,20 @@ namespace LOICollection::server::Plugins {
                 this->mImpl->session.emplace(std::move(table));
                 return WebIdempotencyTable::open(*this->mImpl->db, "WebIdempotency");
             })
-            .and_then([this](WebIdempotencyTable table) -> ll::Expected<WebDeliveryTable> {
+            .and_then([this](WebIdempotencyTable table) -> ll::Expected<WebAuditTable> {
                 this->mImpl->idempotency.emplace(std::move(table));
-                return WebDeliveryTable::open(*this->mImpl->db, "WebDelivery");
+                return WebAuditTable::open(*this->mImpl->db, "WebAudit");
             })
-            .and_then([this](WebDeliveryTable table) -> ll::Expected<WebNodePresenceTable> {
-                this->mImpl->delivery.emplace(std::move(table));
-                return WebNodePresenceTable::open(*this->mImpl->db, "WebNodePresence");
+            .and_then([this](WebAuditTable table) -> ll::Expected<WebBindAttemptTable> {
+                this->mImpl->audit.emplace(std::move(table));
+                return WebBindAttemptTable::open(*this->mImpl->db, "WebBindAttempt");
             })
-            .transform([this](WebNodePresenceTable table) -> void {
-                this->mImpl->presence.emplace(std::move(table));
+            .transform([this](WebBindAttemptTable table) -> void {
+                this->mImpl->attempt.emplace(std::move(table));
             });
     }
 
-    ll::Expected<void> WebStore::createBindCode(const std::string& codeHash, const std::string& uuid, const std::string& name, long long expireAt, long long now) {
+    ll::Expected<void> WebStore::createBindCode(const std::string& codeHash, const std::string& uuid, const std::string& name, long long expireAt, long long now, bool admin) {
         if (!this->isValid())
             return ll::makeStringError("web store is not available");
 
@@ -174,6 +190,7 @@ namespace LOICollection::server::Plugins {
             .and_then([&batch, &codeHash, expireAt]() -> ll::Expected<void> { return batch.set(codeHash, WebBindCol::expire_at, expireAt); })
             .and_then([&batch, &codeHash]() -> ll::Expected<void> { return batch.set(codeHash, WebBindCol::attempts, 0LL); })
             .and_then([&batch, &codeHash, now]() -> ll::Expected<void> { return batch.set(codeHash, WebBindCol::created_at, now); })
+            .and_then([&batch, &codeHash, admin]() -> ll::Expected<void> { return batch.set(codeHash, WebBindCol::admin, admin ? 1LL : 0LL); })
             .and_then([&batch]() -> ll::Expected<void> { return WebStoreDetail::commit(batch); });
     }
 
@@ -199,6 +216,48 @@ namespace LOICollection::server::Plugins {
         std::lock_guard lock(this->mImpl->mutex);
 
         return this->mImpl->bind->del(codeHash);
+    }
+
+    ll::Expected<WebBindAttempt> WebStore::getBindAttempt(const std::string& key) {
+        if (!this->isValid())
+            return ll::makeStringError("web store is not available");
+
+        std::lock_guard lock(this->mImpl->mutex);
+
+        auto row = this->mImpl->attempt->getRow(key);
+        if (!row.has_value())
+            return ll::Unexpected(row.error());
+        if (row->empty())
+            return WebBindAttempt{ .key = key };
+
+        return WebStoreDetail::toAttempt(key, row.value());
+    }
+
+    ll::Expected<void> WebStore::setBindAttempt(const WebBindAttempt& attempt) {
+        if (!this->isValid())
+            return ll::makeStringError("web store is not available");
+
+        std::lock_guard lock(this->mImpl->mutex);
+
+        auto tx = this->mImpl->attempt->tx();
+        if (!tx.has_value())
+            return ll::Unexpected(tx.error());
+
+        auto& batch = tx.value();
+        return batch.set(attempt.key, WebBindAttemptCol::key, attempt.key)
+            .and_then([&batch, &attempt]() -> ll::Expected<void> { return batch.set(attempt.key, WebBindAttemptCol::failures, attempt.failures); })
+            .and_then([&batch, &attempt]() -> ll::Expected<void> { return batch.set(attempt.key, WebBindAttemptCol::locked_until, attempt.lockedUntil); })
+            .and_then([&batch, &attempt]() -> ll::Expected<void> { return batch.set(attempt.key, WebBindAttemptCol::updated_at, attempt.updatedAt); })
+            .and_then([&batch]() -> ll::Expected<void> { return WebStoreDetail::commit(batch); });
+    }
+
+    ll::Expected<void> WebStore::clearBindAttempt(const std::string& key) {
+        if (!this->isValid())
+            return ll::makeStringError("web store is not available");
+
+        std::lock_guard lock(this->mImpl->mutex);
+
+        return this->mImpl->attempt->del(key);
     }
 
     ll::Expected<std::vector<std::string>> WebStore::createSession(const WebSession& record, int maxSessions) {
@@ -256,6 +315,7 @@ namespace LOICollection::server::Plugins {
             .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.tokenHash, WebSessionCol::created_at, record.createdAt); })
             .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.tokenHash, WebSessionCol::expire_at, record.expireAt); })
             .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.tokenHash, WebSessionCol::last_seen_at, record.lastSeenAt); })
+            .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.tokenHash, WebSessionCol::admin, record.admin ? 1LL : 0LL); })
             .and_then([&batch]() -> ll::Expected<void> { return WebStoreDetail::commit(batch); });
         if (!written.has_value())
             return ll::Unexpected(written.error());
@@ -278,6 +338,30 @@ namespace LOICollection::server::Plugins {
         return std::optional<WebSession>{ WebStoreDetail::toSession(tokenHash, row.value()) };
     }
 
+    ll::Expected<std::vector<WebSession>> WebStore::listSessions() {
+        if (!this->isValid())
+            return ll::makeStringError("web store is not available");
+
+        std::lock_guard lock(this->mImpl->mutex);
+
+        auto rows = this->mImpl->session->getRows();
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
+
+        std::vector<WebSession> result;
+        result.reserve(rows->size());
+        for (const auto& [key, row] : rows.value())
+            result.push_back(WebStoreDetail::toSession(key, row));
+
+        std::sort(result.begin(), result.end(), [](const WebSession& left, const WebSession& right) {
+            if (left.createdAt != right.createdAt)
+                return left.createdAt > right.createdAt;
+            return left.tokenHash < right.tokenHash;
+        });
+
+        return result;
+    }
+
     ll::Expected<void> WebStore::touchSession(const std::string& tokenHash, long long lastSeenAt) {
         if (!this->isValid())
             return ll::makeStringError("web store is not available");
@@ -296,14 +380,51 @@ namespace LOICollection::server::Plugins {
         return this->mImpl->session->del(tokenHash);
     }
 
+    ll::Expected<std::vector<std::string>> WebStore::deleteSessionsByUuid(const std::string& uuid) {
+        if (!this->isValid())
+            return ll::makeStringError("web store is not available");
+
+        std::lock_guard lock(this->mImpl->mutex);
+
+        auto rows = this->mImpl->session->getRows(FindMode::And, {
+            { WebSessionCol::uuid, uuid }
+        });
+        if (!rows.has_value())
+            return ll::Unexpected(rows.error());
+        if (rows->empty())
+            return std::vector<std::string>{};
+
+        auto tx = this->mImpl->session->tx();
+        if (!tx.has_value())
+            return ll::Unexpected(tx.error());
+
+        auto& batch = tx.value();
+        std::vector<std::string> removed;
+        removed.reserve(rows->size());
+        for (const auto& [key, row] : rows.value()) {
+            auto result = batch.del(key);
+            if (!result.has_value())
+                return ll::Unexpected(result.error());
+            removed.push_back(key);
+        }
+
+        auto committed = WebStoreDetail::commit(batch);
+        if (!committed.has_value())
+            return ll::Unexpected(committed.error());
+
+        return removed;
+    }
+
     ll::Expected<std::vector<std::string>> WebStore::purgeExpired(long long now) {
         if (!this->isValid())
             return ll::makeStringError("web store is not available");
 
         std::lock_guard lock(this->mImpl->mutex);
 
-        auto deleteRange = [now](auto& table, auto column) -> ll::Expected<std::vector<std::string>> {
-            auto keys = table->range(column, 1LL, now);
+        auto deleteRange = [](auto& table, auto column, long long cutoff) -> ll::Expected<std::vector<std::string>> {
+            if (cutoff <= 1)
+                return std::vector<std::string>{};
+            auto keys = table->range(column, 1LL, cutoff);
             if (!keys.has_value())
                 return ll::Unexpected(keys.error());
             if (keys->empty())
@@ -327,17 +448,21 @@ namespace LOICollection::server::Plugins {
             return keys.value();
         };
 
-        auto expiredBinds = deleteRange(this->mImpl->bind, WebBindCol::expire_at);
+        auto expiredBinds = deleteRange(this->mImpl->bind, WebBindCol::expire_at, now);
         if (!expiredBinds.has_value())
             return ll::Unexpected(expiredBinds.error());
 
-        auto expiredSessions = deleteRange(this->mImpl->session, WebSessionCol::expire_at);
+        auto expiredSessions = deleteRange(this->mImpl->session, WebSessionCol::expire_at, now);
         if (!expiredSessions.has_value())
             return ll::Unexpected(expiredSessions.error());
 
-        auto expiredIdempotency = deleteRange(this->mImpl->idempotency, WebIdempotencyCol::expire_at);
+        auto expiredIdempotency = deleteRange(this->mImpl->idempotency, WebIdempotencyCol::expire_at, now);
         if (!expiredIdempotency.has_value())
             return ll::Unexpected(expiredIdempotency.error());
+
+        auto expiredAttempts = deleteRange(this->mImpl->attempt, WebBindAttemptCol::updated_at, now - 86400);
+        if (!expiredAttempts.has_value())
+            return ll::Unexpected(expiredAttempts.error());
 
         return std::move(expiredSessions.value());
     }
@@ -405,155 +530,95 @@ namespace LOICollection::server::Plugins {
         return this->mImpl->idempotency->del(key);
     }
 
-    ll::Expected<void> WebStore::enqueueDelivery(const WebDelivery& record) {
+    ll::Expected<void> WebStore::appendAudit(const WebAuditEntry& input) {
         if (!this->isValid())
             return ll::makeStringError("web store is not available");
 
         std::lock_guard lock(this->mImpl->mutex);
 
-        auto tx = this->mImpl->delivery->tx();
+        WebAuditEntry entry = input;
+        if (entry.id.empty())
+            entry.id = WebStoreDetail::generateId();
+
+        auto tx = this->mImpl->audit->tx();
         if (!tx.has_value())
             return ll::Unexpected(tx.error());
 
         auto& batch = tx.value();
-        return batch.set(record.id, WebDeliveryCol::id, record.id)
-            .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.id, WebDeliveryCol::uuid, record.uuid); })
-            .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.id, WebDeliveryCol::name, record.name); })
-            .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.id, WebDeliveryCol::item_data, record.itemData); })
-            .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.id, WebDeliveryCol::source, record.source); })
-            .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.id, WebDeliveryCol::created_at, record.createdAt); })
-            .and_then([&batch, &record]() -> ll::Expected<void> { return batch.set(record.id, WebDeliveryCol::node_id, record.nodeId); })
+        return batch.set(entry.id, WebAuditCol::id, entry.id)
+            .and_then([&batch, &entry]() -> ll::Expected<void> { return batch.set(entry.id, WebAuditCol::time, entry.time); })
+            .and_then([&batch, &entry]() -> ll::Expected<void> { return batch.set(entry.id, WebAuditCol::actor_uuid, entry.actorUuid); })
+            .and_then([&batch, &entry]() -> ll::Expected<void> { return batch.set(entry.id, WebAuditCol::actor_name, entry.actorName); })
+            .and_then([&batch, &entry]() -> ll::Expected<void> { return batch.set(entry.id, WebAuditCol::action, entry.action); })
+            .and_then([&batch, &entry]() -> ll::Expected<void> { return batch.set(entry.id, WebAuditCol::target, entry.target); })
+            .and_then([&batch, &entry]() -> ll::Expected<void> { return batch.set(entry.id, WebAuditCol::detail, entry.detail); })
             .and_then([&batch]() -> ll::Expected<void> { return WebStoreDetail::commit(batch); });
     }
 
-    ll::Expected<std::vector<WebDelivery>> WebStore::listDeliveries(const std::string& uuid, long long nodeId) {
+    ll::Expected<std::vector<WebAuditEntry>> WebStore::listAudit(const std::string& before, int limit) {
         if (!this->isValid())
             return ll::makeStringError("web store is not available");
 
         std::lock_guard lock(this->mImpl->mutex);
 
-        auto rows = this->mImpl->delivery->getRows(FindMode::And, {
-            { WebDeliveryCol::uuid, uuid }
-        });
+        auto rows = this->mImpl->audit->getRows();
         if (!rows.has_value())
             return ll::Unexpected(rows.error());
 
-        std::vector<WebDelivery> result;
-        result.reserve(rows->size());
-        for (const auto& [key, row] : rows.value()) {
-            WebDelivery record = WebStoreDetail::toDelivery(key, row);
-            if (nodeId > 0 && record.nodeId != 0 && record.nodeId != nodeId)
-                continue;
-            result.push_back(std::move(record));
-        }
+        std::vector<WebAuditEntry> all;
+        all.reserve(rows->size());
+        for (const auto& [key, row] : rows.value())
+            all.push_back(WebStoreDetail::toAudit(key, row));
 
-        std::sort(result.begin(), result.end(), [](const WebDelivery& left, const WebDelivery& right) {
-            if (left.createdAt != right.createdAt)
-                return left.createdAt < right.createdAt;
-            return left.id < right.id;
+        std::sort(all.begin(), all.end(), [](const WebAuditEntry& left, const WebAuditEntry& right) {
+            if (left.time != right.time)
+                return left.time > right.time;
+            return left.id > right.id;
         });
+
+        std::vector<WebAuditEntry> result;
+        if (limit <= 0)
+            return result;
+        result.reserve(static_cast<std::size_t>(std::min<int>(limit, static_cast<int>(all.size()))));
+
+        bool found = before.empty();
+        for (auto& entry : all) {
+            if (!found) {
+                if (entry.id == before)
+                    found = true;
+                continue;
+            }
+            result.push_back(std::move(entry));
+            if (static_cast<int>(result.size()) >= limit)
+                break;
+        }
 
         return result;
     }
 
-    ll::Expected<void> WebStore::deleteDelivery(const std::string& id) {
+    ll::Expected<void> WebStore::purgeAudit(long long before) {
         if (!this->isValid())
             return ll::makeStringError("web store is not available");
 
         std::lock_guard lock(this->mImpl->mutex);
 
-        return this->mImpl->delivery->del(id);
-    }
+        auto keys = this->mImpl->audit->range(WebAuditCol::time, 1LL, before);
+        if (!keys.has_value())
+            return ll::Unexpected(keys.error());
+        if (keys->empty())
+            return {};
 
-    ll::Expected<void> WebStore::updateNodePresence(long long nodeId, int online, const std::vector<std::string>& playerUuids, long long now) {
-        if (!this->isValid())
-            return ll::makeStringError("web store is not available");
-
-        std::lock_guard lock(this->mImpl->mutex);
-
-        std::string players;
-        players.reserve(playerUuids.size() * 37);
-        for (const auto& uuid : playerUuids) {
-            if (uuid.empty())
-                continue;
-            if (!players.empty())
-                players.push_back('\n');
-            players += uuid;
-        }
-
-        std::string key = std::to_string(nodeId);
-        auto tx = this->mImpl->presence->tx();
+        auto tx = this->mImpl->audit->tx();
         if (!tx.has_value())
             return ll::Unexpected(tx.error());
 
         auto& batch = tx.value();
-        return batch.set(key, WebNodePresenceCol::node_id, nodeId)
-            .and_then([&batch, &key, online]() -> ll::Expected<void> { return batch.set(key, WebNodePresenceCol::online, static_cast<long long>(online)); })
-            .and_then([&batch, &key, &players]() -> ll::Expected<void> { return batch.set(key, WebNodePresenceCol::players, players); })
-            .and_then([&batch, &key, now]() -> ll::Expected<void> { return batch.set(key, WebNodePresenceCol::updated_at, now); })
-            .and_then([&batch]() -> ll::Expected<void> { return WebStoreDetail::commit(batch); });
-    }
-
-    ll::Expected<void> WebStore::deleteNodePresence(long long nodeId) {
-        if (!this->isValid())
-            return ll::makeStringError("web store is not available");
-
-        std::lock_guard lock(this->mImpl->mutex);
-
-        return this->mImpl->presence->del(std::to_string(nodeId));
-    }
-
-    ll::Expected<long long> WebStore::findOnlineNode(const std::string& uuid, long long minUpdatedAt) {
-        if (!this->isValid())
-            return ll::makeStringError("web store is not available");
-
-        std::lock_guard lock(this->mImpl->mutex);
-
-        auto rows = this->mImpl->presence->getRows();
-        if (!rows.has_value())
-            return ll::Unexpected(rows.error());
-
-        long long bestNode = 0;
-        long long bestUpdated = -1;
-        for (const auto& [key, row] : rows.value()) {
-            long long updatedAt = WebStoreDetail::longOf(row, "updated_at");
-            if (updatedAt < minUpdatedAt)
-                continue;
-
-            long long nodeId = WebStoreDetail::longOf(row, "node_id");
-            if (nodeId <= 0)
-                continue;
-
-            if (!WebStoreDetail::containsLine(WebStoreDetail::fieldOf(row, "players"), uuid))
-                continue;
-
-            if (updatedAt > bestUpdated) {
-                bestUpdated = updatedAt;
-                bestNode = nodeId;
-            }
+        for (const auto& key : keys.value()) {
+            auto removed = batch.del(key);
+            if (!removed.has_value())
+                return ll::Unexpected(removed.error());
         }
 
-        return bestNode;
-    }
-
-    ll::Expected<int> WebStore::countOnlineNodes(long long minUpdatedAt) {
-        if (!this->isValid())
-            return ll::makeStringError("web store is not available");
-
-        std::lock_guard lock(this->mImpl->mutex);
-
-        auto rows = this->mImpl->presence->getRows();
-        if (!rows.has_value())
-            return ll::Unexpected(rows.error());
-
-        int count = 0;
-        for (const auto& [key, row] : rows.value()) {
-            if (WebStoreDetail::longOf(row, "updated_at") < minUpdatedAt)
-                continue;
-            if (WebStoreDetail::longOf(row, "node_id") <= 0)
-                continue;
-            ++count;
-        }
-        return count;
+        return WebStoreDetail::commit(batch);
     }
 }

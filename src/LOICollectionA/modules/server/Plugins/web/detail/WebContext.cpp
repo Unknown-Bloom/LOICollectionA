@@ -96,6 +96,8 @@ namespace LOICollection::server::Plugins::WebDetail {
                 return this->failInvalid();
             if (ec == WebAuth::makeErrorCode(WebAuthErrorCode::NotFound))
                 return this->failNotFound();
+            if (ec == WebAuth::makeErrorCode(WebAuthErrorCode::Locked))
+                return this->failStatus(429, "rate_limited", "Too many attempts");
         }
 
         if (this->mRuntime.plugin && this->mRuntime.plugin->getLogger())

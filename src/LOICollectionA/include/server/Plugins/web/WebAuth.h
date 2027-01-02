@@ -25,7 +25,8 @@ namespace LOICollection::server::Plugins {
     enum class WebAuthErrorCode : int {
         Invalid = 1,
         Unauthorized = 2,
-        NotFound = 3
+        NotFound = 3,
+        Locked = 4
     };
 
     struct WebAuthErrorCategory : std::error_category {
@@ -38,6 +39,7 @@ namespace LOICollection::server::Plugins {
                 case WebAuthErrorCode::Invalid: return "Invalid argument";
                 case WebAuthErrorCode::Unauthorized: return "Unauthorized";
                 case WebAuthErrorCode::NotFound: return "Not found";
+                case WebAuthErrorCode::Locked: return "Too many attempts";
                 default:
                     return "Unknown";
             }
@@ -88,7 +90,7 @@ namespace LOICollection::server::Plugins {
 
         LOICOLLECTION_A_NDAPI static std::string sessionCookie(const std::string& token, int maxAgeSeconds, bool secure);
 
-        LOICOLLECTION_A_NDAPI ll::Expected<BindResult> bind(const std::string& code, long long now);
+        LOICOLLECTION_A_NDAPI ll::Expected<BindResult> bind(const std::string& code, const std::string& clientKey, long long now);
 
         LOICOLLECTION_A_NDAPI ll::Expected<WebSession> authenticate(const std::string& token, long long now);
 

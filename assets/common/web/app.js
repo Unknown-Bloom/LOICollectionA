@@ -43,6 +43,10 @@
     notices: [],
     wealthRanking: [],
     storeRanking: [],
+    adminSessions: [],
+    adminAudit: [],
+    adminAuditCursor: '',
+    adminAuditHasMore: false,
     ws: null,
     wsPing: null,
     wsRetry: 0,
@@ -273,6 +277,7 @@
       chat: !!modules.chat,
       notices: !!modules.notice,
       ranking: true,
+      admin: !!(state.session && state.session.admin),
       settings: true,
     };
     $$('#nav .nav-item').forEach((node) => {
@@ -290,6 +295,7 @@
       chat: !!modules.chat,
       notices: !!modules.notice,
       ranking: true,
+      admin: !!(state.session && state.session.admin),
       settings: true,
     };
     if (!allowed[page]) page = 'overview';
@@ -306,6 +312,7 @@
     else if (page === 'chat') renderChat();
     else if (page === 'notices') renderNotices();
     else if (page === 'ranking') renderRanking();
+    else if (page === 'admin') renderAdmin();
     else renderSettings();
   }
   function pageHead(title, sub) {
@@ -449,14 +456,6 @@ ${transferForm('ov')}
         : '';
       const server = data.server || {};
       const nodeId = Number(server.nodeId || 0);
-      const playerNodeId = Number(server.playerNodeId || 0);
-      let playerNodeText = t('overview.playerNodeOffline');
-      if (playerNodeId > 0) {
-        playerNodeText =
-          playerNodeId === nodeId
-            ? t('overview.playerNodeHere', playerNodeId)
-            : t('overview.playerNodeOther', playerNodeId);
-      }
       const serverCard = `<section class="card server-card">
 <div class="card-head">
 <div><div class="card-title">${esc(t('overview.server'))}</div><div class="card-sub">${esc(t('overview.serverSub', nodeId))}</div></div>
@@ -479,12 +478,6 @@ ${transferForm('ov')}
 <div class="server-metric">
 <span class="server-label">${esc(t('overview.node'))}</span>
 <b>#${esc(nodeId || '-')}</b>
-<span class="server-sub">${esc(playerNodeText)}</span>
-</div>
-<div class="server-metric">
-<span class="server-label">${esc(t('overview.clusterNodes'))}</span>
-<b>${esc(Number(server.clusterOnlineNodes || 1))}</b>
-<span class="server-sub">${esc(t(server.syncEnabled ? 'overview.clusterNodesSub' : 'overview.clusterNodesOff'))}</span>
 </div>
 </div>
 </section>`;
@@ -886,13 +879,12 @@ ${MARKET_TABS.map(
   }
   async function buyListing(item) {
     try {
-      const result = await api(`/api/market/items/${encodeURIComponent(item.id)}/buy`, {
+      await api(`/api/market/items/${encodeURIComponent(item.id)}/buy`, {
         method: 'POST',
         headers: { 'Idempotency-Key': idemKey() },
         body: {},
       });
-      const nodeId = result && Number(result.nodeId);
-      toast(nodeId ? `${t('market.buySuccess')} ${t('market.buyNode', nodeId)}` : t('market.buySuccess'), 'ok');
+      toast(t('market.buySuccess'), 'ok');
       loadMarket(true);
       loadOverviewQuietly();
     } catch (err) {
@@ -1690,6 +1682,129 @@ ${avatar(entry.name)}
       if (list) list.innerHTML = `<div class="card"><div class="empty">${esc(errorText(err))}</div></div>`;
     }
   }
+  async function renderAdmin() {
+    const view = $('#view');
+    view.innerHTML = `${pageHead(t('admin.title'), t('admin.sub'))}
+<section class="card">
+<div class="card-head"><div><div class="card-title">${esc(t('admin.sessions'))}</div><div class="card-sub">${esc(t('admin.sessionsSub'))}</div></div></div>
+<div id="admin-sessions" class="ledger"><div class="empty">${esc(t('common.loading'))}</div></div>
+</section>
+<section class="card">
+<div class="card-head"><div><div class="card-title">${esc(t('admin.audit'))}</div><div class="card-sub">${esc(t('admin.auditSub'))}</div></div></div>
+<div id="admin-audit" class="ledger"><div class="empty">${esc(t('common.loading'))}</div></div>
+<div class="card-body"><button class="btn btn-ghost btn-block" type="button" id="admin-audit-more" hidden>${esc(t('common.more'))}</button></div>
+</section>`;
+    $('#admin-audit-more').addEventListener('click', () => loadAdminAudit(false));
+    await Promise.all([loadAdminSessions(), loadAdminAudit(true)]);
+  }
+  async function loadAdminSessions() {
+    const target = $('#admin-sessions');
+    if (!target) return;
+    try {
+      const data = await api('/api/admin/sessions');
+      state.adminSessions = data.sessions || [];
+      renderAdminSessions();
+    } catch (err) {
+      target.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
+    }
+  }
+  function renderAdminSessions() {
+    const target = $('#admin-sessions');
+    if (!target) return;
+    if (!state.adminSessions.length) {
+      target.innerHTML = `<div class="empty">${esc(t('admin.noSessions'))}</div>`;
+      return;
+    }
+    target.innerHTML = state.adminSessions
+      .map(
+        (s) => `<div class="ledger-row">
+<span class="ticon ${s.online ? 'green' : 'gray'}">${icon('shield')}</span>
+<div class="ledger-main">
+<div class="ledger-title">${esc(s.name)}${s.admin ? ` <span class="tag tag-amber">${esc(t('admin.adminTag'))}</span>` : ''}</div>
+<div class="ledger-meta">${esc(s.uuid)} · ${esc(t('admin.sessionMeta', dateTime(s.createdAt), dateTime(s.expireAt), dateTime(s.lastSeenAt)))}</div>
+</div>
+<button class="btn btn-ghost btn-sm" type="button" data-revoke-player="${esc(s.uuid)}" data-player="${esc(s.name)}">${esc(t('admin.revokeAll'))}</button>
+<button class="btn btn-sm" type="button" data-revoke-session="${esc(s.id)}" data-player="${esc(s.name)}">${esc(t('admin.revoke'))}</button>
+</div>`,
+      )
+      .join('');
+    $$('[data-revoke-session]', target).forEach((btn) =>
+      btn.addEventListener('click', () => {
+        openModal({
+          title: t('admin.revokeTitle'),
+          desc: t('admin.revokeDesc', btn.dataset.player),
+          confirmText: t('admin.revoke'),
+          onConfirm: () => revokeSession(btn.dataset.revokeSession),
+        });
+      }),
+    );
+    $$('[data-revoke-player]', target).forEach((btn) =>
+      btn.addEventListener('click', () => {
+        openModal({
+          title: t('admin.revokePlayerTitle'),
+          desc: t('admin.revokePlayerDesc', btn.dataset.player),
+          confirmText: t('admin.revokeAll'),
+          onConfirm: () => revokePlayer(btn.dataset.revokePlayer),
+        });
+      }),
+    );
+  }
+  async function revokeSession(id) {
+    try {
+      await api(`/api/admin/sessions/${encodeURIComponent(id)}/revoke`, { method: 'POST', body: {} });
+      toast(t('admin.revoked'), 'ok');
+      await Promise.all([loadAdminSessions(), loadAdminAudit(true)]);
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function revokePlayer(uuid) {
+    try {
+      await api(`/api/admin/players/${encodeURIComponent(uuid)}/revoke`, { method: 'POST', body: {} });
+      toast(t('admin.revoked'), 'ok');
+      await Promise.all([loadAdminSessions(), loadAdminAudit(true)]);
+    } catch (err) {
+      toast(errorText(err), 'err');
+    }
+  }
+  async function loadAdminAudit(reset) {
+    const target = $('#admin-audit');
+    if (!target) return;
+    try {
+      const query = new URLSearchParams({ limit: '50' });
+      if (!reset && state.adminAuditCursor) query.set('before', state.adminAuditCursor);
+      const data = await api(`/api/admin/audit?${query.toString()}`);
+      const entries = data.entries || [];
+      if (reset) state.adminAudit = [];
+      state.adminAudit.push(...entries);
+      state.adminAuditCursor = entries.length ? entries[entries.length - 1].id : state.adminAuditCursor;
+      state.adminAuditHasMore = entries.length >= 50;
+      renderAdminAudit();
+    } catch (err) {
+      target.innerHTML = `<div class="empty">${esc(errorText(err))}</div>`;
+    }
+  }
+  function renderAdminAudit() {
+    const target = $('#admin-audit');
+    if (!target) return;
+    const more = $('#admin-audit-more');
+    if (more) more.hidden = !state.adminAuditHasMore;
+    if (!state.adminAudit.length) {
+      target.innerHTML = `<div class="empty">${esc(t('admin.noAudit'))}</div>`;
+      return;
+    }
+    target.innerHTML = state.adminAudit
+      .map(
+        (entry) => `<div class="ledger-row">
+<span class="ticon cyan">${icon('clock')}</span>
+<div class="ledger-main">
+<div class="ledger-title">${esc(entry.action)} · ${esc(entry.actorName || entry.actorUuid || '-')}</div>
+<div class="ledger-meta">${esc(dateTime(entry.time))} · ${esc(t('admin.auditTarget', entry.target || '-'))}${entry.detail ? ` · ${esc(entry.detail)}` : ''}</div>
+</div>
+</div>`,
+      )
+      .join('');
+  }
   function renderSettings() {
     const view = $('#view');
     const session = state.session;
@@ -1887,7 +2002,7 @@ ${rows}
           .getData('text')
           .replace(/[^a-zA-Z0-9]/g, '')
           .toUpperCase()
-          .slice(0, 6);
+          .slice(0, boxes.length);
         Array.from(text).forEach((ch, offset) => {
           if (boxes[index + offset]) boxes[index + offset].value = ch;
         });
@@ -1903,7 +2018,7 @@ ${rows}
       .map((box) => box.value)
       .join('')
       .trim();
-    if (code.length !== 6) {
+    if (code.length !== $$('.code-box').length) {
       if (error) error.textContent = t('bind.error.invalid');
       return;
     }

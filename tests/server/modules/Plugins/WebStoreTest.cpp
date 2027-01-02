@@ -218,88 +218,129 @@ TEST_F(WebStoreTest, ConcurrentIdempotencyAcquiresOnce) {
     EXPECT_EQ(pending.load(), 7);
 }
 
-TEST_F(WebStoreTest, DeliveryQueueOrdering) {
-    WebDelivery first;
-    first.id = "d1";
-    first.uuid = "u1";
-    first.name = "alice";
-    first.itemData = "{Count:1}";
-    first.source = "listing1";
-    first.createdAt = 200;
-    first.nodeId = 2;
+TEST_F(WebStoreTest, AdminFlagsPersisted) {
+    ASSERT_TRUE(this->mStore->createBindCode("hash_admin", "u1", "alice", 1000, 100, true).has_value());
+    ASSERT_TRUE(this->mStore->createBindCode("hash_user", "u2", "bob", 1000, 100, false).has_value());
 
-    WebDelivery second = first;
-    second.id = "d2";
-    second.createdAt = 100;
+    auto adminBind = this->mStore->getBindCode("hash_admin");
+    ASSERT_TRUE(adminBind.has_value());
+    ASSERT_TRUE(adminBind->has_value());
+    EXPECT_TRUE(adminBind->value().admin);
 
-    ASSERT_TRUE(this->mStore->enqueueDelivery(first).has_value());
-    ASSERT_TRUE(this->mStore->enqueueDelivery(second).has_value());
+    auto userBind = this->mStore->getBindCode("hash_user");
+    ASSERT_TRUE(userBind.has_value());
+    ASSERT_TRUE(userBind->has_value());
+    EXPECT_FALSE(userBind->value().admin);
 
-    auto listed = this->mStore->listDeliveries("u1");
-    ASSERT_TRUE(listed.has_value());
-    ASSERT_EQ(listed->size(), 2u);
-    EXPECT_EQ(listed->at(0).id, "d2");
-    EXPECT_EQ(listed->at(1).id, "d1");
-    EXPECT_EQ(listed->at(0).nodeId, 2);
+    WebSession session;
+    session.tokenHash = "token_admin";
+    session.uuid = "u1";
+    session.name = "alice";
+    session.createdAt = 100;
+    session.expireAt = 500;
+    session.lastSeenAt = 100;
+    session.admin = true;
+    ASSERT_TRUE(this->mStore->createSession(session, 3).has_value());
 
-    auto local = this->mStore->listDeliveries("u1", 2);
-    ASSERT_TRUE(local.has_value());
-    EXPECT_EQ(local->size(), 2u);
-
-    auto remote = this->mStore->listDeliveries("u1", 3);
-    ASSERT_TRUE(remote.has_value());
-    EXPECT_TRUE(remote->empty());
-
-    ASSERT_TRUE(this->mStore->deleteDelivery("d2").has_value());
-    auto after = this->mStore->listDeliveries("u1");
-    ASSERT_TRUE(after.has_value());
-    ASSERT_EQ(after->size(), 1u);
-    EXPECT_EQ(after->front().id, "d1");
-
-    auto other = this->mStore->listDeliveries("u2");
-    ASSERT_TRUE(other.has_value());
-    EXPECT_TRUE(other->empty());
+    auto stored = this->mStore->getSession("token_admin");
+    ASSERT_TRUE(stored.has_value());
+    ASSERT_TRUE(stored->has_value());
+    EXPECT_TRUE(stored->value().admin);
 }
 
-TEST_F(WebStoreTest, NodePresenceRouting) {
-    ASSERT_TRUE(this->mStore->updateNodePresence(2, 1, { "uuid-a" }, 100).has_value());
-    ASSERT_TRUE(this->mStore->updateNodePresence(3, 1, { "uuid-b" }, 120).has_value());
+TEST_F(WebStoreTest, BindAttemptLifecycle) {
+    auto fresh = this->mStore->getBindAttempt("bind:key");
+    ASSERT_TRUE(fresh.has_value());
+    EXPECT_EQ(fresh->failures, 0);
+    EXPECT_EQ(fresh->lockedUntil, 0);
 
-    auto count = this->mStore->countOnlineNodes(90);
-    ASSERT_TRUE(count.has_value());
-    EXPECT_EQ(count.value(), 2);
+    WebBindAttempt attempt;
+    attempt.key = "bind:key";
+    attempt.failures = 4;
+    attempt.lockedUntil = 900;
+    attempt.updatedAt = 500;
+    ASSERT_TRUE(this->mStore->setBindAttempt(attempt).has_value());
 
-    auto staleCount = this->mStore->countOnlineNodes(110);
-    ASSERT_TRUE(staleCount.has_value());
-    EXPECT_EQ(staleCount.value(), 1);
+    auto loaded = this->mStore->getBindAttempt("bind:key");
+    ASSERT_TRUE(loaded.has_value());
+    EXPECT_EQ(loaded->failures, 4);
+    EXPECT_EQ(loaded->lockedUntil, 900);
+    EXPECT_EQ(loaded->updatedAt, 500);
 
-    auto nodeA = this->mStore->findOnlineNode("uuid-a", 90);
-    ASSERT_TRUE(nodeA.has_value());
-    EXPECT_EQ(nodeA.value(), 2);
+    ASSERT_TRUE(this->mStore->clearBindAttempt("bind:key").has_value());
+    auto cleared = this->mStore->getBindAttempt("bind:key");
+    ASSERT_TRUE(cleared.has_value());
+    EXPECT_EQ(cleared->failures, 0);
 
-    auto nodeB = this->mStore->findOnlineNode("uuid-b", 90);
-    ASSERT_TRUE(nodeB.has_value());
-    EXPECT_EQ(nodeB.value(), 3);
+    ASSERT_TRUE(this->mStore->setBindAttempt(attempt).has_value());
+    ASSERT_TRUE(this->mStore->purgeExpired(500 + 86400).has_value());
+    auto purged = this->mStore->getBindAttempt("bind:key");
+    ASSERT_TRUE(purged.has_value());
+    EXPECT_EQ(purged->failures, 0);
+}
 
-    auto stale = this->mStore->findOnlineNode("uuid-a", 101);
-    ASSERT_TRUE(stale.has_value());
-    EXPECT_EQ(stale.value(), 0);
+TEST_F(WebStoreTest, SessionListAndRevoke) {
+    WebSession first;
+    first.tokenHash = "token_1";
+    first.uuid = "u1";
+    first.name = "alice";
+    first.createdAt = 100;
+    first.expireAt = 1000;
+    first.lastSeenAt = 100;
+    ASSERT_TRUE(this->mStore->createSession(first, 5).has_value());
 
-    auto unknown = this->mStore->findOnlineNode("missing", 90);
-    ASSERT_TRUE(unknown.has_value());
-    EXPECT_EQ(unknown.value(), 0);
+    WebSession second = first;
+    second.tokenHash = "token_2";
+    second.createdAt = 200;
+    ASSERT_TRUE(this->mStore->createSession(second, 5).has_value());
 
-    ASSERT_TRUE(this->mStore->updateNodePresence(2, 0, {}, 130).has_value());
-    auto gone = this->mStore->findOnlineNode("uuid-a", 90);
-    ASSERT_TRUE(gone.has_value());
-    EXPECT_EQ(gone.value(), 0);
+    WebSession third = first;
+    third.tokenHash = "token_3";
+    third.uuid = "u2";
+    third.name = "bob";
+    third.createdAt = 300;
+    ASSERT_TRUE(this->mStore->createSession(third, 5).has_value());
 
-    ASSERT_TRUE(this->mStore->deleteNodePresence(3).has_value());
-    auto deleted = this->mStore->findOnlineNode("uuid-b", 90);
-    ASSERT_TRUE(deleted.has_value());
-    EXPECT_EQ(deleted.value(), 0);
+    auto sessions = this->mStore->listSessions();
+    ASSERT_TRUE(sessions.has_value());
+    ASSERT_EQ(sessions->size(), 3u);
+    EXPECT_EQ(sessions->at(0).tokenHash, "token_3");
+    EXPECT_EQ(sessions->at(1).tokenHash, "token_2");
+    EXPECT_EQ(sessions->at(2).tokenHash, "token_1");
 
-    auto afterDelete = this->mStore->countOnlineNodes(90);
-    ASSERT_TRUE(afterDelete.has_value());
-    EXPECT_EQ(afterDelete.value(), 1);
+    auto removed = this->mStore->deleteSessionsByUuid("u1");
+    ASSERT_TRUE(removed.has_value());
+    ASSERT_EQ(removed->size(), 2u);
+    auto remaining = this->mStore->listSessions();
+    ASSERT_TRUE(remaining.has_value());
+    ASSERT_EQ(remaining->size(), 1u);
+    EXPECT_EQ(remaining->front().tokenHash, "token_3");
+
+    auto missing = this->mStore->deleteSessionsByUuid("missing");
+    ASSERT_TRUE(missing.has_value());
+    EXPECT_TRUE(missing->empty());
+}
+
+TEST_F(WebStoreTest, AuditLogLifecycle) {
+    ASSERT_TRUE(this->mStore->appendAudit(WebAuditEntry{ .id = "a1", .time = 100, .actorUuid = "u1", .actorName = "alice", .action = "auth.bind", .target = "web", .detail = "player" }).has_value());
+    ASSERT_TRUE(this->mStore->appendAudit(WebAuditEntry{ .id = "a2", .time = 200, .actorUuid = "u2", .actorName = "bob", .action = "admin.revoke_player", .target = "u1", .detail = "sessions=1" }).has_value());
+    ASSERT_TRUE(this->mStore->appendAudit(WebAuditEntry{ .id = "a3", .time = 300, .actorUuid = "u1", .actorName = "alice", .action = "auth.logout", .target = "u1", .detail = "" }).has_value());
+
+    auto latest = this->mStore->listAudit("", 2);
+    ASSERT_TRUE(latest.has_value());
+    ASSERT_EQ(latest->size(), 2u);
+    EXPECT_EQ(latest->at(0).id, "a3");
+    EXPECT_EQ(latest->at(1).id, "a2");
+
+    auto older = this->mStore->listAudit("a2", 10);
+    ASSERT_TRUE(older.has_value());
+    ASSERT_EQ(older->size(), 1u);
+    EXPECT_EQ(older->front().id, "a1");
+
+    ASSERT_TRUE(this->mStore->purgeAudit(199).has_value());
+    auto remaining = this->mStore->listAudit("", 10);
+    ASSERT_TRUE(remaining.has_value());
+    ASSERT_EQ(remaining->size(), 2u);
+    EXPECT_EQ(remaining->at(0).id, "a3");
+    EXPECT_EQ(remaining->at(1).id, "a2");
 }

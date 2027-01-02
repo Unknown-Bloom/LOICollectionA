@@ -7,12 +7,8 @@
 #include <ll/api/Expected.h>
 #include <ll/api/service/Bedrock.h>
 
-#include <sodium.h>
-
 #include <mc/world/level/Level.h>
 #include <mc/world/actor/player/Player.h>
-
-#include "LOICollectionA/utils/core/SystemUtils.h"
 
 #include "LOICollectionA/include/server/Plugins/WebPlugin.h"
 #include "LOICollectionA/include/server/Plugins/wallet/WalletPlugin.h"
@@ -68,40 +64,10 @@ namespace LOICollection::server::Plugins::WebDetail {
             store->completeIdempotency(key, response).or_else([](ll::Error) -> ll::Expected<void> { return {}; });
     }
 
-    std::string randomDeliveryId() {
-        static const bool ready = sodium_init() >= 0;
-        static_cast<void>(ready);
-
-        unsigned char bytes[8];
-        randombytes_buf(bytes, sizeof(bytes));
-
-        static const char* digits = "0123456789abcdef";
-        std::string id;
-        id.reserve(16);
-        for (unsigned char byte : bytes) {
-            id.push_back(digits[(byte >> 4) & 0x0F]);
-            id.push_back(digits[byte & 0x0F]);
-        }
-        return id;
-    }
-
     long long localNodeId(const WebRuntime& runtime) {
         return runtime.plugin
             ? runtime.plugin->getNodeId()
             : static_cast<long long>(runtime.config.ServerConfig.DatabaseSync.NodeId);
-    }
-
-    long long resolvePlayerNode(const WebRuntime& runtime, const std::string& uuid) {
-        long long local = localNodeId(runtime);
-        if (auto level = ll::service::getLevel(); level && level->getPlayer(mce::UUID::fromString(uuid)))
-            return local;
-
-        if (runtime.store) {
-            auto found = runtime.store->findOnlineNode(uuid, SystemUtils::getEpochSeconds() - 30);
-            if (found.has_value() && found.value() > 0)
-                return found.value();
-        }
-        return 0;
     }
 
     std::string resolvePlayerUuid(const std::string& name) {
